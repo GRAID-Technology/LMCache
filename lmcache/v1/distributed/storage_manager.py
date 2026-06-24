@@ -406,6 +406,7 @@ class StorageManager:
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         skip_l2: bool = False,
         mode: PrefetchMode = PrefetchMode.LOOKUP,
+        excluded_l2_adapter_types: tuple[str, ...] = (),
     ) -> PrefetchHandle:
         """Prefetch objects into L1 asynchronously.
 
@@ -428,6 +429,8 @@ class StorageManager:
             mode: The prefetch intent (see :class:`PrefetchMode`).  ``WARM``
                 retains loaded keys and pins none; ``LOOKUP`` (default) pins
                 them for an imminent reader and follows the policy.
+            excluded_l2_adapter_types: L2 adapter type names to skip while
+                serving this request.
 
         Returns:
             PrefetchHandle to track the task.
@@ -441,7 +444,9 @@ class StorageManager:
                     layout_desc,
                     extra_count=extra_count,
                     policy=policy,
+                    attn_desc=attn_desc,
                     mode=mode,
+                    excluded_adapter_types=excluded_l2_adapter_types,
                 )
             return PrefetchHandle(
                 prefetch_request_id=prefetch_request_id,
@@ -496,6 +501,7 @@ class StorageManager:
                     policy=TrimPolicy.SPARSE,
                     attn_desc=attn_desc,
                     mode=mode,
+                    excluded_adapter_types=excluded_l2_adapter_types,
                 )
             return PrefetchHandle(
                 prefetch_request_id=prefetch_request_id,
@@ -562,6 +568,7 @@ class StorageManager:
                 attn_desc=attn_desc,
                 policy=policy,
                 mode=mode,
+                excluded_adapter_types=excluded_l2_adapter_types,
             )
             # The controller indexes its result bitmap over remaining_keys
             # (0-based); map those local indices back to original positions.

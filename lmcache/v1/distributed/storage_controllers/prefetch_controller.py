@@ -173,6 +173,10 @@ class InFlightPrefetchRequest:
     # Load phase: keys that were write-reserved in L1
     write_reserved_keys: list[ObjectKey] = field(default_factory=list)
     write_reserved_objs: dict[ObjectKey, "MemoryObj"] = field(default_factory=dict)
+    # Adapter type names that this request must not route through. Used by
+    # P2P-served lookups to allow local L2 promotion while preventing recursive
+    # peer-to-peer fetches.
+    excluded_adapter_types: tuple[str, ...] = ()
 
     def all_lookups_done(self) -> bool:
         return len(self.pending_lookup_tasks) == 0
@@ -248,6 +252,7 @@ class PrefetchController(StorageControllerInterface):
                 TrimPolicy,
                 AttnWindowDesc,
                 PrefetchMode,
+                tuple[str, ...],
             ]
         ] = []
 
@@ -268,6 +273,7 @@ class PrefetchController(StorageControllerInterface):
                 TrimPolicy,
                 AttnWindowDesc,
                 PrefetchMode,
+                tuple[str, ...],
             ]
         ] = []
         self._next_request_id: PrefetchRequestId = 0
@@ -353,6 +359,7 @@ class PrefetchController(StorageControllerInterface):
         policy: TrimPolicy = TrimPolicy.PREFIX,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         mode: PrefetchMode = PrefetchMode.LOOKUP,
+        excluded_adapter_types: tuple[str, ...] = (),
     ) -> PrefetchRequestId:
         """
         Submit a prefetch request for the given keys.
@@ -385,6 +392,8 @@ class PrefetchController(StorageControllerInterface):
                 forces every loaded key permanent and acquires no read lock;
                 ``LOOKUP`` defers retention to the configured
                 :class:`PrefetchPolicy` and read-locks loaded keys.
+            excluded_adapter_types: L2 adapter type names to skip for this
+                request.
 
         Returns:
             A request ID for tracking via query_prefetch_result.
@@ -393,7 +402,16 @@ class PrefetchController(StorageControllerInterface):
             request_id = self._next_request_id
             self._next_request_id += 1
             self._submission_queue.append(
-                (request_id, keys, layout_desc, extra_count, policy, attn_desc, mode)
+                (
+                    request_id,
+                    keys,
+                    layout_desc,
+                    extra_count,
+                    policy,
+                    attn_desc,
+                    mode,
+                    excluded_adapter_types,
+                )
             )
         self._submission_efd.notify()
         return request_id
@@ -777,12 +795,26 @@ class PrefetchController(StorageControllerInterface):
         while (
             self._pending_queue and len(self._in_flight_requests) < self._max_in_flight
         ):
-            request_id, keys, layout_desc, extra_count, policy, attn_desc, mode = (
-                self._pending_queue.pop(0)
-            )
+            (
+                request_id,
+                keys,
+                layout_desc,
+                extra_count,
+                policy,
+                attn_desc,
+                mode,
+                excluded_adapter_types,
+            ) = self._pending_queue.pop(0)
             self._status_pending_count -= 1
             self._start_lookup_phase(
-                request_id, keys, layout_desc, extra_count, policy, attn_desc, mode
+                request_id,
+                keys,
+                layout_desc,
+                extra_count,
+                policy,
+                attn_desc,
+                mode,
+                excluded_adapter_types,
             )
 
     # =========================================================================
@@ -798,6 +830,7 @@ class PrefetchController(StorageControllerInterface):
         policy: TrimPolicy = TrimPolicy.PREFIX,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         mode: PrefetchMode = PrefetchMode.LOOKUP,
+        excluded_adapter_types: tuple[str, ...] = (),
     ) -> None:
         """Submit lookup_and_lock to all live (non-draining) adapters for a
         new request."""
@@ -807,6 +840,8 @@ class PrefetchController(StorageControllerInterface):
             adapter_id: adapter
             for adapter_id, adapter in self._l2_adapters.items()
             if adapter_id not in self._draining
+            and self._adapter_descriptors[adapter_id].type_name
+            not in excluded_adapter_types
         }
         if not routing_adapters:
             self._complete_request(request_id, Bitmap(len(keys)))
@@ -827,6 +862,7 @@ class PrefetchController(StorageControllerInterface):
             attn_desc=attn_desc,
             mode=mode,
             pending_lookup_tasks=pending_lookup_tasks,
+            excluded_adapter_types=excluded_adapter_types,
         )
         self._in_flight_requests[request_id] = request
         self._status_in_flight_count += 1
@@ -860,6 +896,7 @@ class PrefetchController(StorageControllerInterface):
             desc
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
+            and desc.type_name not in request.excluded_adapter_types
         ]
         load_plan = self._policy.select_load_plan(
             request.keys,

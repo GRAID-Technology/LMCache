@@ -226,8 +226,8 @@ class P2PController:
     ) -> int:
         """Submit a lookup and lock.
 
-        After L2 prefetch is enabled, the found chunks will be feteched
-        from L2 to L1.
+        Found chunks may be fetched from this peer's local L2 into L1 before
+        transfer addresses are returned.
 
         Args:
             keys: the list of object keys to look up and lock.
@@ -240,12 +240,13 @@ class P2PController:
             task_id = self._next_task_id
             self._next_task_id += 1
 
-        # NOTE: skip_l2=True -- only objects already resident in L1 are locked.
+        # Allow local L2 -> L1 staging on this peer, but avoid recursive P2P
+        # lookup chains by excluding P2P L2 adapters from this served request.
         handle = self._ctx.storage_manager.submit_prefetch_task(
             keys,
             layout_desc,
             external_request_id=f"p2p-{task_id}",
-            skip_l2=True,
+            excluded_l2_adapter_types=("p2p",),
         )
 
         with self._job_lock:

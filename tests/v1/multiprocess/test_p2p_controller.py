@@ -149,8 +149,8 @@ def _make_controller() -> tuple[P2PController, MagicMock]:
     return controller, ctx
 
 
-def test_lookup_and_lock_submits_skip_l2_and_returns_task_id():
-    """p2p_lookup_and_lock submits a skip_l2 prefetch and returns a fresh id."""
+def test_lookup_and_lock_submits_l2_prefetch_excluding_p2p_and_returns_task_id():
+    """p2p_lookup_and_lock submits local L2 prefetch and returns a fresh id."""
     controller, ctx = _make_controller()
     handle = MagicMock(l1_found_indices=(0, 1))
     ctx.storage_manager.submit_prefetch_task.return_value = handle
@@ -163,7 +163,8 @@ def test_lookup_and_lock_submits_skip_l2_and_returns_task_id():
     args, kwargs = ctx.storage_manager.submit_prefetch_task.call_args
     assert args[0] == keys
     assert args[1] is layout_desc
-    assert kwargs["skip_l2"] is True
+    assert kwargs.get("skip_l2", False) is False
+    assert kwargs["excluded_l2_adapter_types"] == ("p2p",)
     # A second call gets a distinct id.
     assert controller.p2p_lookup_and_lock(keys, layout_desc) == 1
 

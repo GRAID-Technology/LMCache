@@ -35,6 +35,7 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
 )
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
     build_trim_mask,
@@ -155,6 +156,15 @@ def make_adapter() -> MockL2Adapter:
 def make_descriptor(index: int) -> AdapterDescriptor:
     """Create an AdapterDescriptor for testing."""
     config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+    return AdapterDescriptor(index=index, config=config)
+
+
+def make_p2p_descriptor(index: int) -> AdapterDescriptor:
+    """Create a P2P AdapterDescriptor for routing-exclusion tests."""
+    config = P2PL2AdapterConfig(
+        peer_mq_server_url="ipc://test-peer-mq",
+        peer_transfer_channel_server_url="tcp://127.0.0.1:12345",
+    )
     return AdapterDescriptor(index=index, config=config)
 
 
@@ -469,6 +479,42 @@ class TestMultiAdapterPrefetch:
             assert read_results[key][0] == L1Error.SUCCESS
 
         l1_manager.finish_read(keys)
+        ctrl.stop()
+        for a in adapters:
+            a.close()
+
+    def test_excluded_adapter_type_is_not_routed(self, l1_manager):
+        """Excluded adapter types do not contribute lookup or load hits."""
+        adapters = [make_adapter(), make_adapter()]
+        descriptors = [make_p2p_descriptor(0), make_descriptor(1)]
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+
+        store_keys_in_l2(adapters[0], keys, layout)
+        store_keys_in_l2(adapters[1], keys[:1], layout)
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=adapters,
+            adapter_descriptors=descriptors,
+            policy=DefaultPrefetchPolicy(),
+        )
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            keys, layout, excluded_adapter_types=("p2p",)
+        )
+        result = wait_for_prefetch_result(ctrl, req_id)
+
+        assert result == 1, f"Expected only the non-P2P prefix hit, got {result}"
+
+        read_results = l1_manager.unsafe_read(keys[:1])
+        assert read_results[keys[0]][0] == L1Error.SUCCESS
+
+        missing_results = l1_manager.reserve_read(keys[1:])
+        assert missing_results[keys[1]][0] == L1Error.KEY_NOT_EXIST
+
+        l1_manager.finish_read(keys[:1])
         ctrl.stop()
         for a in adapters:
             a.close()
