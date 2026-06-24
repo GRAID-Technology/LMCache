@@ -245,20 +245,19 @@ class P2PController:
             task_id = self._next_task_id
             self._next_task_id += 1
 
-        # NOTE: skip_l2=True -- only objects already resident in L1 are locked.
+        # Allow local L2 -> L1 staging on this peer, but avoid recursive P2P
+        # lookup chains by excluding P2P L2 adapters from this served request.
         handle = self._ctx.storage_manager.submit_prefetch_task(
             PrefetchRequestSpec(
                 keys=keys,
                 group_layout_descs=group_layout_descs,
-                # SPARSE + skip_l2 never folds windows; the attn_desc only
-                # has to cover the same object groups as group_layout_descs.
                 attn_desc=AttnWindowDesc(
                     num_chunks_in_sw=[-1] * len(group_layout_descs)
                 ),
                 policy=TrimPolicy.SPARSE,
+                excluded_adapter_types=("p2p",),
             ),
             external_request_id=f"p2p-{task_id}",
-            skip_l2=True,
         )
 
         with self._job_lock:

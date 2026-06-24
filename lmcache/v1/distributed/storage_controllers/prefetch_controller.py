@@ -894,6 +894,7 @@ class PrefetchController(StorageControllerInterface):
             mode=spec.mode,
             group_layout_descs=spec.group_layout_descs,
             l1_readlocks=l1_readlocks,
+            excluded_adapter_types=spec.excluded_adapter_types,
         )
 
         # Skip adapters being drained so a new request never locks keys on
@@ -902,6 +903,8 @@ class PrefetchController(StorageControllerInterface):
             adapter_id: adapter
             for adapter_id, adapter in self._l2_adapters.items()
             if adapter_id not in self._draining
+            and self._adapter_descriptors[adapter_id].type_name
+            not in spec.excluded_adapter_types
         }
         if not routing_adapters:
             # No live L2 adapters: finish with whatever L1 alone serves.
@@ -954,6 +957,7 @@ class PrefetchController(StorageControllerInterface):
             desc
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
+            and desc.type_name not in request.excluded_adapter_types
         ]
         load_plan = self._policy.select_load_plan(
             request.keys,

@@ -29,8 +29,8 @@ def get_protocol_definitions() -> dict[str, ProtocolDefinition]:
         Dictionary mapping request names to their protocol definitions
     """
     return {
-        # Look up and read-lock the L1-resident subset of the given keys
-        # (sparse; gaps allowed)
+        # Look up and read-lock the peer-local prefix of the given keys. The
+        # served peer may promote hits from its own non-P2P L2 into L1 first.
         # Payload:
         #   - keys: list[ObjectKey] - Object keys to look up and lock
         #   - group_layout_descs: dict[int, MemoryLayoutDesc] - Memory layout

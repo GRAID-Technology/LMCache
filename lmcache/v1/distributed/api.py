@@ -354,6 +354,9 @@ class PrefetchRequestSpec:
         policy: Retained-subset policy (see :class:`TrimPolicy`).
         attn_desc: Cross-chunk attention windows, in object-group order.
         mode: Prefetch intent (see :class:`PrefetchMode`).
+        excluded_adapter_types: L2 adapter type names to skip while serving
+            this request. Used by P2P-served lookups to allow local L2
+            promotion while preventing recursive peer-to-peer fetches.
     """
 
     keys: list[ObjectKey]
@@ -362,6 +365,7 @@ class PrefetchRequestSpec:
     policy: TrimPolicy = TrimPolicy.PREFIX
     attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC
     mode: PrefetchMode = PrefetchMode.LOOKUP
+    excluded_adapter_types: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         expected = set(range(self.attn_desc.num_object_groups))
