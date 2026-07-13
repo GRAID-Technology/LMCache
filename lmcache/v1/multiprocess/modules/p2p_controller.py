@@ -247,6 +247,7 @@ class P2PController:
             layout_desc,
             external_request_id=f"p2p-{task_id}",
             excluded_l2_adapter_types=("p2p",),
+            bypass_l2_prefetch_limit=True,
         )
 
         with self._job_lock:

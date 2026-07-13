@@ -165,6 +165,7 @@ def test_lookup_and_lock_submits_l2_prefetch_excluding_p2p_and_returns_task_id()
     assert args[1] is layout_desc
     assert kwargs.get("skip_l2", False) is False
     assert kwargs["excluded_l2_adapter_types"] == ("p2p",)
+    assert kwargs["bypass_l2_prefetch_limit"] is True
     # A second call gets a distinct id.
     assert controller.p2p_lookup_and_lock(keys, layout_desc) == 1
 

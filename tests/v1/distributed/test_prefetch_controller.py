@@ -27,7 +27,9 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.l1_manager import L1Manager
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
 )
@@ -47,7 +49,8 @@ from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     AdapterDescriptor,
 )
-from lmcache.v1.memory_management import MemoryObjMetadata, TensorMemoryObj
+from lmcache.v1.memory_management import MemoryObj, MemoryObjMetadata, TensorMemoryObj
+from lmcache.v1.platform import create_event_notifier
 
 # Skip all tests in this module if CUDA is not available
 pytestmark = pytest.mark.skipif(
@@ -157,6 +160,66 @@ def make_descriptor(index: int) -> AdapterDescriptor:
     """Create an AdapterDescriptor for testing."""
     config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
     return AdapterDescriptor(index=index, config=config)
+
+
+class BlockingLookupAdapter(L2AdapterInterface):
+    """L2 adapter that records lookup submissions and never completes them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._store_efd = create_event_notifier()
+        self._lookup_efd = create_event_notifier()
+        self._load_efd = create_event_notifier()
+        self.lookup_keys_by_task: list[list[ObjectKey]] = []
+
+    def get_store_event_fd(self) -> int:
+        return self._store_efd.fileno()
+
+    def get_lookup_and_lock_event_fd(self) -> int:
+        return self._lookup_efd.fileno()
+
+    def get_load_event_fd(self) -> int:
+        return self._load_efd.fileno()
+
+    def submit_store_task(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> L2TaskId:
+        return 0
+
+    def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
+        return {}
+
+    def submit_lookup_and_lock_task(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+    ) -> L2TaskId:
+        task_id = len(self.lookup_keys_by_task)
+        self.lookup_keys_by_task.append(keys)
+        return task_id
+
+    def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
+        return None
+
+    def submit_unlock(self, keys: list[ObjectKey]) -> None:
+        return None
+
+    def submit_load_task(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> L2TaskId:
+        return 0
+
+    def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        return None
+
+    def close(self) -> None:
+        self._store_efd.close()
+        self._lookup_efd.close()
+        self._load_efd.close()
 
 
 def make_p2p_descriptor(index: int) -> AdapterDescriptor:
@@ -836,6 +899,138 @@ class TestMaxInFlight:
 
         ctrl.stop()
         adapter.close()
+
+    def test_bypass_max_in_flight_uses_reserved_capacity(self, l1_manager):
+        """Explicit bypass requests should use the bounded reserve lane."""
+        adapter = BlockingLookupAdapter()
+        layout = make_layout()
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+            max_in_flight=1,
+        )
+        ctrl.start()
+
+        try:
+            first_keys = [make_object_key(0)]
+            normal_keys = [make_object_key(1)]
+            bypass_keys = [make_object_key(2)]
+
+            ctrl.submit_prefetch_request(first_keys, layout)
+            assert wait_for_condition(lambda: len(adapter.lookup_keys_by_task) == 1)
+
+            ctrl.submit_prefetch_request(normal_keys, layout)
+            ctrl.submit_prefetch_request(
+                bypass_keys,
+                layout,
+                bypass_max_in_flight=True,
+            )
+
+            assert wait_for_condition(lambda: len(adapter.lookup_keys_by_task) == 2)
+            assert adapter.lookup_keys_by_task == [first_keys, bypass_keys]
+
+            status = ctrl.report_status()
+            assert status["in_flight_request_count"] == 2
+            assert status["pending_queue_size"] == 1
+            assert status["p2p_reserved_in_flight_count"] == 1
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_outbound_p2p_cannot_consume_peer_serving_reserve(
+        self,
+        l1_manager,
+    ):
+        """A peer-serving request starts ahead of queued outbound P2P work."""
+        adapter = BlockingLookupAdapter()
+        layout = make_layout()
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_p2p_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+            max_in_flight=1,
+        )
+        ctrl.start()
+
+        try:
+            first_keys = [make_object_key(0)]
+            outbound_p2p_keys = [make_object_key(1)]
+            peer_serving_keys = [make_object_key(2)]
+
+            ctrl.submit_prefetch_request(first_keys, layout)
+            assert wait_for_condition(lambda: len(adapter.lookup_keys_by_task) == 1)
+
+            ctrl.submit_prefetch_request(outbound_p2p_keys, layout)
+            ctrl.submit_prefetch_request(
+                peer_serving_keys,
+                layout,
+                bypass_max_in_flight=True,
+            )
+
+            assert wait_for_condition(lambda: len(adapter.lookup_keys_by_task) == 2)
+            assert adapter.lookup_keys_by_task == [first_keys, peer_serving_keys]
+
+            status = ctrl.report_status()
+            assert status["in_flight_request_count"] == 2
+            assert status["pending_queue_size"] == 1
+            assert status["p2p_reserved_in_flight_count"] == 1
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_p2p_reserved_capacity_is_bounded(self, l1_manager):
+        """Peer-serving overflow stops at max_in_flight plus the reserve."""
+        adapter = BlockingLookupAdapter()
+        layout = make_layout()
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_p2p_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+            max_in_flight=1,
+        )
+        ctrl.start()
+
+        try:
+            first_keys = [make_object_key(0)]
+            peer_serving_keys = [make_object_key(1)]
+            queued_peer_serving_keys = [make_object_key(2)]
+
+            ctrl.submit_prefetch_request(first_keys, layout)
+            assert wait_for_condition(lambda: len(adapter.lookup_keys_by_task) == 1)
+
+            ctrl.submit_prefetch_request(
+                peer_serving_keys,
+                layout,
+                bypass_max_in_flight=True,
+            )
+            ctrl.submit_prefetch_request(
+                queued_peer_serving_keys,
+                layout,
+                bypass_max_in_flight=True,
+            )
+
+            assert wait_for_condition(
+                lambda: len(adapter.lookup_keys_by_task) == 2
+                and ctrl.report_status()["pending_queue_size"] == 1
+            )
+            assert adapter.lookup_keys_by_task == [first_keys, peer_serving_keys]
+
+            status = ctrl.report_status()
+            assert status["in_flight_request_count"] == 2
+            assert status["pending_queue_size"] == 1
+            assert status["p2p_extra_in_flight"] == 1
+            assert status["p2p_in_flight_limit"] == 2
+            assert status["p2p_reserved_in_flight_count"] == 1
+        finally:
+            ctrl.stop()
+            adapter.close()
 
 
 # =============================================================================

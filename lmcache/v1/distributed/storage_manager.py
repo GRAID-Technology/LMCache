@@ -407,6 +407,7 @@ class StorageManager:
         skip_l2: bool = False,
         mode: PrefetchMode = PrefetchMode.LOOKUP,
         excluded_l2_adapter_types: tuple[str, ...] = (),
+        bypass_l2_prefetch_limit: bool = False,
     ) -> PrefetchHandle:
         """Prefetch objects into L1 asynchronously.
 
@@ -431,6 +432,10 @@ class StorageManager:
                 them for an imminent reader and follows the policy.
             excluded_l2_adapter_types: L2 adapter type names to skip while
                 serving this request.
+            bypass_l2_prefetch_limit: If True, L2 prefetch work for this
+                request bypasses the controller's max-in-flight gate. This is
+                intended for inbound P2P lookups whose peer may be blocked on
+                this node returning transfer addresses.
 
         Returns:
             PrefetchHandle to track the task.
@@ -447,6 +452,7 @@ class StorageManager:
                     attn_desc=attn_desc,
                     mode=mode,
                     excluded_adapter_types=excluded_l2_adapter_types,
+                    bypass_max_in_flight=bypass_l2_prefetch_limit,
                 )
             return PrefetchHandle(
                 prefetch_request_id=prefetch_request_id,
@@ -502,6 +508,7 @@ class StorageManager:
                     attn_desc=attn_desc,
                     mode=mode,
                     excluded_adapter_types=excluded_l2_adapter_types,
+                    bypass_max_in_flight=bypass_l2_prefetch_limit,
                 )
             return PrefetchHandle(
                 prefetch_request_id=prefetch_request_id,
@@ -569,6 +576,7 @@ class StorageManager:
                 policy=policy,
                 mode=mode,
                 excluded_adapter_types=excluded_l2_adapter_types,
+                bypass_max_in_flight=bypass_l2_prefetch_limit,
             )
             # The controller indexes its result bitmap over remaining_keys
             # (0-based); map those local indices back to original positions.
