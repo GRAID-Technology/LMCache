@@ -178,6 +178,10 @@ def trim_load_plan_with_mask(
 # Poll timeout in milliseconds for the prefetch loop
 PREFETCH_LOOP_POLL_TIMEOUT_MS = 500
 
+# Peer-serving P2P requests need a little headroom above the normal prefetch cap
+# to break peer-to-peer wait cycles, but that headroom must remain bounded.
+P2P_PREFETCH_EXTRA_IN_FLIGHT_RATIO = 8
+
 PrefetchRequestId = int
 
 
@@ -238,6 +242,14 @@ class InFlightPrefetchRequest:
     """Maps object_group_id to that group's layout (one ``MemoryLayoutDesc``
     describes a single group's MemoryObj). Covers every object group."""
 
+    # Adapter type names that this request must not route through. Used by
+    # P2P-served lookups to allow local L2 promotion while preventing recursive
+    # peer-to-peer fetches.
+    excluded_adapter_types: tuple[str, ...] = ()
+    # True when this in-flight request occupies a reserved P2P lane above the
+    # normal max_in_flight cap (see bypass_max_in_flight).
+    uses_p2p_reserved_slot: bool = False
+
     def all_lookups_done(self) -> bool:
         return len(self.pending_lookup_tasks) == 0
 
@@ -293,6 +305,9 @@ class PrefetchController(StorageControllerInterface):
         }
         self._policy = policy
         self._max_in_flight = max_in_flight
+        self._p2p_extra_in_flight = max(
+            1, max_in_flight // P2P_PREFETCH_EXTRA_IN_FLIGHT_RATIO
+        )
 
         # Adapters that are being drained and will be removed after all
         # the in-flight operations are done.
@@ -517,10 +532,20 @@ class PrefetchController(StorageControllerInterface):
             submission_queue_size = len(self._submission_queue)
         with self._prefetch_results_lock:
             completed_results_count = len(self._completed_results)
+        p2p_reserved_in_flight_count = sum(
+            1
+            for request in self._in_flight_requests.copy().values()
+            if request.uses_p2p_reserved_slot
+        )
         return {
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
             "max_in_flight": self._max_in_flight,
+            "p2p_extra_in_flight": self._p2p_extra_in_flight,
+            "p2p_in_flight_limit": (
+                self._max_in_flight + self._p2p_extra_in_flight
+            ),
+            "p2p_reserved_in_flight_count": p2p_reserved_in_flight_count,
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": self._status_pending_count,
             "in_flight_request_count": self._status_in_flight_count,
@@ -812,16 +837,36 @@ class PrefetchController(StorageControllerInterface):
 
     def _start_pending_requests(self) -> None:
         """Start pending requests up to the max in-flight limit."""
-        while (
-            self._pending_queue and len(self._in_flight_requests) < self._max_in_flight
-        ):
-            request_id, spec = self._pending_queue.pop(0)
+        while (candidate := self._pop_next_startable_request()) is not None:
+            request_id, spec, uses_p2p_reserved_slot = candidate
             self._status_pending_count -= 1
-            self._start_lookup_phase(request_id, spec)
+            self._start_lookup_phase(
+                request_id, spec, uses_p2p_reserved_slot=uses_p2p_reserved_slot
+            )
 
-    # =========================================================================
-    # Lookup phase
-    # =========================================================================
+    def _pop_next_startable_request(
+        self,
+    ) -> tuple[PrefetchRequestId, PrefetchRequestSpec, bool] | None:
+        """Pop the next ``(request_id, spec)`` pair allowed to start now.
+
+        Returns ``None`` when nothing may start. A start returns three values:
+        the request id, its spec, and whether it occupies a reserved P2P lane
+        above ``max_in_flight`` (see ``PrefetchRequestSpec.bypass_max_in_flight``).
+        """
+        if not self._pending_queue:
+            return None
+        current_in_flight = len(self._in_flight_requests)
+        if current_in_flight < self._max_in_flight:
+            request_id, spec = self._pending_queue.pop(0)
+            return (request_id, spec, False)
+        p2p_limit = self._max_in_flight + self._p2p_extra_in_flight
+        if current_in_flight >= p2p_limit:
+            return None
+        for index, (request_id, spec) in enumerate(self._pending_queue):
+            if spec.bypass_max_in_flight:
+                self._pending_queue.pop(index)
+                return (request_id, spec, True)
+        return None
 
     def _lock_l1_keys(
         self,
@@ -878,6 +923,7 @@ class PrefetchController(StorageControllerInterface):
         self,
         request_id: PrefetchRequestId,
         spec: PrefetchRequestSpec,
+        uses_p2p_reserved_slot: bool = False,
     ) -> None:
         """Read-lock L1-resident keys, then submit lookup_and_lock to all
         live (non-draining) adapters for a new request."""
@@ -895,6 +941,7 @@ class PrefetchController(StorageControllerInterface):
             group_layout_descs=spec.group_layout_descs,
             l1_readlocks=l1_readlocks,
             excluded_adapter_types=spec.excluded_adapter_types,
+            uses_p2p_reserved_slot=uses_p2p_reserved_slot,
         )
 
         # Skip adapters being drained so a new request never locks keys on

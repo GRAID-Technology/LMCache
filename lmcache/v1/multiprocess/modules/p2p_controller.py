@@ -256,6 +256,7 @@ class P2PController:
                 ),
                 policy=TrimPolicy.SPARSE,
                 excluded_adapter_types=("p2p",),
+                bypass_max_in_flight=True,
             ),
             external_request_id=f"p2p-{task_id}",
         )

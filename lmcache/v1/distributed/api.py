@@ -357,6 +357,10 @@ class PrefetchRequestSpec:
         excluded_adapter_types: L2 adapter type names to skip while serving
             this request. Used by P2P-served lookups to allow local L2
             promotion while preventing recursive peer-to-peer fetches.
+        bypass_max_in_flight: If True, the request may use the bounded P2P
+            reserve above the prefetch controller's `max_in_flight`. This
+            preserves emergency capacity for peer-to-peer lookups without
+            allowing unbounded prefetch concurrency.
     """
 
     keys: list[ObjectKey]
@@ -366,6 +370,7 @@ class PrefetchRequestSpec:
     attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC
     mode: PrefetchMode = PrefetchMode.LOOKUP
     excluded_adapter_types: tuple[str, ...] = ()
+    bypass_max_in_flight: bool = False
 
     def __post_init__(self) -> None:
         expected = set(range(self.attn_desc.num_object_groups))

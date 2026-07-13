@@ -182,6 +182,7 @@ def test_lookup_and_lock_submits_l2_prefetch_excluding_p2p_and_returns_task_id()
     assert kwargs.get("skip_l2", False) is False
     assert spec.excluded_adapter_types == ("p2p",)
     assert spec.policy is TrimPolicy.SPARSE
+    assert spec.bypass_max_in_flight is True
     # A second call gets a distinct id.
     assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
 

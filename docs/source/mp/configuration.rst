@@ -382,7 +382,11 @@ Source: ``lmcache/v1/distributed/config.py``
      - ``8``
      - Maximum number of concurrent prefetch (L2 load) requests.
        Limits how many in-flight loads the PrefetchController may
-       issue at once, preventing excessive L1 memory pressure.
+       issue at once, preventing excessive L1 memory pressure.  P2P
+       requests serving a peer may use a small bounded reserve above
+       this limit to avoid peer-to-peer wait cycles.  Ordinary outbound
+       P2P lookups remain subject to the normal limit.  The reserve is
+       ``max(1, max_in_flight // 8)``.
    * - ``--periodic-notifier-interval-ms``
      - ``5``
      - Interval in milliseconds for the periodic event notifier

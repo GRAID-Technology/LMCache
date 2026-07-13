@@ -123,7 +123,10 @@ Prefetch Concurrency
 The ``--l2-prefetch-max-in-flight`` flag limits the number of concurrent
 prefetch requests that the ``PrefetchController`` can have in flight at
 any time.  A higher value increases L2-to-L1 throughput but also
-increases L1 memory pressure from in-flight data.
+increases L1 memory pressure from in-flight data.  P2P requests serving a
+peer can use a small bounded reserve above this limit to avoid wait cycles
+between peers.  Ordinary outbound P2P lookups remain subject to the normal
+limit.  The reserve is ``max(1, max_in_flight // 8)``.
 
 .. list-table::
    :header-rows: 1
@@ -134,7 +137,8 @@ increases L1 memory pressure from in-flight data.
      - Description
    * - ``--l2-prefetch-max-in-flight``
      - ``8``
-     - Maximum number of concurrent prefetch requests.
+     - Maximum number of concurrent prefetch requests. Requests serving a
+       P2P peer may use a bounded reserve above this value.
 
 Buffer-Only Mode
 ~~~~~~~~~~~~~~~~~
