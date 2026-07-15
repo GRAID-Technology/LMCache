@@ -3,6 +3,7 @@
 
 # Standard
 from contextlib import contextmanager
+from threading import Event
 from unittest.mock import MagicMock, patch
 import time
 
@@ -32,9 +33,10 @@ def _key(i: int) -> ObjectKey:
 class _FakeFuture:
     """Minimal MessagingFuture stand-in returning a value or raising."""
 
-    def __init__(self, value=None, exc=None):
+    def __init__(self, value=None, exc=None, done=None):
         self._value = value
         self._exc = exc
+        self._done = exc is None if done is None else done
 
     def result(self, timeout=None):
         if self._exc is not None:
@@ -42,11 +44,19 @@ class _FakeFuture:
         return self._value
 
     def query(self) -> bool:
-        return self._exc is None
+        return self._done
+
+    def set_ready(self, value=None):
+        self._value = value
+        self._done = True
 
 
 @contextmanager
-def _adapter(lookup_timeout_s: float = 10.0, load_timeout_s: float = 10.0):
+def _adapter(
+    lookup_timeout_s: float = 10.0,
+    load_timeout_s: float = 10.0,
+    load_workers: int = 1,
+):
     mq = MagicMock()
     tc_ctx = MagicMock()
     tc_client = MagicMock()
@@ -67,6 +77,7 @@ def _adapter(lookup_timeout_s: float = 10.0, load_timeout_s: float = 10.0):
             peer_transfer_channel_server_url="peer:7600",
             lookup_timeout_s=lookup_timeout_s,
             load_timeout_s=load_timeout_s,
+            load_workers=load_workers,
         )
         adapter = P2PL2Adapter(config)
         try:
@@ -101,12 +112,14 @@ def test_config_from_dict_roundtrip():
             "peer_transfer_channel_server_url": "peer:7600",
             "lookup_timeout_s": 4,
             "load_timeout_s": 6,
+            "load_workers": 2,
         }
     )
     assert config.peer_mq_server_url == "tcp://peer:5555"
     assert config.peer_transfer_channel_server_url == "peer:7600"
     assert config.lookup_timeout_s == 4.0
     assert config.load_timeout_s == 6.0
+    assert config.load_workers == 2
 
 
 @pytest.mark.parametrize(
@@ -119,6 +132,12 @@ def test_config_from_dict_roundtrip():
             "peer_mq_server_url": "tcp://peer:5555",
             "peer_transfer_channel_server_url": "peer:7600",
             "lookup_timeout_s": -1,
+        },
+        {
+            "type": "p2p",
+            "peer_mq_server_url": "tcp://peer:5555",
+            "peer_transfer_channel_server_url": "peer:7600",
+            "load_workers": 0,
         },
     ],
 )
@@ -223,6 +242,63 @@ def test_lookup_query_not_ready_then_ready():
         assert bitmap is not None and bitmap.test(0) is True
 
 
+def test_lookup_query_keeps_single_outstanding_future_until_ready():
+    keys = [_key(0)]
+    addresses = [TransferChannelAddress(offset=100, size=10)]
+    query_future = _FakeFuture(done=False)
+    with _adapter() as (adapter, mq, _tc_ctx, _tc, _notifier):
+
+        def _dispatch(request_type, payloads, response_cls=None):
+            if request_type == RequestType.P2P_LOOKUP_AND_LOCK:
+                return _FakeFuture(value=7)
+            if request_type == RequestType.P2P_QUERY_LOOKUP_RESULTS:
+                return query_future
+            return _FakeFuture(value=None)
+
+        mq.submit_request.side_effect = _dispatch
+        task_id = adapter.submit_lookup_and_lock_task(keys, _LAYOUT)
+
+        assert adapter.query_lookup_and_lock_result(task_id) is None
+        assert adapter.query_lookup_and_lock_result(task_id) is None
+        query_calls = [
+            c
+            for c in mq.submit_request.call_args_list
+            if c.args[0] == RequestType.P2P_QUERY_LOOKUP_RESULTS
+        ]
+        assert len(query_calls) == 1
+
+        query_future.set_ready(addresses)
+        bitmap = adapter.query_lookup_and_lock_result(task_id)
+        assert bitmap is not None and bitmap.test(0) is True
+
+
+def test_lookup_submit_is_nonblocking_until_remote_task_id_ready():
+    keys = [_key(0)]
+    addresses = [TransferChannelAddress(offset=100, size=10)]
+    submit_future = _FakeFuture(done=False)
+    with _adapter() as (adapter, mq, _tc_ctx, _tc, _notifier):
+
+        def _dispatch(request_type, payloads, response_cls=None):
+            if request_type == RequestType.P2P_LOOKUP_AND_LOCK:
+                return submit_future
+            if request_type == RequestType.P2P_QUERY_LOOKUP_RESULTS:
+                return _FakeFuture(value=addresses)
+            return _FakeFuture(value=None)
+
+        mq.submit_request.side_effect = _dispatch
+        task_id = adapter.submit_lookup_and_lock_task(keys, _LAYOUT)
+
+        assert adapter.query_lookup_and_lock_result(task_id) is None
+        assert all(
+            c.args[0] != RequestType.P2P_QUERY_LOOKUP_RESULTS
+            for c in mq.submit_request.call_args_list
+        )
+
+        submit_future.set_ready(7)
+        bitmap = adapter.query_lookup_and_lock_result(task_id)
+        assert bitmap is not None and bitmap.test(0) is True
+
+
 def test_lookup_submit_timeout_yields_miss():
     keys = [_key(0), _key(1)]
     with _adapter() as (adapter, mq, _tc_ctx, _tc, _notifier):
@@ -256,6 +332,7 @@ def test_lookup_deadline_expired_yields_miss():
 
         mq.submit_request.side_effect = _dispatch
         task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(task_id) is None
         time.sleep(0.02)
         bitmap = adapter.query_lookup_and_lock_result(task_id)
         assert bitmap is not None
@@ -288,6 +365,11 @@ def test_load_reads_into_local_objects():
         ]
         task_id = adapter.submit_load_task(keys, objects)
 
+        for _ in range(100):
+            if tc_client.submit_read.call_args is not None:
+                break
+            time.sleep(0.01)
+        assert tc_client.submit_read.call_args is not None
         local, remote = tc_client.submit_read.call_args.args
         assert local == [
             TransferChannelAddress(offset=1000, size=10),
@@ -298,7 +380,13 @@ def test_load_reads_into_local_objects():
             adapter._remote_addresses[keys[1]],
         ]
 
-        bitmap = adapter.query_load_result(task_id)
+        assert adapter.query_load_result(task_id) is None
+        bitmap = None
+        for _ in range(100):
+            bitmap = adapter.query_load_result(task_id)
+            if bitmap is not None:
+                break
+            time.sleep(0.01)
         assert bitmap is not None
         assert bitmap.test(0) is True
         assert bitmap.test(1) is False
@@ -316,6 +404,173 @@ def test_load_not_finished_returns_none():
             keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
         )
         assert adapter.query_load_result(task_id) is None
+        assert adapter.query_load_result(task_id) is None
+
+
+def test_load_status_polling_is_throttled_after_pending_result():
+    keys = [_key(0)]
+    with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
+        tc_client.submit_read.return_value = 1
+        tc_client.query_read_status.side_effect = [
+            TransferChannelReadResult(finished=False),
+            TransferChannelReadResult(finished=True, succeeded_mask=[True]),
+        ]
+
+        task_id = adapter.submit_load_task(
+            keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
+        )
+
+        for _ in range(100):
+            assert adapter.query_load_result(task_id) is None
+            if tc_client.query_read_status.call_count == 1:
+                break
+            time.sleep(0.01)
+        assert tc_client.query_read_status.call_count == 1
+
+        for _ in range(5):
+            assert adapter.query_load_result(task_id) is None
+        assert tc_client.query_read_status.call_count == 1
+
+        time.sleep(0.12)
+        bitmap = None
+        for _ in range(100):
+            bitmap = adapter.query_load_result(task_id)
+            if bitmap is not None:
+                break
+            time.sleep(0.01)
+        assert bitmap is not None
+        assert bitmap.test(0) is True
+        assert tc_client.query_read_status.call_count == 2
+
+
+def test_load_submit_read_does_not_block_prefetch_thread():
+    keys = [_key(0)]
+    entered = Event()
+    release = Event()
+    with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
+
+        def _submit_read(local_addresses, remote_addresses):
+            entered.set()
+            release.wait(timeout=5)
+            return 1
+
+        tc_client.submit_read.side_effect = _submit_read
+        tc_client.query_read_status.return_value = TransferChannelReadResult(
+            finished=True, succeeded_mask=[True]
+        )
+
+        start_time = time.monotonic()
+        task_id = adapter.submit_load_task(
+            keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
+        )
+        assert time.monotonic() - start_time < 0.5
+        assert entered.wait(timeout=1)
+
+        start_time = time.monotonic()
+        assert adapter.query_load_result(task_id) is None
+        assert time.monotonic() - start_time < 0.5
+
+        release.set()
+        bitmap = None
+        for _ in range(100):
+            bitmap = adapter.query_load_result(task_id)
+            if bitmap is not None:
+                break
+            time.sleep(0.01)
+        assert bitmap is not None
+        assert bitmap.test(0) is True
+
+
+def test_load_status_check_does_not_block_prefetch_thread():
+    keys = [_key(0)]
+    entered = Event()
+    release = Event()
+    with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
+        tc_client.submit_read.return_value = 1
+
+        def _query_read_status(read_task_id):
+            entered.set()
+            release.wait(timeout=5)
+            return TransferChannelReadResult(finished=True, succeeded_mask=[True])
+
+        tc_client.query_read_status.side_effect = _query_read_status
+        task_id = adapter.submit_load_task(
+            keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
+        )
+
+        start_time = time.monotonic()
+        assert adapter.query_load_result(task_id) is None
+        assert time.monotonic() - start_time < 0.5
+        assert entered.wait(timeout=1)
+        assert adapter.report_status()["outstanding_status_queries"] == 1
+
+        start_time = time.monotonic()
+        assert adapter.query_load_result(task_id) is None
+        assert time.monotonic() - start_time < 0.5
+
+        release.set()
+        bitmap = None
+        for _ in range(100):
+            bitmap = adapter.query_load_result(task_id)
+            if bitmap is not None:
+                break
+            time.sleep(0.01)
+        assert bitmap is not None
+        assert bitmap.test(0) is True
+        for _ in range(100):
+            if adapter.report_status()["outstanding_status_queries"] == 0:
+                break
+            time.sleep(0.01)
+        assert adapter.report_status()["outstanding_status_queries"] == 0
+
+
+def test_blocked_status_check_does_not_block_submit_read():
+    first_key = _key(0)
+    second_key = _key(1)
+    entered = Event()
+    release = Event()
+    with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+        adapter._remote_addresses[first_key] = TransferChannelAddress(
+            offset=100, size=10
+        )
+        adapter._remote_addresses[second_key] = TransferChannelAddress(
+            offset=200, size=10
+        )
+        tc_client.submit_read.side_effect = [1, 2]
+
+        def _query_read_status(read_task_id):
+            entered.set()
+            release.wait(timeout=5)
+            return TransferChannelReadResult(finished=True, succeeded_mask=[True])
+
+        tc_client.query_read_status.side_effect = _query_read_status
+        first_task_id = adapter.submit_load_task(
+            [first_key], [MagicMock(shm_offset=0, shm_byte_length=10)]
+        )
+
+        for _ in range(100):
+            assert adapter.query_load_result(first_task_id) is None
+            if entered.wait(timeout=0.01):
+                break
+        assert entered.is_set()
+
+        start_time = time.monotonic()
+        second_task_id = adapter.submit_load_task(
+            [second_key], [MagicMock(shm_offset=10, shm_byte_length=10)]
+        )
+        assert time.monotonic() - start_time < 0.5
+
+        for _ in range(100):
+            if tc_client.submit_read.call_count >= 2:
+                break
+            time.sleep(0.01)
+        assert tc_client.submit_read.call_count == 2
+        assert adapter.query_load_result(second_task_id) is None
+
+        release.set()
 
 
 def test_load_deadline_expired_yields_failure():
@@ -326,6 +581,12 @@ def test_load_deadline_expired_yields_failure():
         task_id = adapter.submit_load_task(
             keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
         )
+        for _ in range(100):
+            if tc_client.submit_read.call_args is not None:
+                break
+            time.sleep(0.01)
+        assert tc_client.submit_read.call_args is not None
+        assert adapter.query_load_result(task_id) is None
         time.sleep(0.02)
         bitmap = adapter.query_load_result(task_id)
         assert bitmap is not None
@@ -346,6 +607,27 @@ def test_unlock_sends_rpc_and_clears_addresses():
         assert unlock_call.args[0] == RequestType.P2P_UNLOCK_OBJECTS
         assert unlock_call.args[1] == [keys]
         assert keys[0] not in adapter._remote_addresses
+
+
+def test_unlock_keeps_address_until_overlapping_locks_release():
+    key = _key(0)
+    address = TransferChannelAddress(offset=100, size=10)
+    with _adapter() as (adapter, mq, _tc_ctx, _tc, _notifier):
+        mq.submit_request.side_effect = _lookup_side_effect(7, [address])
+
+        first_task_id = adapter.submit_lookup_and_lock_task([key], _LAYOUT)
+        first_bitmap = adapter.query_lookup_and_lock_result(first_task_id)
+        assert first_bitmap is not None and first_bitmap.test(0) is True
+
+        second_task_id = adapter.submit_lookup_and_lock_task([key], _LAYOUT)
+        second_bitmap = adapter.query_lookup_and_lock_result(second_task_id)
+        assert second_bitmap is not None and second_bitmap.test(0) is True
+
+        adapter.submit_unlock([key])
+        assert adapter._remote_addresses[key] == address
+
+        adapter.submit_unlock([key])
+        assert key not in adapter._remote_addresses
 
 
 def test_unlock_empty_is_noop():
@@ -398,8 +680,10 @@ def test_report_status():
         assert status["is_healthy"] is True
         assert status["peer_mq_server_url"] == "tcp://peer:5555"
         assert status["peer_transfer_channel_server_url"] == "peer:7600"
+        assert status["load_workers"] == 1
         assert status["in_flight_lookups"] == 0
         assert status["in_flight_loads"] == 0
+        assert status["outstanding_status_queries"] == 0
 
 
 def test_close_unregisters_fds_and_closes_client():
