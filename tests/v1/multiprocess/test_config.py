@@ -17,10 +17,13 @@ import pytest
 from lmcache.v1.multiprocess.config import (
     CoordinatorConfig,
     MPServerConfig,
+    P2PConfig,
     add_coordinator_args,
     add_mp_server_args,
+    add_p2p_args,
     parse_args_to_coordinator_config,
     parse_args_to_mp_server_config,
+    parse_args_to_p2p_config,
 )
 
 _COORD_ENV = (
@@ -108,6 +111,12 @@ def _parse_mp(argv: list[str]) -> MPServerConfig:
     return parse_args_to_mp_server_config(parser.parse_args(argv))
 
 
+def _parse_p2p(argv: list[str]) -> P2PConfig:
+    parser = argparse.ArgumentParser()
+    add_p2p_args(parser)
+    return parse_args_to_p2p_config(parser.parse_args(argv))
+
+
 def test_instance_id_defaults_to_uuid4():
     # No --instance-id flag => a random UUID v4 is minted.
     config = _parse_mp([])
@@ -127,3 +136,18 @@ def test_instance_id_defaults_are_distinct():
 def test_instance_id_dataclass_default_is_distinct():
     # Direct construction (no CLI) also mints a fresh id per instance.
     assert MPServerConfig().instance_id != MPServerConfig().instance_id
+
+
+def test_p2p_load_workers_defaults_to_one():
+    config = _parse_p2p([])
+    assert config.load_workers == 1
+
+
+def test_p2p_load_workers_flag_is_preserved():
+    config = _parse_p2p(["--p2p-load-workers", "4"])
+    assert config.load_workers == 4
+
+
+def test_invalid_p2p_load_workers_rejected():
+    with pytest.raises(ValueError, match="p2p-load-workers"):
+        _parse_p2p(["--p2p-load-workers", "0"])

@@ -154,6 +154,9 @@ class P2PConfig:
     load_timeout: float = 30.0
     """Seconds before a peer load counts as a failure."""
 
+    load_workers: int = 1
+    """Background workers for peer load submit/status calls."""
+
     transfer_engine: str = "nixl"
     """Transfer-channel implementation to use."""
 
@@ -462,6 +465,12 @@ def add_p2p_args(
         help="Seconds before a peer load counts as a failure. Default is 30.",
     )
     group.add_argument(
+        "--p2p-load-workers",
+        type=int,
+        default=1,
+        help="Background workers for P2P load submit/status calls. Default is 1.",
+    )
+    group.add_argument(
         "--p2p-transfer-engine",
         type=str,
         default="nixl",
@@ -481,11 +490,15 @@ def parse_args_to_p2p_config(
     Returns:
         The configuration object.
     """
+    load_workers = getattr(args, "p2p_load_workers", 1)
+    if load_workers <= 0:
+        raise ValueError("--p2p-load-workers must be a positive integer")
     return P2PConfig(
         advertise_url=getattr(args, "p2p_advertise_url", "") or "",
         listen_url=getattr(args, "p2p_listen_url", "") or "",
         lookup_timeout=getattr(args, "p2p_lookup_timeout", 30.0),
         load_timeout=getattr(args, "p2p_load_timeout", 30.0),
+        load_workers=load_workers,
         transfer_engine=getattr(args, "p2p_transfer_engine", "nixl"),
     )
 

@@ -299,6 +299,7 @@ def _peer(
 def test_reconcile_adds_new_peer():
     """A newly discovered peer gets one P2P L2 adapter with the right urls."""
     controller, ctx = _make_controller()
+    controller._p2p_config = P2PConfig(load_workers=4)
     ctx.storage_manager.add_l2_adapter.return_value = 7
 
     controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
@@ -308,6 +309,7 @@ def test_reconcile_adds_new_peer():
     assert isinstance(config, P2PL2AdapterConfig)
     assert config.peer_mq_server_url == "tcp://10.0.0.2:5555"
     assert config.peer_transfer_channel_server_url == "tc-host:9"
+    assert config.load_workers == 4
     assert controller.report_status()["p2p_peers"] == ["peerA"]
 
 

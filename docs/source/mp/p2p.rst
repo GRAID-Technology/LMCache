@@ -83,6 +83,9 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-load-timeout SECONDS``
      - Deadline for a peer KV read before it counts as a failure
        (default ``30``).
+   * - ``--p2p-load-workers N``
+     - Background worker count for P2P load submit/status calls
+       (default ``1``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
 
