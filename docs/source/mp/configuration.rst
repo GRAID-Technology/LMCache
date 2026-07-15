@@ -216,6 +216,9 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-load-timeout``
      - ``30.0``
      - Seconds before a peer load counts as a failure.
+   * - ``--p2p-load-workers``
+     - ``1``
+     - Background worker count for P2P load submit/status calls.
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.

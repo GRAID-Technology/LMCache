@@ -93,6 +93,8 @@ Commonly used flags include:
    * - ``--p2p-load-timeout SECONDS``
      - Deadline for a peer KV read before it counts as a failure
        (default ``30``).
+   * - ``--p2p-load-workers N``
+     - Background worker count for P2P load submit/status calls (default ``1``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation for P2P reads (default ``nixl``).
    * - ``--trace-level {storage}``
