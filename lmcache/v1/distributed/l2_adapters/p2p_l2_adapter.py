@@ -252,6 +252,29 @@ class P2PL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
     ) -> L2TaskId:
+        return self.submit_lookup_and_lock_task_with_layout_descs(
+            keys,
+            layout_desc,
+            {0: layout_desc},
+        )
+
+    def submit_lookup_and_lock_task_with_layout_descs(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        layout_descs: dict[int, MemoryLayoutDesc],
+    ) -> L2TaskId:
+        """Submit a peer lookup with per-object-group layout descriptors.
+
+        Args:
+            keys: Object keys to look up on the peer.
+            layout_desc: Default memory layout description for compatibility
+                with callers that only understand one layout.
+            layout_descs: Memory layout descriptions keyed by object group id.
+
+        Returns:
+            Local task id for polling the peer lookup result.
+        """
         task_id = self._next_task_id
         self._next_task_id += 1
 
@@ -264,7 +287,7 @@ class P2PL2Adapter(L2AdapterInterface):
         submit_start_time = time.monotonic()
         future = self._mq_client.submit_request(
             RequestType.P2P_LOOKUP_AND_LOCK,
-            [keys, layout_desc],
+            [keys, layout_desc, layout_descs],
             get_response_class(RequestType.P2P_LOOKUP_AND_LOCK),
         )
         self._lookup_tasks[task_id] = _LookupTask(

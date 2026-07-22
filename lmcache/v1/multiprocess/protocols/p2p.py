@@ -33,10 +33,15 @@ def get_protocol_definitions() -> dict[str, ProtocolDefinition]:
         # served peer may promote hits from its own non-P2P L2 into L1 first.
         # Payload:
         #   - keys: list[ObjectKey] - Object keys to look up and lock
-        #   - layout_desc: MemoryLayoutDesc - Memory layout of the objects
+        #   - layout_desc: MemoryLayoutDesc - Default memory layout
+        #   - layout_descs: dict[int, MemoryLayoutDesc] - Layout by object group
         # Returns: int - Task id for querying the lookup status later
         "P2P_LOOKUP_AND_LOCK": ProtocolDefinition(
-            payload_classes=[list[ObjectKey], MemoryLayoutDesc],
+            payload_classes=[
+                list[ObjectKey],
+                MemoryLayoutDesc,
+                dict[int, MemoryLayoutDesc],
+            ],
             response_class=int,
             handler_type=HandlerType.BLOCKING,
         ),

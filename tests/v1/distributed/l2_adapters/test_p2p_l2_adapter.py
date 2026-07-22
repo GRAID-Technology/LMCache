@@ -9,6 +9,7 @@ import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
@@ -28,6 +29,10 @@ _LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 
 def _key(i: int) -> ObjectKey:
     return ObjectKey(chunk_hash=f"hash{i}".encode(), model_name="m", kv_rank=1)
+
+
+def _layout(size: int) -> MemoryLayoutDesc:
+    return MemoryLayoutDesc(shapes=[torch.Size([size])], dtypes=[torch.float16])
 
 
 class _FakeFuture:
@@ -199,11 +204,13 @@ def test_lookup_forwards_layout_desc_and_returns_addresses():
 
         task_id = adapter.submit_lookup_and_lock_task(keys, _LAYOUT)
 
-        # The real layout_desc is forwarded into the lookup payload.
+        # The default layout_desc and fallback per-group map are forwarded into
+        # the lookup payload.
         lookup_call = mq.submit_request.call_args_list[0]
         assert lookup_call.args[0] == RequestType.P2P_LOOKUP_AND_LOCK
-        assert lookup_call.args[1] == [keys, _LAYOUT]
+        assert lookup_call.args[1] == [keys, _LAYOUT, {0: _LAYOUT}]
         assert lookup_call.args[1][1] is _LAYOUT
+        assert lookup_call.args[1][2][0] is _LAYOUT
 
         bitmap = adapter.query_lookup_and_lock_result(task_id)
         assert bitmap is not None
@@ -215,6 +222,33 @@ def test_lookup_forwards_layout_desc_and_returns_addresses():
         assert adapter._remote_addresses[keys[0]] == addresses[0]
         assert adapter._remote_addresses[keys[1]] == addresses[1]
         assert keys[2] not in adapter._remote_addresses
+
+
+def test_lookup_forwards_per_group_layout_descs():
+    keys = [_key(0), _key(1)]
+    layout_descs = {
+        0: _LAYOUT,
+        1: _layout(20971520),
+    }
+    with _adapter() as (adapter, mq, _tc_ctx, _tc, _notifier):
+        mq.submit_request.side_effect = _lookup_side_effect(
+            42,
+            [
+                TransferChannelAddress(offset=-1, size=0),
+                TransferChannelAddress(offset=-1, size=0),
+            ],
+        )
+
+        adapter.submit_lookup_and_lock_task_with_layout_descs(
+            keys,
+            _LAYOUT,
+            layout_descs,
+        )
+
+        lookup_call = mq.submit_request.call_args_list[0]
+        assert lookup_call.args[0] == RequestType.P2P_LOOKUP_AND_LOCK
+        assert lookup_call.args[1] == [keys, _LAYOUT, layout_descs]
+        assert lookup_call.args[1][2] is layout_descs
 
 
 def test_lookup_query_not_ready_then_ready():

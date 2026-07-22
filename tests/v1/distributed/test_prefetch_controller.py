@@ -223,6 +223,25 @@ class BlockingLookupAdapter(L2AdapterInterface):
         self._load_efd.close()
 
 
+class LayoutAwareBlockingLookupAdapter(BlockingLookupAdapter):
+    """L2 adapter that records layout-aware lookup submissions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lookup_layout_descs_by_task: list[dict[int, MemoryLayoutDesc]] = []
+
+    def submit_lookup_and_lock_task_with_layout_descs(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        layout_descs: dict[int, MemoryLayoutDesc],
+    ) -> L2TaskId:
+        task_id = len(self.lookup_keys_by_task)
+        self.lookup_keys_by_task.append(keys)
+        self.lookup_layout_descs_by_task.append(layout_descs)
+        return task_id
+
+
 def make_p2p_descriptor(index: int) -> AdapterDescriptor:
     """Create a P2P AdapterDescriptor for routing-exclusion tests."""
     config = P2PL2AdapterConfig(
@@ -1076,6 +1095,47 @@ class TestMaxInFlight:
             assert status["p2p_extra_in_flight"] == 1
             assert status["p2p_in_flight_limit"] == 2
             assert status["p2p_reserved_in_flight_count"] == 1
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_layout_aware_adapter_receives_per_group_layouts(self, l1_manager):
+        """Adapters with layout-aware lookup receive the full layout map."""
+        adapter = LayoutAwareBlockingLookupAdapter()
+        layout_0 = MemoryLayoutDesc(
+            shapes=[torch.Size([8])],
+            dtypes=[torch.float32],
+        )
+        layout_1 = MemoryLayoutDesc(
+            shapes=[torch.Size([2])],
+            dtypes=[torch.float32],
+        )
+        layout_descs = {0: layout_0, 1: layout_1}
+        keys = [
+            make_object_key(0, object_group_id=0),
+            make_object_key(0, object_group_id=1),
+        ]
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+        )
+        ctrl.start()
+
+        try:
+            ctrl.submit_prefetch_request(
+                keys,
+                layout_0,
+                layout_descs=layout_descs,
+            )
+
+            assert wait_for_condition(
+                lambda: len(adapter.lookup_layout_descs_by_task) == 1
+            )
+            assert adapter.lookup_keys_by_task == [keys]
+            assert adapter.lookup_layout_descs_by_task == [layout_descs]
         finally:
             ctrl.stop()
             adapter.close()

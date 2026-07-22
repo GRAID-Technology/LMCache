@@ -891,7 +891,15 @@ class PrefetchController(StorageControllerInterface):
 
         pending_lookup_tasks: dict[int, L2TaskId] = {}
         for adapter_id, adapter in routing_adapters.items():
-            task_id = adapter.submit_lookup_and_lock_task(keys, layout_desc)
+            submit_with_layout_descs = getattr(
+                adapter,
+                "submit_lookup_and_lock_task_with_layout_descs",
+                None,
+            )
+            if callable(submit_with_layout_descs):
+                task_id = submit_with_layout_descs(keys, layout_desc, layout_descs)
+            else:
+                task_id = adapter.submit_lookup_and_lock_task(keys, layout_desc)
             pending_lookup_tasks[adapter_id] = task_id
 
         request = InFlightPrefetchRequest(

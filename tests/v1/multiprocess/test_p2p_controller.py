@@ -47,6 +47,16 @@ def _make_layout_desc() -> MemoryLayoutDesc:
     )
 
 
+def _make_layout_descs() -> dict[int, MemoryLayoutDesc]:
+    return {
+        0: _make_layout_desc(),
+        1: MemoryLayoutDesc(
+            shapes=[torch.Size([10])],
+            dtypes=[torch.float16],
+        ),
+    }
+
+
 # ============================================================================
 # Protocol definition tests
 # ============================================================================
@@ -64,10 +74,13 @@ def test_p2p_request_types_registered():
 
 
 def test_p2p_lookup_and_lock_protocol():
-    """P2P_LOOKUP_AND_LOCK payload is [list[ObjectKey], MemoryLayoutDesc],
-    returns int, and is BLOCKING."""
+    """P2P_LOOKUP_AND_LOCK includes default and per-group layouts."""
     payload_classes = get_payload_classes(RequestType.P2P_LOOKUP_AND_LOCK)
-    assert payload_classes == [list[ObjectKey], MemoryLayoutDesc]
+    assert payload_classes == [
+        list[ObjectKey],
+        MemoryLayoutDesc,
+        dict[int, MemoryLayoutDesc],
+    ]
     assert get_response_class(RequestType.P2P_LOOKUP_AND_LOCK) is int
     assert get_handler_type(RequestType.P2P_LOOKUP_AND_LOCK) == HandlerType.BLOCKING
 
@@ -121,6 +134,27 @@ def test_memory_layout_desc_empty_mq_roundtrip():
     assert decoded == desc
 
 
+def test_memory_layout_desc_map_mq_roundtrip():
+    """Per-object-group layout descriptors round-trip through the mq dispatch."""
+    descs = _make_layout_descs()
+    decoded = msgspec_decode(
+        msgspec_encode(descs, cls=dict[int, MemoryLayoutDesc]),
+        cls=dict[int, MemoryLayoutDesc],
+    )
+    assert decoded == descs
+    assert all(isinstance(key, int) for key in decoded)
+    assert all(
+        isinstance(shape, torch.Size)
+        for desc in decoded.values()
+        for shape in desc.shapes
+    )
+    assert all(
+        isinstance(dtype, torch.dtype)
+        for desc in decoded.values()
+        for dtype in desc.dtypes
+    )
+
+
 # ============================================================================
 # TransferChannelAddress tests
 # ============================================================================
@@ -157,7 +191,8 @@ def test_lookup_and_lock_submits_l2_prefetch_excluding_p2p_and_returns_task_id()
 
     keys = [_make_key(0), _make_key(1)]
     layout_desc = _make_layout_desc()
-    task_id = controller.p2p_lookup_and_lock(keys, layout_desc)
+    layout_descs = _make_layout_descs()
+    task_id = controller.p2p_lookup_and_lock(keys, layout_desc, layout_descs)
 
     assert task_id == 0
     args, kwargs = ctx.storage_manager.submit_prefetch_task.call_args
@@ -166,8 +201,9 @@ def test_lookup_and_lock_submits_l2_prefetch_excluding_p2p_and_returns_task_id()
     assert kwargs.get("skip_l2", False) is False
     assert kwargs["excluded_l2_adapter_types"] == ("p2p",)
     assert kwargs["bypass_l2_prefetch_limit"] is True
+    assert kwargs["layout_descs"] is layout_descs
     # A second call gets a distinct id.
-    assert controller.p2p_lookup_and_lock(keys, layout_desc) == 1
+    assert controller.p2p_lookup_and_lock(keys, layout_desc, layout_descs) == 1
 
 
 def test_query_lookup_results_builds_addresses_for_prefix():
@@ -178,7 +214,12 @@ def test_query_lookup_results_builds_addresses_for_prefix():
     ctx.storage_manager.submit_prefetch_task.return_value = handle
 
     keys = [_make_key(0), _make_key(1), _make_key(2)]
-    task_id = controller.p2p_lookup_and_lock(keys, _make_layout_desc())
+    layout_desc = _make_layout_desc()
+    task_id = controller.p2p_lookup_and_lock(
+        keys,
+        layout_desc,
+        {0: layout_desc},
+    )
 
     found = MagicMock()
     found.count_leading_ones.return_value = 2
@@ -201,7 +242,12 @@ def test_query_lookup_results_exactly_once():
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         l1_found_indices=()
     )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], _make_layout_desc())
+    layout_desc = _make_layout_desc()
+    task_id = controller.p2p_lookup_and_lock(
+        [_make_key(0)],
+        layout_desc,
+        {0: layout_desc},
+    )
 
     found = MagicMock()
     found.count_leading_ones.return_value = 0
@@ -226,7 +272,12 @@ def test_query_lookup_results_in_progress():
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         l1_found_indices=()
     )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], _make_layout_desc())
+    layout_desc = _make_layout_desc()
+    task_id = controller.p2p_lookup_and_lock(
+        [_make_key(0)],
+        layout_desc,
+        {0: layout_desc},
+    )
 
     ctx.storage_manager.query_prefetch_status.return_value = None
     assert controller.p2p_query_lookup_results(task_id) is None
@@ -259,7 +310,8 @@ def test_report_status_counts_active_jobs():
         l1_found_indices=()
     )
     assert controller.report_status()["active_p2p_lookup_jobs"] == 0
-    controller.p2p_lookup_and_lock([_make_key(0)], _make_layout_desc())
+    layout_desc = _make_layout_desc()
+    controller.p2p_lookup_and_lock([_make_key(0)], layout_desc, {0: layout_desc})
     status = controller.report_status()
     assert status["active_p2p_lookup_jobs"] == 1
     assert status["p2p_enabled"] is False

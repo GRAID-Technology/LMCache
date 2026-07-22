@@ -223,6 +223,7 @@ class P2PController:
         self,
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
+        layout_descs: dict[int, MemoryLayoutDesc],
     ) -> int:
         """Submit a lookup and lock.
 
@@ -231,7 +232,8 @@ class P2PController:
 
         Args:
             keys: the list of object keys to look up and lock.
-            layout_desc: memory layout description of the objects.
+            layout_desc: default memory layout description of the objects.
+            layout_descs: memory layout description by object group.
 
         Returns:
             A unique task id (int) for querying the lookup status later
@@ -248,6 +250,7 @@ class P2PController:
             external_request_id=f"p2p-{task_id}",
             excluded_l2_adapter_types=("p2p",),
             bypass_l2_prefetch_limit=True,
+            layout_descs=layout_descs,
         )
 
         with self._job_lock:
