@@ -601,7 +601,21 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         # Fail fast, before the server handshake below.
         validate_mamba_step_alignment(vllm_config)
-        validate_kv_cache_groups(getattr(self, "_kv_cache_config", None))
+        self._mamba_cache_mode = getattr(
+            vllm_config.cache_config,
+            "mamba_cache_mode",
+            None,
+        )
+        self._enable_prefix_caching = getattr(
+            vllm_config.cache_config,
+            "enable_prefix_caching",
+            None,
+        )
+        validate_kv_cache_groups(
+            getattr(self, "_kv_cache_config", None),
+            self._mamba_cache_mode,
+            self._enable_prefix_caching,
+        )
 
         assert vllm_config.kv_transfer_config is not None
 
@@ -805,7 +819,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # they see the same edited views.
         layout_hints = vllm_layout_hints()
         kv_caches = apply_kv_cache_group_edits(
-            kv_cache_config, kv_caches, layout_hints=layout_hints
+            kv_cache_config,
+            kv_caches,
+            layout_hints=layout_hints,
+            mamba_cache_mode=self._mamba_cache_mode,
+            enable_prefix_caching=self._enable_prefix_caching,
         )
         engine_group_infos = create_engine_group_infos_from_vllm(
             kv_cache_config,

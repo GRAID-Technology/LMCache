@@ -95,14 +95,20 @@ def _leaf_specs(spec: KVCacheSpec) -> list[KVCacheSpec]:
     return [spec]
 
 
-def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
+def validate_kv_cache_groups(
+    kv_cache_config: KVCacheConfig | None,
+    mamba_cache_mode: str | None = None,
+    enable_prefix_caching: bool | None = None,
+) -> None:
     """Reject KV cache group specs the transfer path cannot serve correctly.
 
     Rejected, with one aggregated error listing every offending group:
 
     - ``CrossAttentionSpec`` (encoder-decoder caches).
     - Mamba groups with ``mamba_cache_mode != "align"``: other modes keep no
-      reusable per-block state snapshots.
+      reusable per-block state snapshots. When passed, ``mamba_cache_mode`` is
+      the authoritative vLLM runtime cache mode; otherwise the per-spec field is
+      used for compatibility with vLLM versions that expose it there.
 
     Specs declaring slot compression (``compress_ratio > 1`` /
     ``tq_slot_size > 0``, e.g. DeepSeek-V4) are NOT rejected: they are served
@@ -112,6 +118,13 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
     Args:
         kv_cache_config: vLLM ``KVCacheConfig``; ``None`` skips validation
             (callers without the config validate again at registration).
+        mamba_cache_mode: Optional vLLM ``CacheConfig.mamba_cache_mode``. This
+            is authoritative when provided because some vLLM versions do not
+            copy the runtime mode onto each ``MambaSpec``.
+        enable_prefix_caching: Optional vLLM
+            ``CacheConfig.enable_prefix_caching`` value, included in Mamba
+            validation errors because vLLM reports ``mamba_cache_mode="none"``
+            when prefix caching is disabled.
 
     Raises:
         ValueError: Listing every unsupported group and why.
@@ -124,20 +137,46 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
             kind = get_kv_cache_spec_kind(spec)
             if kind == KVCacheSpecKind.CROSS_ATTENTION:
                 unsupported.append(f"group {group_idx}: CrossAttentionSpec")
-            elif (
-                kind == KVCacheSpecKind.MAMBA
-                and getattr(spec, "mamba_cache_mode", "none") != "align"
-            ):
+            elif kind == KVCacheSpecKind.MAMBA:
+                effective_mamba_cache_mode = (
+                    mamba_cache_mode
+                    if mamba_cache_mode is not None
+                    else getattr(spec, "mamba_cache_mode", "none")
+                )
+                if effective_mamba_cache_mode == "align":
+                    continue
                 unsupported.append(
                     f"group {group_idx}: MambaSpec with mamba_cache_mode="
-                    f"'{getattr(spec, 'mamba_cache_mode', 'none')}' "
+                    f"'{effective_mamba_cache_mode}' "
                     f"(only 'align' keeps reusable state snapshots)"
                 )
     if unsupported:
+        observed_config_parts: list[str] = []
+        if mamba_cache_mode is not None:
+            observed_config_parts.append(
+                f"mamba_cache_mode='{mamba_cache_mode}'"
+            )
+        if enable_prefix_caching is not None:
+            observed_config_parts.append(
+                f"enable_prefix_caching={enable_prefix_caching}"
+            )
+        observed_config = (
+            " LMCache observed vLLM runtime cache config: "
+            + ", ".join(observed_config_parts)
+            + "."
+            if observed_config_parts
+            else ""
+        )
         raise ValueError(
             "LMCache cannot serve this model's KV cache groups: "
             + "; ".join(unsupported)
-            + ". See lmcache/integration/vllm/kv_cache_group_edits.py."
+            + "."
+            + observed_config
+            + " For Mamba-hybrid models, start vLLM with "
+            + "--enable-prefix-caching --mamba-cache-mode align so vLLM "
+            + "snapshots reusable state at block boundaries. See "
+            + "lmcache/integration/vllm/"
+            + "kv_cache_group_edits.py."
         )
 
 
@@ -508,6 +547,8 @@ def apply_kv_cache_group_edits(
     kv_cache_config: KVCacheConfig | None,
     kv_caches: Mapping[str, RegisteredKVCache],
     layout_hints: LayoutHints,
+    mamba_cache_mode: str | None = None,
+    enable_prefix_caching: bool | None = None,
 ) -> dict[str, RegisteredKVCache]:
     """Apply all KV cache group metadata edits for LMCache registration.
 
@@ -521,6 +562,11 @@ def apply_kv_cache_group_edits(
         kv_caches: Registered tensors keyed by layer name. Mamba entries are
             ``[conv_state, ssm_state]`` lists; others are single tensors.
         layout_hints: layout hints from vLLM (see :class:`LayoutHints`).
+        mamba_cache_mode: Optional vLLM ``CacheConfig.mamba_cache_mode`` passed
+            through to :func:`validate_kv_cache_groups`.
+        enable_prefix_caching: Optional vLLM
+            ``CacheConfig.enable_prefix_caching`` passed through to
+            :func:`validate_kv_cache_groups`.
 
     Returns:
         A new ``dict`` with edited layers re-viewed, others untouched.
@@ -531,7 +577,11 @@ def apply_kv_cache_group_edits(
             each rule's ``apply``).
     """
     # Backstop for connectors initialized without a kv_cache_config.
-    validate_kv_cache_groups(kv_cache_config)
+    validate_kv_cache_groups(
+        kv_cache_config,
+        mamba_cache_mode,
+        enable_prefix_caching,
+    )
     if kv_cache_config is None or not kv_cache_config.has_mamba_layers:
         return dict(kv_caches)
 
