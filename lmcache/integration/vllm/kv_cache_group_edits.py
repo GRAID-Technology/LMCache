@@ -321,10 +321,14 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
 
         ``[#blocks / 17, 2, 544, 1, head_size']``
 
-    Cost: before this fix ``kv_caches[:, 0]`` is just the K tensor; after, it
-    interleaves K and V at kernel-page granularity. The bytes round-trip
-    correctly (store and retrieve share the mapping), but the dims are no
-    longer semantic, so content-aware processing does not apply.
+    or, for K/V-axis-first tensors:
+
+        ``[2, #blocks / 17, 544, 1, head_size']``
+
+    Cost: the bytes round-trip correctly (store and retrieve share the
+    mapping), but the dims are no longer semantic for content-aware
+    processing: synthetic pages group adjacent kernel pages into one logical
+    transfer page.
     """
 
     name = "subpaged-attention-view"
@@ -351,10 +355,13 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
     ) -> torch.Tensor:
         """Re-view ``kv_cache`` at logical-block granularity.
 
-        The tensor is kernel-paged as ``(num_kernel_pages, 2,
-        kernel_block_size, num_kv_heads, head_size)``; the result is
-        ``(num_logical_blocks, 2, spec.block_size, num_heads, head_size)``
-        over the same storage.
+        The tensor is kernel-paged as either ``(num_kernel_pages, 2,
+        kernel_block_size, num_kv_heads, head_size)`` or ``(2,
+        num_kernel_pages, kernel_block_size, num_kv_heads, head_size)``. The
+        result replaces kernel pages with logical pages over the same storage.
+        K/V-axis-first tensors preserve their axis order when their pages are
+        strided contiguously per K/V plane; non-contiguous tensors that are
+        block-first storage viewed as K/V-first are restored to block-first.
 
         Raises:
             ValueError: If the layout is not the expected kernel-paged shape,
@@ -362,16 +369,21 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
                 logical block do not tile its page bytes exactly (which would
                 indicate an undeclared packed layout that must not be edited).
         """
-        if not isinstance(kv_cache, torch.Tensor) or kv_cache.shape[1] != 2:
-            got = (
-                tuple(kv_cache.shape)
-                if isinstance(kv_cache, torch.Tensor)
-                else type(kv_cache).__name__
+        if not isinstance(kv_cache, torch.Tensor):
+            raise ValueError(
+                f"expected an attention KV tensor, got {type(kv_cache).__name__}"
             )
+        if not (
+            kv_cache.ndim == 5
+            and (kv_cache.shape[0] == 2 or kv_cache.shape[1] == 2)
+        ):
+            got = tuple(kv_cache.shape)
             raise ValueError(
                 f"expected a (num_blocks, 2, block_size, num_heads, head_size) "
+                f"or (2, num_blocks, block_size, num_heads, head_size) "
                 f"attention KV tensor, got {got}"
             )
+        kv_axis_first = kv_cache.shape[0] == 2
         logical_block_size = spec.block_size
         kernel_block_size = kv_cache.shape[2]
         if logical_block_size % kernel_block_size != 0:
@@ -381,30 +393,75 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
             )
         ratio = logical_block_size // kernel_block_size
 
-        num_kernel_pages = kv_cache.shape[0]
+        num_kernel_pages = kv_cache.shape[1] if kv_axis_first else kv_cache.shape[0]
         if num_kernel_pages % ratio != 0:
             raise ValueError(
                 f"kernel page count {num_kernel_pages} is not a multiple of "
                 f"the logical/kernel block ratio {ratio}"
             )
-        kernel_page_bytes = kv_cache.shape[1:].numel() * kv_cache.element_size()
+        if kv_axis_first:
+            kernel_page_bytes = kv_cache[:, 0].numel() * kv_cache.element_size()
+        else:
+            kernel_page_bytes = kv_cache.shape[1:].numel() * kv_cache.element_size()
         if kernel_page_bytes * ratio != spec.page_size_bytes:
             raise ValueError(
                 f"{ratio} kernel pages ({kernel_page_bytes * ratio} bytes) do "
                 f"not tile the logical page ({spec.page_size_bytes} bytes)"
             )
-        if not kv_cache.is_contiguous():
-            raise ValueError(
-                "kernel-paged attention KV tensor must be contiguous to "
-                "re-view as logical pages"
-            )
-
         num_blocks = num_kernel_pages // ratio
         elems_per_page = spec.page_size_bytes // kv_cache.element_size()
         num_heads, head_size = _synthetic_attention_shape(
             elems_per_page, logical_block_size
         )
-        return kv_cache.view(num_blocks, 2, logical_block_size, num_heads, head_size)
+        if kv_axis_first:
+            if kv_cache.is_contiguous():
+                return kv_cache.view(
+                    2,
+                    num_blocks,
+                    logical_block_size,
+                    num_heads,
+                    head_size,
+                )
+            if kv_cache.stride(1) == kernel_block_size * kv_cache.stride(2):
+                return kv_cache.as_strided(
+                    (2, num_blocks, logical_block_size, num_heads, head_size),
+                    (
+                        kv_cache.stride(0),
+                        ratio * kv_cache.stride(1),
+                        kv_cache.stride(2),
+                        kv_cache.stride(3),
+                        kv_cache.stride(4),
+                    ),
+                )
+            block_first = kv_cache.permute(1, 0, 2, 3, 4)
+            if block_first.is_contiguous():
+                return block_first.view(
+                    num_blocks,
+                    2,
+                    logical_block_size,
+                    num_heads,
+                    head_size,
+                )
+            raise ValueError(
+                "K/V-axis-first kernel-paged attention KV tensor must either "
+                "be contiguous, have contiguous kernel pages within each K/V "
+                "plane, or be a permuted contiguous block-first tensor; got "
+                f"shape={tuple(kv_cache.shape)}, stride={kv_cache.stride()}"
+            )
+
+        if not kv_cache.is_contiguous():
+            raise ValueError(
+                "block-first kernel-paged attention KV tensor must be "
+                "contiguous to re-view as logical pages; got "
+                f"shape={tuple(kv_cache.shape)}, stride={kv_cache.stride()}"
+            )
+        return kv_cache.view(
+            num_blocks,
+            2,
+            logical_block_size,
+            num_heads,
+            head_size,
+        )
 
 
 ######################

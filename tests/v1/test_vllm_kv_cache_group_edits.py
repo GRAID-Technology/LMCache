@@ -9,6 +9,7 @@ import types
 
 # Third Party
 import pytest
+import torch
 
 
 class FakeKVCacheSpecKind(Enum):
@@ -16,6 +17,7 @@ class FakeKVCacheSpecKind(Enum):
     SLIDING_WINDOW = "sliding_window"
     CHUNKED_LOCAL_ATTENTION = "chunked_local"
     SINK_FULL_ATTENTION = "sink_full"
+    MLA_ATTENTION = "mla"
     CROSS_ATTENTION = "cross"
     MAMBA = "mamba"
 
@@ -25,6 +27,7 @@ class FakeKVCacheSpec:
     kind: FakeKVCacheSpecKind
     block_size: int = 16
     mamba_cache_mode: str = "none"
+    page_size_bytes: int = 0
 
 
 @dataclass
@@ -149,6 +152,145 @@ def test_validate_kv_cache_groups_uses_runtime_mamba_mode(
         config,
         mamba_cache_mode="align",
     )
+
+
+@pytest.mark.parametrize(
+    ("kv_cache", "expected_shape"),
+    [
+        (
+            torch.arange(9 * 2 * 4 * 1 * 2, dtype=torch.float32).reshape(
+                9,
+                2,
+                4,
+                1,
+                2,
+            ),
+            (3, 2, 12, 1, 2),
+        ),
+        (
+            torch.arange(2 * 9 * 4 * 1 * 2, dtype=torch.float32).reshape(
+                2,
+                9,
+                4,
+                1,
+                2,
+            ),
+            (2, 3, 12, 1, 2),
+        ),
+    ],
+)
+def test_apply_kv_cache_group_edits_reviews_subpaged_attention_layouts(
+    kv_cache_group_edits: types.ModuleType,
+    kv_cache: torch.Tensor,
+    expected_shape: tuple[int, int, int, int, int],
+) -> None:
+    """Subpaged attention edits preserve both supported K/V axis orders."""
+    config = FakeKVCacheConfig(
+        kv_cache_groups=[
+            FakeKVCacheGroup(
+                ["layer.0"],
+                FakeKVCacheSpec(
+                    kind=FakeKVCacheSpecKind.FULL_ATTENTION,
+                    block_size=12,
+                    page_size_bytes=2 * 12 * 1 * 2 * kv_cache.element_size(),
+                ),
+            )
+        ],
+        has_mamba_layers=True,
+    )
+
+    edited = kv_cache_group_edits.apply_kv_cache_group_edits(
+        config,
+        {"layer.0": kv_cache},
+        layout_hints={},
+        mamba_cache_mode="align",
+        enable_prefix_caching=True,
+    )
+
+    edited_cache = edited["layer.0"]
+    assert edited_cache.shape == expected_shape
+    assert edited_cache.data_ptr() == kv_cache.data_ptr()
+    assert torch.equal(edited_cache.flatten(), kv_cache.flatten())
+
+
+def test_apply_kv_cache_group_edits_reviews_permuted_kv_first_layout(
+    kv_cache_group_edits: types.ModuleType,
+) -> None:
+    """A K/V-first view of block-first storage is restored without copying."""
+    block_first = torch.arange(9 * 2 * 4 * 1 * 2, dtype=torch.float32).reshape(
+        9,
+        2,
+        4,
+        1,
+        2,
+    )
+    kv_cache = block_first.permute(1, 0, 2, 3, 4)
+    config = FakeKVCacheConfig(
+        kv_cache_groups=[
+            FakeKVCacheGroup(
+                ["layer.0"],
+                FakeKVCacheSpec(
+                    kind=FakeKVCacheSpecKind.FULL_ATTENTION,
+                    block_size=12,
+                    page_size_bytes=2 * 12 * 1 * 2 * kv_cache.element_size(),
+                ),
+            )
+        ],
+        has_mamba_layers=True,
+    )
+
+    edited = kv_cache_group_edits.apply_kv_cache_group_edits(
+        config,
+        {"layer.0": kv_cache},
+        layout_hints={},
+        mamba_cache_mode="align",
+        enable_prefix_caching=True,
+    )
+
+    edited_cache = edited["layer.0"]
+    assert edited_cache.shape == (3, 2, 12, 1, 2)
+    assert edited_cache.data_ptr() == kv_cache.data_ptr()
+    assert torch.equal(edited_cache.flatten(), block_first.flatten())
+
+
+def test_apply_kv_cache_group_edits_restrides_kv_plane_contiguous_layout(
+    kv_cache_group_edits: types.ModuleType,
+) -> None:
+    """A non-contiguous K/V-first tensor with contiguous pages stays K/V-first."""
+    base = torch.arange(2 * 9 * 4 * 1 * 4, dtype=torch.float32).reshape(
+        2,
+        9,
+        4,
+        1,
+        4,
+    )
+    kv_cache = base[..., ::2]
+    config = FakeKVCacheConfig(
+        kv_cache_groups=[
+            FakeKVCacheGroup(
+                ["layer.0"],
+                FakeKVCacheSpec(
+                    kind=FakeKVCacheSpecKind.FULL_ATTENTION,
+                    block_size=12,
+                    page_size_bytes=2 * 12 * 1 * 2 * kv_cache.element_size(),
+                ),
+            )
+        ],
+        has_mamba_layers=True,
+    )
+
+    edited = kv_cache_group_edits.apply_kv_cache_group_edits(
+        config,
+        {"layer.0": kv_cache},
+        layout_hints={},
+        mamba_cache_mode="align",
+        enable_prefix_caching=True,
+    )
+
+    edited_cache = edited["layer.0"]
+    assert edited_cache.shape == (2, 3, 12, 1, 2)
+    assert edited_cache.data_ptr() == kv_cache.data_ptr()
+    assert edited_cache.stride() == (144, 48, 4, 4, 2)
 
 
 def test_validate_kv_cache_groups_aggregates_uniform_spec_errors(
