@@ -256,6 +256,11 @@ class LookupModule:
                 )
             )
             return
+        layout_descs = self._ctx.layout_desc_registry.find_layout_descs(
+            model_name, world_size
+        )
+        if layout_descs is None:
+            layout_descs = {0: layout_desc}
 
         extra_count = compute_extra_count(tp_size, world_size)
 
@@ -323,6 +328,7 @@ class LookupModule:
             extra_count=extra_count,
             external_request_id=key.request_id,
             attn_desc=attn_desc,
+            layout_descs=layout_descs,
         )
         self._register_prefetch_job(
             _PrefetchJob(

@@ -2,7 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypedDict
 import threading
 
@@ -45,6 +45,8 @@ class _LayoutDescEntry:
     attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC
     """Cross-chunk attention windows of all object groups, in object-group
     order. Defaults to a single full-attention group."""
+    layout_descs: dict[int, MemoryLayoutDesc] = field(default_factory=dict)
+    """Memory layout descriptor for each object group."""
 
 
 class LayoutDescRegistry:
@@ -68,6 +70,7 @@ class LayoutDescRegistry:
         world_size: int,
         layout_desc: MemoryLayoutDesc,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
+        layout_descs: dict[int, MemoryLayoutDesc] | None = None,
     ) -> None:
         """Register a layout descriptor for a (model_name, world_size) pair.
 
@@ -80,8 +83,11 @@ class LayoutDescRegistry:
             layout_desc: The memory layout descriptor.
             attn_desc: Cross-chunk attention windows of all object groups, in
                 object-group order. Defaults to a single full-attention group.
+            layout_descs: Optional per-object-group descriptors. If omitted,
+                object group 0 uses ``layout_desc`` for backward compatibility.
         """
         key = (model_name, world_size)
+        per_group_layout_descs = dict(layout_descs or {0: layout_desc})
         with self._lock:
             entry = self._registry.get(key)
             if entry is None:
@@ -89,11 +95,13 @@ class LayoutDescRegistry:
                     layout_desc=layout_desc,
                     ref_count=1,
                     attn_desc=attn_desc,
+                    layout_descs=per_group_layout_descs,
                 )
                 return
 
             entry.layout_desc = layout_desc
             entry.attn_desc = attn_desc
+            entry.layout_descs = per_group_layout_descs
             entry.ref_count += 1
 
     def unregister(self, model_name: str, world_size: int) -> None:
@@ -133,6 +141,27 @@ class LayoutDescRegistry:
             if entry is None:
                 return None
             return entry.layout_desc
+
+    def find_layout_descs(
+        self, model_name: str, world_size: int
+    ) -> dict[int, MemoryLayoutDesc] | None:
+        """Look up per-object-group layout descriptors.
+
+        Args:
+            model_name: The model name.
+            world_size: The world size.
+
+        Returns:
+            A copy of the registered object-group layout descriptor mapping,
+            or None if no descriptor is registered.
+        """
+        with self._lock:
+            entry = self._registry.get((model_name, world_size))
+            if entry is None:
+                return None
+            if entry.layout_descs:
+                return dict(entry.layout_descs)
+            return {0: entry.layout_desc}
 
     def find_attn_desc(self, model_name: str, world_size: int) -> AttnWindowDesc:
         """Look up the attention-window descriptor for a pair.

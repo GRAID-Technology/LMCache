@@ -35,6 +35,31 @@ class _FakeGPUContext:
         """No-op teardown (real GPUCacheContext.close deregisters its GDS buffer)."""
 
 
+class _FakeTwoObjectGroupKVLayerGroupsManager:
+    """Minimal manager stub: two object groups."""
+
+    num_object_groups: int = 2
+
+    def get_attn_desc(self) -> Any:
+        """Two object groups with different attention windows."""
+        # First Party
+        from lmcache.v1.distributed.api import AttnWindowDesc
+
+        return AttnWindowDesc(num_chunks_in_sw=[2, -1])
+
+
+class _FakeTwoObjectGroupGPUContext:
+    """GPU context stub with two object groups."""
+
+    num_layers: int = 2
+    kv_layer_groups_manager: _FakeTwoObjectGroupKVLayerGroupsManager = (
+        _FakeTwoObjectGroupKVLayerGroupsManager()
+    )
+
+    def close(self) -> None:
+        """No-op teardown."""
+
+
 class _FakeDeviceHostFuncDispatcher:
     """No-op dispatcher to avoid starting native completion threads."""
 
@@ -142,6 +167,81 @@ def test_unregister_one_shared_gpu_layout_keeps_registry_until_last_instance(
     assert ctx.layout_desc_registry.find("shared-model", 1) is None
 
 
+def test_register_kv_cache_records_each_object_group_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_native_storage_ops: Any,
+) -> None:
+    """LMCache-driven registration stores per-object-group layouts."""
+    # First Party
+    from lmcache.utils import EngineType
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+    from lmcache.v1.multiprocess.modules import (
+        lmcache_driven_transfer as lmcache_driven_transfer_mod,
+    )
+
+    layout_0 = MemoryLayoutDesc(
+        shapes=[torch.Size([10, 2, 16, 16, 256])],
+        dtypes=[torch.bfloat16],
+    )
+    layout_1 = MemoryLayoutDesc(
+        shapes=[torch.Size([10, 2, 32, 4, 512])],
+        dtypes=[torch.bfloat16],
+    )
+    layouts = {0: layout_0, 1: layout_1}
+    ctx = MagicMock()
+    ctx.chunk_size = 16
+    ctx.layout_desc_registry = LayoutDescRegistry()
+
+    def fake_create_cache_context(
+        kv_caches: object,
+        lmcache_tokens_per_chunk: int,
+        layout_hints: object = None,
+        engine_group_infos: object = (),
+        engine_type: object = None,
+        separate_object_groups: bool = False,
+    ) -> _FakeTwoObjectGroupGPUContext:
+        """Return a fake cache context with two object groups."""
+        return _FakeTwoObjectGroupGPUContext()
+
+    def fake_layout_desc(
+        gpu_context: _FakeTwoObjectGroupGPUContext,
+        num_tokens: int,
+        object_group_id: int = 0,
+    ) -> MemoryLayoutDesc:
+        """Return a distinct layout for each object group."""
+        return layouts[object_group_id]
+
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "DeviceHostFuncDispatcher",
+        _FakeDeviceHostFuncDispatcher,
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "create_cache_context",
+        fake_create_cache_context,
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "get_layout_desc",
+        fake_layout_desc,
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod.torch_dev,
+        "empty_cache",
+        lambda: None,
+        raising=False,
+    )
+
+    module = lmcache_driven_transfer_mod.LMCacheDrivenTransferModule(ctx)
+    module.register_kv_cache(1, [], "hybrid-model", 1, EngineType.VLLM, {}, [])
+
+    layout_descs = ctx.layout_desc_registry.find_layout_descs("hybrid-model", 1)
+
+    assert layout_descs == layouts
+
+
 def _layout() -> Any:
     """A minimal layout descriptor for registry tests."""
     # First Party
@@ -162,6 +262,37 @@ def test_registry_attn_desc_roundtrip() -> None:
     )
 
     assert registry.find_attn_desc("m", 2).num_chunks_in_sw == [-1, 2]
+
+
+def test_registry_layout_descs_roundtrip() -> None:
+    """register stores per-object-group layout descriptors."""
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    layout_0 = _layout()
+    layout_1 = _layout()
+    registry = LayoutDescRegistry()
+    registry.register("m", 1, layout_0, layout_descs={0: layout_0, 1: layout_1})
+
+    layout_descs = registry.find_layout_descs("m", 1)
+
+    assert layout_descs == {0: layout_0, 1: layout_1}
+
+
+def test_registry_layout_descs_updated_on_reregister() -> None:
+    """Re-registering the same pair refreshes object-group layouts."""
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    layout_0 = _layout()
+    layout_1 = _layout()
+    registry = LayoutDescRegistry()
+    registry.register("m", 1, layout_0, layout_descs={0: layout_0})
+    registry.register("m", 1, layout_1, layout_descs={0: layout_0, 1: layout_1})
+
+    layout_descs = registry.find_layout_descs("m", 1)
+
+    assert layout_descs == {0: layout_0, 1: layout_1}
 
 
 def test_registry_attn_desc_raises_when_unregistered() -> None:

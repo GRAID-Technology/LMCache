@@ -143,6 +143,7 @@ class _PendingPrefetchRequest:
     request_id: PrefetchRequestId
     keys: list[ObjectKey]
     layout_desc: MemoryLayoutDesc
+    layout_descs: dict[int, MemoryLayoutDesc]
     extra_count: int
     policy: TrimPolicy
     attn_desc: AttnWindowDesc
@@ -160,6 +161,9 @@ class InFlightPrefetchRequest:
     keys: list[ObjectKey]
     layout_desc: MemoryLayoutDesc
     phase: PrefetchPhase
+    layout_descs: dict[int, MemoryLayoutDesc] = field(default_factory=dict)
+    """Memory layout descriptor for each object group."""
+
     extra_count: int = 0
     """Extra read locks per key (on top of the default 1) to acquire when
     transitioning from write-locked to read-locked.  Must match the
@@ -363,6 +367,7 @@ class PrefetchController(StorageControllerInterface):
         mode: PrefetchMode = PrefetchMode.LOOKUP,
         excluded_adapter_types: tuple[str, ...] = (),
         bypass_max_in_flight: bool = False,
+        layout_descs: dict[int, MemoryLayoutDesc] | None = None,
     ) -> PrefetchRequestId:
         """
         Submit a prefetch request for the given keys.
@@ -401,6 +406,8 @@ class PrefetchController(StorageControllerInterface):
                 reserve above ``max_in_flight``. This preserves emergency
                 capacity for peer-to-peer lookups without allowing unbounded
                 prefetch concurrency.
+            layout_descs: Optional per-object-group memory layouts. If omitted,
+                every key uses ``layout_desc``.
 
         Returns:
             A request ID for tracking via query_prefetch_result.
@@ -413,6 +420,7 @@ class PrefetchController(StorageControllerInterface):
                     request_id=request_id,
                     keys=keys,
                     layout_desc=layout_desc,
+                    layout_descs=dict(layout_descs or {0: layout_desc}),
                     extra_count=extra_count,
                     policy=policy,
                     attn_desc=attn_desc,
@@ -816,6 +824,7 @@ class PrefetchController(StorageControllerInterface):
                 request.request_id,
                 request.keys,
                 request.layout_desc,
+                request.layout_descs,
                 request.extra_count,
                 request.policy,
                 request.attn_desc,
@@ -857,6 +866,7 @@ class PrefetchController(StorageControllerInterface):
         request_id: PrefetchRequestId,
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
+        layout_descs: dict[int, MemoryLayoutDesc],
         extra_count: int = 0,
         policy: TrimPolicy = TrimPolicy.PREFIX,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
@@ -888,6 +898,7 @@ class PrefetchController(StorageControllerInterface):
             request_id=request_id,
             keys=keys,
             layout_desc=layout_desc,
+            layout_descs=layout_descs,
             phase=PrefetchPhase.LOOKUP,
             extra_count=extra_count,
             policy=policy,
@@ -972,12 +983,28 @@ class PrefetchController(StorageControllerInterface):
             retentions = self._policy.select_l1_retentions(
                 keys_to_reserve,
             )
-        write_results = l1_mgr.reserve_write(
-            keys=keys_to_reserve,
-            is_temporary=[not r for r in retentions],
-            layout_desc=request.layout_desc,
-            mode="new",
-        )
+        write_results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]] = {}
+        grouped_reservations: dict[
+            int, list[tuple[ObjectKey, bool]]
+        ] = defaultdict(list)
+        for key, retention in zip(keys_to_reserve, retentions, strict=True):
+            grouped_reservations[key.object_group_id].append((key, retention))
+
+        for object_group_id, group_entries in grouped_reservations.items():
+            group_layout_desc = request.layout_descs.get(
+                object_group_id,
+                request.layout_desc,
+            )
+            group_keys = [key for key, _ in group_entries]
+            group_is_temporary = [not retention for _, retention in group_entries]
+            write_results.update(
+                l1_mgr.reserve_write(
+                    keys=group_keys,
+                    is_temporary=group_is_temporary,
+                    layout_desc=group_layout_desc,
+                    mode="new",
+                )
+            )
 
         # Step 4: filter to successfully reserved keys
         reserved_key_set: set[ObjectKey] = set()
