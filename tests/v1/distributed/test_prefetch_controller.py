@@ -67,12 +67,13 @@ if not torch_dev.is_available():
 # =============================================================================
 
 
-def make_object_key(chunk_id: int) -> ObjectKey:
+def make_object_key(chunk_id: int, object_group_id: int = 0) -> ObjectKey:
     """Create a test ObjectKey with the given chunk ID."""
     return ObjectKey(
         chunk_hash=ObjectKey.IntHash2Bytes(chunk_id),
         model_name="test_model",
         kv_rank=0,
+        object_group_id=object_group_id,
     )
 
 
@@ -352,6 +353,55 @@ class TestSingleAdapterPrefetch:
         # Cleanup: release read locks
         l1_manager.finish_read(keys)
 
+        ctrl.stop()
+        adapter.close()
+
+    def test_mixed_object_groups_use_matching_layouts(self, l1_manager):
+        """L1 reserve_write uses each key's object-group layout."""
+        adapter = make_adapter()
+        layout_0 = MemoryLayoutDesc(
+            shapes=[torch.Size([8])],
+            dtypes=[torch.float32],
+        )
+        layout_1 = MemoryLayoutDesc(
+            shapes=[torch.Size([2])],
+            dtypes=[torch.float32],
+        )
+        keys = [
+            make_object_key(0, object_group_id=0),
+            make_object_key(0, object_group_id=1),
+        ]
+
+        store_keys_in_l2(adapter, [keys[0]], layout_0)
+        store_keys_in_l2(adapter, [keys[1]], layout_1)
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+        )
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            PrefetchRequestSpec(
+                keys=keys,
+                group_layout_descs={0: layout_0, 1: layout_1},
+                attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, -1]),
+            )
+        )
+        result = wait_for_prefetch_result(ctrl, req_id)
+
+        assert result == 2
+        read_results = l1_manager.unsafe_read(keys)
+        obj_0 = read_results[keys[0]][1]
+        obj_1 = read_results[keys[1]][1]
+        assert obj_0 is not None
+        assert obj_1 is not None
+        assert obj_0.get_size() == 8 * 4
+        assert obj_1.get_size() == 2 * 4
+
+        l1_manager.finish_read(keys)
         ctrl.stop()
         adapter.close()
 
