@@ -175,6 +175,17 @@ def trim_load_plan_with_mask(
     return trimmed_plan
 
 
+def adapter_type_is_allowed(
+    type_name: str,
+    included_adapter_types: tuple[str, ...],
+    excluded_adapter_types: tuple[str, ...],
+) -> bool:
+    """Return whether an adapter type passes include/exclude filters."""
+    if type_name in excluded_adapter_types:
+        return False
+    return not included_adapter_types or type_name in included_adapter_types
+
+
 # Poll timeout in milliseconds for the prefetch loop
 PREFETCH_LOOP_POLL_TIMEOUT_MS = 500
 
@@ -242,9 +253,8 @@ class InFlightPrefetchRequest:
     """Maps object_group_id to that group's layout (one ``MemoryLayoutDesc``
     describes a single group's MemoryObj). Covers every object group."""
 
-    # Adapter type names that this request must not route through. Used by
-    # P2P-served lookups to allow local L2 promotion while preventing recursive
-    # peer-to-peer fetches.
+    # Adapter type filters for lookup and load routing.
+    included_adapter_types: tuple[str, ...] = ()
     excluded_adapter_types: tuple[str, ...] = ()
     # True when this in-flight request occupies a reserved P2P lane above the
     # normal max_in_flight cap (see bypass_max_in_flight).
@@ -940,6 +950,7 @@ class PrefetchController(StorageControllerInterface):
             mode=spec.mode,
             group_layout_descs=spec.group_layout_descs,
             l1_readlocks=l1_readlocks,
+            included_adapter_types=spec.included_adapter_types,
             excluded_adapter_types=spec.excluded_adapter_types,
             uses_p2p_reserved_slot=uses_p2p_reserved_slot,
         )
@@ -950,8 +961,11 @@ class PrefetchController(StorageControllerInterface):
             adapter_id: adapter
             for adapter_id, adapter in self._l2_adapters.items()
             if adapter_id not in self._draining
-            and self._adapter_descriptors[adapter_id].type_name
-            not in spec.excluded_adapter_types
+            and adapter_type_is_allowed(
+                self._adapter_descriptors[adapter_id].type_name,
+                spec.included_adapter_types,
+                spec.excluded_adapter_types,
+            )
         }
         if not routing_adapters:
             # No live L2 adapters: finish with whatever L1 alone serves.
@@ -1004,7 +1018,11 @@ class PrefetchController(StorageControllerInterface):
             desc
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
-            and desc.type_name not in request.excluded_adapter_types
+            and adapter_type_is_allowed(
+                desc.type_name,
+                request.included_adapter_types,
+                request.excluded_adapter_types,
+            )
         ]
         load_plan = self._policy.select_load_plan(
             request.keys,

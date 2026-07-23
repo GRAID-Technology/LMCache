@@ -644,6 +644,40 @@ class TestMultiAdapterPrefetch:
         for a in adapters:
             a.close()
 
+    def test_included_adapter_type_limits_routing(self, l1_manager):
+        """Only explicitly included adapter types contribute hits."""
+        adapters = [make_adapter(), make_adapter()]
+        descriptors = [make_p2p_descriptor(0), make_descriptor(1)]
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+
+        store_keys_in_l2(adapters[0], keys[:1], layout)
+        store_keys_in_l2(adapters[1], keys, layout)
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=adapters,
+            adapter_descriptors=descriptors,
+            policy=DefaultPrefetchPolicy(),
+        )
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            PrefetchRequestSpec(
+                keys,
+                {0: layout},
+                included_adapter_types=("p2p",),
+            )
+        )
+        result = wait_for_prefetch_result(ctrl, req_id)
+
+        assert result == 1, f"Expected only the P2P prefix hit, got {result}"
+
+        l1_manager.finish_read(keys[:1])
+        ctrl.stop()
+        for adapter in adapters:
+            adapter.close()
+
     def test_overlap_first_wins(self, l1_manager):
         """Both adapters have key 1. Adapter 0 (lower index) loads it."""
         adapters = [make_adapter(), make_adapter()]

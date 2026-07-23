@@ -180,6 +180,7 @@ def test_lookup_and_lock_submits_l2_prefetch_excluding_p2p_and_returns_task_id()
     assert spec.keys == keys
     assert spec.group_layout_descs is group_layout_descs
     assert kwargs.get("skip_l2", False) is False
+    assert spec.included_adapter_types == ("fs_native", "fs", "raw_block")
     assert spec.excluded_adapter_types == ("p2p",)
     assert spec.policy is TrimPolicy.SPARSE
     assert spec.bypass_max_in_flight is True
