@@ -406,6 +406,7 @@ class StorageManager:
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         skip_l2: bool = False,
         mode: PrefetchMode = PrefetchMode.LOOKUP,
+        included_l2_adapter_types: tuple[str, ...] = (),
         excluded_l2_adapter_types: tuple[str, ...] = (),
         bypass_l2_prefetch_limit: bool = False,
         layout_descs: dict[int, MemoryLayoutDesc] | None = None,
@@ -431,6 +432,9 @@ class StorageManager:
             mode: The prefetch intent (see :class:`PrefetchMode`).  ``WARM``
                 retains loaded keys and pins none; ``LOOKUP`` (default) pins
                 them for an imminent reader and follows the policy.
+            included_l2_adapter_types: L2 adapter type names to allow while
+                serving this request. Empty means all adapter types are allowed
+                unless excluded.
             excluded_l2_adapter_types: L2 adapter type names to skip while
                 serving this request.
             bypass_l2_prefetch_limit: If True, L2 prefetch work for this
@@ -454,6 +458,7 @@ class StorageManager:
                     policy=policy,
                     attn_desc=attn_desc,
                     mode=mode,
+                    included_adapter_types=included_l2_adapter_types,
                     excluded_adapter_types=excluded_l2_adapter_types,
                     bypass_max_in_flight=bypass_l2_prefetch_limit,
                     layout_descs=layout_descs,
@@ -511,6 +516,7 @@ class StorageManager:
                     policy=TrimPolicy.SPARSE,
                     attn_desc=attn_desc,
                     mode=mode,
+                    included_adapter_types=included_l2_adapter_types,
                     excluded_adapter_types=excluded_l2_adapter_types,
                     bypass_max_in_flight=bypass_l2_prefetch_limit,
                     layout_descs=layout_descs,
@@ -580,6 +586,7 @@ class StorageManager:
                 attn_desc=attn_desc,
                 policy=policy,
                 mode=mode,
+                included_adapter_types=included_l2_adapter_types,
                 excluded_adapter_types=excluded_l2_adapter_types,
                 bypass_max_in_flight=bypass_l2_prefetch_limit,
                 layout_descs=layout_descs,

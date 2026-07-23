@@ -33,6 +33,9 @@ from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
 )
+from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+    FSNativeL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -248,6 +251,12 @@ def make_p2p_descriptor(index: int) -> AdapterDescriptor:
         peer_mq_server_url="ipc://test-peer-mq",
         peer_transfer_channel_server_url="tcp://127.0.0.1:12345",
     )
+    return AdapterDescriptor(index=index, config=config)
+
+
+def make_fs_native_descriptor(index: int) -> AdapterDescriptor:
+    """Create an fs_native AdapterDescriptor for routing-allowlist tests."""
+    config = FSNativeL2AdapterConfig(base_path="/tmp/lmcache-test-fs-native")
     return AdapterDescriptor(index=index, config=config)
 
 
@@ -637,6 +646,42 @@ class TestMultiAdapterPrefetch:
         result = wait_for_prefetch_result(ctrl, req_id)
 
         assert result == 1, f"Expected only the non-P2P prefix hit, got {result}"
+
+        read_results = l1_manager.unsafe_read(keys[:1])
+        assert read_results[keys[0]][0] == L1Error.SUCCESS
+
+        missing_results = l1_manager.reserve_read(keys[1:])
+        assert missing_results[keys[1]][0] == L1Error.KEY_NOT_EXIST
+
+        l1_manager.finish_read(keys[:1])
+        ctrl.stop()
+        for a in adapters:
+            a.close()
+
+    def test_included_adapter_type_limits_routing(self, l1_manager):
+        """Included adapter types are the only adapters used for lookup/load."""
+        adapters = [make_adapter(), make_adapter()]
+        descriptors = [make_descriptor(0), make_fs_native_descriptor(1)]
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+
+        store_keys_in_l2(adapters[0], keys, layout)
+        store_keys_in_l2(adapters[1], keys[:1], layout)
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=adapters,
+            adapter_descriptors=descriptors,
+            policy=DefaultPrefetchPolicy(),
+        )
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            keys, layout, included_adapter_types=("fs_native",)
+        )
+        result = wait_for_prefetch_result(ctrl, req_id)
+
+        assert result == 1, f"Expected only the fs_native prefix hit, got {result}"
 
         read_results = l1_manager.unsafe_read(keys[:1])
         assert read_results[keys[0]][0] == L1Error.SUCCESS

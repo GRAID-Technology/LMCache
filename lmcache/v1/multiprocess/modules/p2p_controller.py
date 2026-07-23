@@ -46,6 +46,9 @@ _INVALID_ADDRESS = TransferChannelAddress(offset=-1, size=0)
 # Consecutive missed polls a peer may be absent before its adapter is removed.
 _MAX_MISSES = 3
 
+# P2P-served L2 staging is limited to supported local storage adapters.
+_P2P_LOCAL_L2_TRANSFER_ADAPTER_TYPES = ("fs_native", "fs", "raw_block")
+
 
 class _P2PState(Enum):
     """Registration state of this instance as seen by the coordinator."""
@@ -242,12 +245,14 @@ class P2PController:
             task_id = self._next_task_id
             self._next_task_id += 1
 
-        # Allow local L2 -> L1 staging on this peer, but avoid recursive P2P
-        # lookup chains by excluding P2P L2 adapters from this served request.
+        # Allow supported local L2 -> L1 staging on this peer, but avoid
+        # recursive P2P lookup chains by excluding P2P L2 adapters from this
+        # served request.
         handle = self._ctx.storage_manager.submit_prefetch_task(
             keys,
             layout_desc,
             external_request_id=f"p2p-{task_id}",
+            included_l2_adapter_types=_P2P_LOCAL_L2_TRANSFER_ADAPTER_TYPES,
             excluded_l2_adapter_types=("p2p",),
             bypass_l2_prefetch_limit=True,
             layout_descs=layout_descs,

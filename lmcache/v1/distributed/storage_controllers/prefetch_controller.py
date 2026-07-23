@@ -121,6 +121,17 @@ def trim_load_plan_with_mask(
     return trimmed_plan
 
 
+def adapter_type_is_allowed(
+    type_name: str,
+    included_adapter_types: tuple[str, ...],
+    excluded_adapter_types: tuple[str, ...],
+) -> bool:
+    """Return whether an adapter type passes include/exclude routing filters."""
+    if type_name in excluded_adapter_types:
+        return False
+    return not included_adapter_types or type_name in included_adapter_types
+
+
 # Poll timeout in milliseconds for the prefetch loop
 PREFETCH_LOOP_POLL_TIMEOUT_MS = 500
 
@@ -148,6 +159,7 @@ class _PendingPrefetchRequest:
     policy: TrimPolicy
     attn_desc: AttnWindowDesc
     mode: PrefetchMode
+    included_adapter_types: tuple[str, ...]
     excluded_adapter_types: tuple[str, ...]
     bypass_max_in_flight: bool
     uses_p2p_reserved_slot: bool = False
@@ -197,9 +209,10 @@ class InFlightPrefetchRequest:
     # Load phase: keys that were write-reserved in L1
     write_reserved_keys: list[ObjectKey] = field(default_factory=list)
     write_reserved_objs: dict[ObjectKey, "MemoryObj"] = field(default_factory=dict)
-    # Adapter type names that this request must not route through. Used by
-    # P2P-served lookups to allow local L2 promotion while preventing recursive
-    # peer-to-peer fetches.
+    # Adapter type filters for lookup and load routing. Used by P2P-served
+    # lookups to allow local L2 promotion from specific adapter types while
+    # preventing recursive peer-to-peer fetches.
+    included_adapter_types: tuple[str, ...] = ()
     excluded_adapter_types: tuple[str, ...] = ()
     uses_p2p_reserved_slot: bool = False
 
@@ -365,6 +378,7 @@ class PrefetchController(StorageControllerInterface):
         policy: TrimPolicy = TrimPolicy.PREFIX,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         mode: PrefetchMode = PrefetchMode.LOOKUP,
+        included_adapter_types: tuple[str, ...] = (),
         excluded_adapter_types: tuple[str, ...] = (),
         bypass_max_in_flight: bool = False,
         layout_descs: dict[int, MemoryLayoutDesc] | None = None,
@@ -400,6 +414,9 @@ class PrefetchController(StorageControllerInterface):
                 forces every loaded key permanent and acquires no read lock;
                 ``LOOKUP`` defers retention to the configured
                 :class:`PrefetchPolicy` and read-locks loaded keys.
+            included_adapter_types: L2 adapter type names to allow for this
+                request. Empty means all adapter types are allowed unless
+                excluded.
             excluded_adapter_types: L2 adapter type names to skip for this
                 request.
             bypass_max_in_flight: If True, the request may use the bounded P2P
@@ -425,6 +442,7 @@ class PrefetchController(StorageControllerInterface):
                     policy=policy,
                     attn_desc=attn_desc,
                     mode=mode,
+                    included_adapter_types=included_adapter_types,
                     excluded_adapter_types=excluded_adapter_types,
                     bypass_max_in_flight=bypass_max_in_flight,
                 )
@@ -829,6 +847,7 @@ class PrefetchController(StorageControllerInterface):
                 request.policy,
                 request.attn_desc,
                 request.mode,
+                request.included_adapter_types,
                 request.excluded_adapter_types,
                 request.uses_p2p_reserved_slot,
             )
@@ -871,6 +890,7 @@ class PrefetchController(StorageControllerInterface):
         policy: TrimPolicy = TrimPolicy.PREFIX,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         mode: PrefetchMode = PrefetchMode.LOOKUP,
+        included_adapter_types: tuple[str, ...] = (),
         excluded_adapter_types: tuple[str, ...] = (),
         uses_p2p_reserved_slot: bool = False,
     ) -> None:
@@ -882,8 +902,11 @@ class PrefetchController(StorageControllerInterface):
             adapter_id: adapter
             for adapter_id, adapter in self._l2_adapters.items()
             if adapter_id not in self._draining
-            and self._adapter_descriptors[adapter_id].type_name
-            not in excluded_adapter_types
+            and adapter_type_is_allowed(
+                self._adapter_descriptors[adapter_id].type_name,
+                included_adapter_types,
+                excluded_adapter_types,
+            )
         }
         if not routing_adapters:
             self._complete_request(request_id, Bitmap(len(keys)))
@@ -913,6 +936,7 @@ class PrefetchController(StorageControllerInterface):
             attn_desc=attn_desc,
             mode=mode,
             pending_lookup_tasks=pending_lookup_tasks,
+            included_adapter_types=included_adapter_types,
             excluded_adapter_types=excluded_adapter_types,
             uses_p2p_reserved_slot=uses_p2p_reserved_slot,
         )
@@ -948,7 +972,11 @@ class PrefetchController(StorageControllerInterface):
             desc
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
-            and desc.type_name not in request.excluded_adapter_types
+            and adapter_type_is_allowed(
+                desc.type_name,
+                request.included_adapter_types,
+                request.excluded_adapter_types,
+            )
         ]
         load_plan = self._policy.select_load_plan(
             request.keys,
