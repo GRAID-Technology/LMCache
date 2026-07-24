@@ -1091,6 +1091,10 @@ class LMCacheMPWorkerAdapter:
         self.retrieve_futures: dict[
             str, tuple[MessagingFuture[RetrieveResult], list[int]]
         ] = {}
+        # Retrieve completions returned in the previous worker output. Keep one
+        # generation so an immediately following cancellation does not also
+        # return the same request through finished_sending.
+        self._recently_finished_retrieves: set[str] = set()
         # The IPC handle is not enough by itself; CUDA needs the exporting
         # event object to stay alive until the consumer is done with it.
         self.store_events: dict[str, _IpcEvent] = {}
@@ -1568,15 +1572,26 @@ class LMCacheMPWorkerAdapter:
         if self.dispatcher is not None:
             dispatch(self.dispatcher, "reclaim")
 
+        # A canceled retrieve must complete through finished_recving, which is
+        # the only safe point for vLLM to reuse blocks that may still be written.
+        # Suppress finished_sending for pending, dropped, or just-completed
+        # retrieves so each canceled request has exactly one terminal signal.
+        recently_finished_retrieves = self._recently_finished_retrieves
+        self._recently_finished_retrieves = set()
+        cancelled_retrieves = finished_req_ids_from_engine.intersection(
+            set(self.retrieve_futures)
+            | self._dropped_retrieves
+            | recently_finished_retrieves
+        )
+
         # If unhealthy, drain all pending futures immediately
         if not self.is_healthy:
             finished_stores = set(self.store_futures.keys())
-            finished_retrieves = set()
+            finished_retrieves = set(self.retrieve_futures)
             for request_id, (
                 _r_future,
                 r_block_ids,
             ) in self.retrieve_futures.items():
-                finished_retrieves.add(request_id)
                 self.error_block_ids.update(r_block_ids)
             self.store_futures.clear()
             self.retrieve_futures.clear()
@@ -1595,12 +1610,11 @@ class LMCacheMPWorkerAdapter:
             ret_stores = self._process_finished_stores(
                 finished_stores, finished_req_ids_from_engine
             )
-            # A request may have a pending retrieve AND appear in
-            # finished_req_ids_from_engine (it ran without loading KV after
-            # the server died).  The scheduler processes finished_recving
-            # first and deletes the request, so we must not also report it
-            # in finished_sending.
+            # vLLM processes finished_recving first. Never return the same
+            # request through finished_sending in this or the following output.
             ret_stores -= finished_retrieves
+            ret_stores -= cancelled_retrieves
+            self._recently_finished_retrieves = set(finished_retrieves)
             return ret_stores, finished_retrieves
 
         finished_stores = set()
@@ -1643,10 +1657,7 @@ class LMCacheMPWorkerAdapter:
             self.retrieve_events.pop(request_id, None)
 
         # Retrieves dropped while unhealthy still must be reported,
-        # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS. No
-        # finished_sending dedup is needed (unlike the unhealthy branch): a
-        # dropped retrieve's request is parked in WAITING_FOR_REMOTE_KVS until
-        # this report, so it cannot also be engine-finished in the same call.
+        # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
         # Swap-drain so a concurrent submit_retrieve_request add is never lost.
         dropped = self._dropped_retrieves
         self._dropped_retrieves = set()
@@ -1656,6 +1667,9 @@ class LMCacheMPWorkerAdapter:
         ret_stores = self._process_finished_stores(
             finished_stores, finished_req_ids_from_engine
         )
+        ret_stores -= finished_retrieves
+        ret_stores -= cancelled_retrieves
+        self._recently_finished_retrieves = set(finished_retrieves)
 
         # the invocation of `get_finished` means that
         # these requests' KV caches are already fully stored.

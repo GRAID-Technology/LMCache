@@ -385,6 +385,61 @@ def test_retrieve_keeps_event_until_future_finishes(fake_adapter):
     assert event_ref() is None
 
 
+def test_cancelled_retrieve_completion_is_not_reported(fake_adapter):
+    """Cancellation waits for retrieve completion and reports it once."""
+    adapter, _send_mock, _future = fake_adapter
+    cuda_future = MagicMock(name="cuda_future")
+    cuda_future.query.return_value = False
+    transfer_ctx = MagicMock()
+    transfer_ctx.submit_retrieve.return_value = cuda_future
+    adapter.transfer_ctx = transfer_ctx
+
+    event = FakeCudaEvent()
+    event_ref = weakref.ref(event)
+    adapter.submit_retrieve_request("req-1", _op([[7]]), event)
+    transfer_ctx.reset_mock()
+    del event
+    gc.collect()
+
+    finished_stores, finished_retrieves = adapter.get_finished({"req-1"})
+
+    assert finished_stores == set()
+    assert finished_retrieves == set()
+    assert event_ref() is not None
+
+    cuda_future.query.return_value = True
+    cuda_future.result.return_value = True
+    finished_stores, finished_retrieves = adapter.get_finished(set())
+
+    assert finished_stores == set()
+    assert finished_retrieves == {"req-1"}
+    gc.collect()
+    assert event_ref() is None
+
+
+def test_cancel_after_retrieve_completion_suppresses_finished_sending(
+    fake_adapter,
+) -> None:
+    """A cancellation racing the prior receive output is not double-reported."""
+    adapter, _send_mock, _future = fake_adapter
+    cuda_future = MagicMock(name="cuda_future")
+    cuda_future.query.return_value = True
+    cuda_future.result.return_value = True
+    transfer_ctx = MagicMock()
+    transfer_ctx.submit_retrieve.return_value = cuda_future
+    adapter.transfer_ctx = transfer_ctx
+
+    adapter.submit_retrieve_request("req-1", _op([[7]]), FakeCudaEvent())
+
+    finished_stores, finished_retrieves = adapter.get_finished(set())
+    assert finished_stores == set()
+    assert finished_retrieves == {"req-1"}
+
+    finished_stores, finished_retrieves = adapter.get_finished({"req-1"})
+    assert finished_stores == set()
+    assert finished_retrieves == set()
+
+
 def test_instance_id_is_uuid_derived_63_bit_int(fake_adapter) -> None:
     """instance_id is a 63-bit int, not the PID, and unique per adapter."""
     adapter, _send_mock, _ = fake_adapter
