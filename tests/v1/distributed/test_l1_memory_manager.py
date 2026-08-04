@@ -18,6 +18,7 @@ interface docstrings. The tests focus on:
 
 # Standard
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
 import threading
 
 # Third Party
@@ -424,6 +425,38 @@ class TestGetL1MemoryDesc:
         assert desc.size == non_lazy_config.size_in_bytes
 
         manager.close()
+
+    def test_lazy_buffers_satisfy_configured_alignment(
+        self, basic_layout: MemoryLayoutDesc
+    ) -> None:
+        """Lazy L1 buffers honor the configured pointer alignment."""
+        if not should_use_lazy_alloc():
+            pytest.skip("Current platform does not support lazy L1 allocation")
+
+        alignment = 2 * 1024 * 1024
+        config = L1MemoryManagerConfig(
+            size_in_bytes=64 * 1024 * 1024,
+            use_lazy=True,
+            init_size_in_bytes=64 * 1024 * 1024,
+            align_bytes=alignment,
+        )
+        manager = L1MemoryManager(config)
+        mem_objs = []
+
+        try:
+            desc = manager.get_l1_memory_desc()
+            assert desc.ptr % alignment == 0
+
+            error, mem_objs = manager.allocate(basic_layout, count=2)
+            assert error == L1Error.SUCCESS
+            for obj in mem_objs:
+                byte_array = obj.byte_array
+                ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(byte_array))
+                assert ptr % alignment == 0
+        finally:
+            if mem_objs:
+                manager.free(mem_objs)
+            manager.close()
 
 
 # =============================================================================

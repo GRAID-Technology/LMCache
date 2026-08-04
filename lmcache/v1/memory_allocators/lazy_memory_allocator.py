@@ -2,6 +2,7 @@
 # Standard
 from typing import List, Optional, Union
 import ctypes
+import os
 import threading
 
 # Third Party
@@ -56,6 +57,37 @@ def align_to(size: int, align_size: int) -> int:
     return (size + align_size - 1) & (~(align_size - 1))
 
 
+def _allocate_aligned_cpu_buffer(size: int, align_bytes: int) -> torch.Tensor:
+    """Allocate a CPU byte buffer with an aligned data pointer.
+
+    Args:
+        size: Number of usable bytes in the returned buffer.
+        align_bytes: Required pointer alignment in bytes. Must be a power of two.
+
+    Returns:
+        A one-dimensional CPU ``uint8`` tensor whose data pointer satisfies both
+        the requested alignment and the host page alignment.
+
+    Raises:
+        ValueError: If ``size`` is negative or ``align_bytes`` is not a positive
+            power of two.
+    """
+    if size < 0:
+        raise ValueError("size must be non-negative")
+    if align_bytes <= 0 or align_bytes & (align_bytes - 1) != 0:
+        raise ValueError("align_bytes must be a positive power of two")
+
+    base_alignment = max(align_bytes, os.sysconf("SC_PAGESIZE"))
+    backing = torch.empty(
+        size + base_alignment - 1,
+        dtype=torch.uint8,
+        device="cpu",
+        pin_memory=False,
+    )
+    offset = (-backing.data_ptr()) % base_alignment
+    return backing[offset : offset + size]
+
+
 # Main class
 class LazyMemoryAllocator(MemoryAllocatorInterface):
     """
@@ -82,16 +114,25 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         Args:
             init_size (int): Initial size of the memory allocation in bytes.
             final_size (int): Final size of the memory allocation in bytes.
-            align_bytes (int, optional): Alignment in for the underlying allocations
+            align_bytes (int, optional): Required pointer and allocation alignment.
+            numa_mapping (NUMAMapping, optional): GPU-to-NUMA-node mapping used to
+                place the backing allocation.
+
+        Raises:
+            ValueError: If ``align_bytes`` is not a positive power of two.
+            RuntimeError: If the current platform cannot pin host memory.
+            KeyError: If the active GPU is absent from ``numa_mapping``.
         """
-        # Whether using NUMA allocation
-        self._use_numa = numa_mapping is not None
+        if align_bytes <= 0 or align_bytes & (align_bytes - 1) != 0:
+            raise ValueError("align_bytes must be a positive power of two")
+
         # Currently pinned size, only accessed by the expansion thread
         self._curr_size = align_to(init_size, self.PIN_CHUNK_SIZE)
         # Final size of the allocation, only accessed by the expansion thread
         self._final_size = align_to(final_size, self.PIN_CHUNK_SIZE)
         # Underlying buffer for the memory allocation
         self._buffer: torch.Tensor
+        self._numa_allocation: tuple[int, int] | None = None
         if not current_device_spec.is_pin_supported:
             raise RuntimeError(
                 f"Backend '{torch_device_type}' does not support memory "
@@ -104,13 +145,18 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         # Detect numa mapping
         if numa_mapping is not None:
             numa_id = get_numa_id(numa_mapping)
-            ptr = lmc_ops.alloc_numa_ptr(self._final_size, numa_id)
+            base_alignment = max(align_bytes, os.sysconf("SC_PAGESIZE"))
+            allocation_size = self._final_size + base_alignment - 1
+            base_ptr = lmc_ops.alloc_numa_ptr(allocation_size, numa_id)
+            ptr = base_ptr + (-base_ptr) % base_alignment
             arr_type = ctypes.c_uint8 * self._final_size
             buf = arr_type.from_address(ptr)
             self._buffer = torch.frombuffer(buf, dtype=torch.uint8)
+            self._numa_allocation = (base_ptr, allocation_size)
         else:
-            self._buffer = torch.empty(
-                self._final_size, dtype=torch.uint8, device="cpu", pin_memory=False
+            self._buffer = _allocate_aligned_cpu_buffer(
+                self._final_size,
+                align_bytes,
             )
 
         # Pin the first `curr_size` bytes (aligned to the internal chunk size)
@@ -238,8 +284,10 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         self._pin_record.clear()
 
         # Free the underlying buffer if using NUMA allocation
-        if self._use_numa:
-            lmc_ops.free_numa_ptr(self._buffer.data_ptr(), self._final_size)
+        if self._numa_allocation is not None:
+            base_ptr, allocation_size = self._numa_allocation
+            lmc_ops.free_numa_ptr(base_ptr, allocation_size)
+            self._numa_allocation = None
 
     def memcheck(self) -> bool:
         """Return whether the delegated tensor allocator is consistent."""
