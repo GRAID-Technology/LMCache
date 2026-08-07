@@ -23,6 +23,7 @@ from __future__ import annotations
 # Standard
 from collections import defaultdict
 from typing import Any
+import ctypes
 import select
 import threading
 
@@ -35,7 +36,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
 )
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj, TensorMemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
@@ -81,6 +82,50 @@ def _obj_to_memoryview(
     return obj.byte_array  # type: ignore[return-value]
 
 
+def _obj_to_physical_memoryview(
+    obj: MemoryObj,
+    *,
+    zero_padding: bool,
+) -> memoryview:  # type: ignore[type-arg]
+    """Expose an L1 object's complete aligned allocation.
+
+    Args:
+        obj: Tensor-backed L1 object whose physical allocation will be exposed.
+        zero_padding: Whether to clear bytes after the logical payload before
+            returning the view.
+
+    Returns:
+        A writable memoryview spanning ``obj.get_physical_size()`` bytes.
+
+    Raises:
+        TypeError: If ``obj`` is not backed by a host ``TensorMemoryObj``.
+        ValueError: If the physical allocation is smaller than the logical
+            payload.
+    """
+    if not isinstance(obj, TensorMemoryObj):
+        raise TypeError(
+            "Aligned native I/O requires a host TensorMemoryObj with "
+            "allocator-owned padding"
+        )
+
+    logical_size = obj.get_size()
+    physical_size = obj.get_physical_size()
+    if physical_size < logical_size:
+        raise ValueError(
+            "MemoryObj physical size is smaller than its logical size: "
+            f"{physical_size} < {logical_size}"
+        )
+
+    view = obj.physical_byte_array.cast("B")
+    if zero_padding and physical_size > logical_size:
+        ctypes.memset(
+            obj.data_ptr + logical_size,
+            0,
+            physical_size - logical_size,
+        )
+    return view
+
+
 class NativeConnectorL2Adapter(L2AdapterInterface):
     """
     Wraps a pybind-wrapped C++ IStorageConnector to
@@ -108,12 +153,26 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         max_capacity_gb: float = 0,
         type_name: str = "",
         extra_status: dict[str, Any] | None = None,
+        use_physical_buffers: bool = False,
     ) -> None:
+        """Initialize an adapter around a native storage client.
+
+        Args:
+            native_client: Pybind-compatible native storage client.
+            max_capacity_gb: Optional capacity limit used by L2 accounting.
+            type_name: Human-readable adapter type for status reporting.
+            extra_status: Additional status fields to expose.
+            use_physical_buffers: Transfer the complete aligned allocation for
+                each tensor-backed object. This is intended for filesystem
+                ``O_DIRECT`` I/O. Object metadata retains its logical size,
+                while capacity accounting uses the transferred physical size.
+        """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
         self._client_fd: int = int(native_client.event_fd())
         self._type_name: str = type_name or type(native_client).__name__
         self._extra_status: dict[str, Any] = dict(extra_status or {})
+        self._use_physical_buffers = use_physical_buffers
 
         # 3 distinct cross-platform notifiers for the L2 adapter
         # interface
@@ -192,8 +251,14 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         objects: list[MemoryObj],
     ) -> L2TaskId:
         key_strings = [_object_key_to_string(k) for k in keys]
-        memviews = [_obj_to_memoryview(obj) for obj in objects]
-        per_key_sizes = [obj.get_size() for obj in objects]
+        if self._use_physical_buffers:
+            memviews = [
+                _obj_to_physical_memoryview(obj, zero_padding=True) for obj in objects
+            ]
+            per_key_sizes = [view.nbytes for view in memviews]
+        else:
+            memviews = [_obj_to_memoryview(obj) for obj in objects]
+            per_key_sizes = [obj.get_size() for obj in objects]
 
         # Register pending op BEFORE submit to avoid race
         # with demux thread. The native submit is
@@ -266,7 +331,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         objects: list[MemoryObj],
     ) -> L2TaskId:
         key_strings = [_object_key_to_string(k) for k in keys]
-        memviews = [_obj_to_memoryview(obj) for obj in objects]
+        if self._use_physical_buffers:
+            memviews = [
+                _obj_to_physical_memoryview(obj, zero_padding=False) for obj in objects
+            ]
+        else:
+            memviews = [_obj_to_memoryview(obj) for obj in objects]
 
         with self._lock:
             task_id = self._get_next_task_id()

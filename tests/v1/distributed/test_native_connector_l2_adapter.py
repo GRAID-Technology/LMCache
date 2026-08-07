@@ -138,6 +138,17 @@ class MockNativeConnector:
             self._completions.clear()
         return completions
 
+    def get_stored_value(self, key: str) -> bytes | None:
+        """Return a stored value for test assertions.
+
+        Args:
+            key: Serialized object key.
+
+        Returns:
+            The stored bytes, or ``None`` when the key is absent.
+        """
+        return self._store.get(key)
+
     def close(self):
         if not self._closed:
             self._closed = True
@@ -177,6 +188,34 @@ def create_memory_obj(size: int = 1024, fill_value: float = 1.0) -> TensorMemory
         address=0,
         phy_size=size * 4,
         fmt=MemoryFormat.KV_2LTD,
+        ref_count=1,
+    )
+    return TensorMemoryObj(raw_data, metadata, parent_allocator=None)
+
+
+def create_padded_memory_obj(
+    logical_size: int,
+    physical_size: int,
+    fill_value: int,
+) -> TensorMemoryObj:
+    """Create a tensor object with allocator-like alignment padding.
+
+    Args:
+        logical_size: Number of payload bytes exposed to normal consumers.
+        physical_size: Total reserved bytes, including alignment padding.
+        fill_value: Byte value used to initialize the complete allocation.
+
+    Returns:
+        A tensor object backed by ``physical_size`` bytes.
+    """
+    backing = torch.full((physical_size,), fill_value, dtype=torch.uint8)
+    raw_data = backing[:logical_size]
+    metadata = MemoryObjMetadata(
+        shape=torch.Size([logical_size]),
+        dtype=torch.uint8,
+        address=0,
+        phy_size=physical_size,
+        fmt=MemoryFormat.BINARY,
         ref_count=1,
     )
     return TensorMemoryObj(raw_data, metadata, parent_allocator=None)
@@ -489,6 +528,29 @@ class TestStoreInterface:
         completed = adapter.pop_completed_store_tasks()
         assert completed[task_id].is_successful()
 
+    def test_physical_store_zero_pads_aligned_allocation(self):
+        mock_client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(
+            mock_client,
+            use_physical_buffers=True,
+        )
+        try:
+            key = create_object_key(7)
+            obj = create_padded_memory_obj(1000, 4096, 0x5A)
+
+            task_id = adapter.submit_store_task([key], [obj])
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[task_id].is_successful()
+
+            stored = mock_client.get_stored_value(_object_key_to_string(key))
+            assert stored is not None
+            assert len(stored) == 4096
+            assert stored[:1000] == bytes([0x5A]) * 1000
+            assert stored[1000:] == bytes(4096 - 1000)
+            assert obj.get_size() == 1000
+        finally:
+            adapter.close()
+
 
 # =============================================================================
 # Lookup and Lock Interface Tests
@@ -633,6 +695,35 @@ class TestLoadInterface:
 
         # Verify data was copied into the load buffer
         assert torch.all(load_obj.tensor == 42.0)
+
+    def test_physical_load_preserves_logical_view(self):
+        mock_client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(
+            mock_client,
+            use_physical_buffers=True,
+        )
+        try:
+            key = create_object_key(8)
+            store_obj = create_padded_memory_obj(1000, 4096, 0x33)
+            load_obj = create_padded_memory_obj(1000, 4096, 0xCC)
+
+            store_task = adapter.submit_store_task([key], [store_obj])
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[store_task].is_successful()
+
+            load_task = adapter.submit_load_task([key], [load_obj])
+            assert wait_for_event_fd(adapter.get_load_event_fd())
+            bitmap = adapter.query_load_result(load_task)
+
+            assert bitmap is not None
+            assert bitmap.test(0) is True
+            assert bytes(load_obj.byte_array) == bytes([0x33]) * 1000
+            physical = bytes(load_obj.physical_byte_array)
+            assert len(physical) == 4096
+            assert physical[1000:] == bytes(4096 - 1000)
+            assert load_obj.get_size() == 1000
+        finally:
+            adapter.close()
 
     def test_load_nonexistent_key_fails(self, adapter):
         key = create_object_key(999)
@@ -1294,6 +1385,27 @@ class TestUsageTracking:
         # 400 bytes / 2000 bytes = 0.2
         assert usage.usage_fraction == pytest.approx(0.2)
         assert usage.total_bytes_used == 400
+
+    def test_physical_store_accounts_for_written_size(self):
+        mock_client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(
+            mock_client,
+            max_capacity_gb=8192 / (1024**3),
+            use_physical_buffers=True,
+        )
+        try:
+            key = create_object_key(9)
+            obj = create_padded_memory_obj(1000, 4096, 0x44)
+
+            adapter.submit_store_task([key], [obj])
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            adapter.pop_completed_store_tasks()
+
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == 4096
+            assert usage.usage_fraction == pytest.approx(0.5)
+        finally:
+            adapter.close()
 
     def test_get_usage_after_delete(self, adapter_with_capacity):
         adp = adapter_with_capacity

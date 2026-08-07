@@ -390,8 +390,8 @@ class MemoryObj(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def byte_array(self) -> bytes:
         """
-        Get the byte array from the MemoryObj.
-        The size is will be the physical size instead of the unaligned size.
+        Get the logical byte payload from the MemoryObj.
+        The length matches get_size() and excludes allocator-owned padding.
         """
         raise NotImplementedError
 
@@ -878,6 +878,26 @@ class TensorMemoryObj(MemoryObj):
         # by the type system and never reclaimed). Cache the array type per
         # size so steady-state usage reuses a fixed set of types. See
         # https://github.com/LMCache/LMCache/issues/3767.
+        arr_type = _get_cached_ubyte_array_type(num_bytes)
+        ubyte_ptr = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ubyte))
+        byte_array = arr_type.from_address(ctypes.addressof(ubyte_ptr.contents))
+        return memoryview(byte_array)
+
+    @property
+    def physical_byte_array(self) -> memoryview:
+        """Expose the complete host allocation, including alignment padding.
+
+        Returns:
+            A writable byte-oriented view whose length equals
+            :meth:`get_physical_size`.
+
+        Notes:
+            Most consumers should use :attr:`byte_array`, which exposes only
+            logical data. This view is intended for aligned I/O implementations
+            that must transfer the allocator-owned padding as well.
+        """
+        num_bytes = self.get_physical_size()
+        ptr = self.raw_data.data_ptr()
         arr_type = _get_cached_ubyte_array_type(num_bytes)
         ubyte_ptr = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ubyte))
         byte_array = arr_type.from_address(ctypes.addressof(ubyte_ptr.contents))
