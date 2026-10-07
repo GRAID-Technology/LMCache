@@ -31,12 +31,15 @@ from lmcache.integration.vllm.utils import (
     extract_request_configs_from_request,
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
+from lmcache.logging import init_logger
 from lmcache.v1.common.group_view import slice_block_ids_per_group
 from lmcache.v1.common.token_codec import (
     TOKEN_STRIDE,
     num_packed_tokens,
     pack_token_ids,
 )
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     # Third Party
@@ -426,6 +429,20 @@ class LMCacheMPRequestMetadata:
             min_available_tokens = min(min_available_tokens, tracker.max_offload_tokens)
         num_staging_tokens = min_available_tokens - tracker.num_stored_tokens
         num_chunks = num_staging_tokens // lmcache_tokens_per_chunk
+
+        if num_chunks < 1:
+            logger.debug(
+                "[MP] No store this step: req_id=%s staging=%d chunk=%d "
+                "allocated_lengths=%s group_tokens_per_block=%s computed=%d "
+                "stored=%d",
+                tracker.request_id,
+                num_staging_tokens,
+                lmcache_tokens_per_chunk,
+                tracker.num_allocated_blocks(),
+                group_tokens_per_block,
+                computed_tokens,
+                tracker.num_stored_tokens,
+            )
 
         if num_chunks >= 1:
             start_token_idx = tracker.num_stored_tokens
