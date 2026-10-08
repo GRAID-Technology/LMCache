@@ -22,11 +22,16 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
+from collections.abc import Mapping
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import ctypes
 import select
 import threading
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.internal_api import L2AdapterListener
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -140,6 +145,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         type_name: str = "",
         extra_status: dict[str, Any] | None = None,
         pad_buffers_to_alignment: bool = False,
+        initial_key_sizes: Mapping[ObjectKey, int] | None = None,
     ) -> None:
         """Initialize the adapter over a native connector client.
 
@@ -160,6 +166,11 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 native connectors whose I/O path requires aligned buffer
                 lengths (e.g. O_DIRECT file storage). See
                 ``_obj_to_memoryview``.
+            initial_key_sizes: Ordered snapshot of objects recovered from
+                persistent storage before this adapter was constructed.
+
+        Raises:
+            ValueError: If a recovered object size is negative.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -202,7 +213,14 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # at delete time (the native completion only carries booleans, not
         # sizes) so we can pass them to ``_notify_keys_deleted``. Aggregate
         # and per-user totals live in the base class — see ``get_usage``.
-        self._key_sizes: dict[ObjectKey, int] = {}
+        recovered_items = list((initial_key_sizes or {}).items())
+        self._key_sizes: dict[ObjectKey, int] = dict(recovered_items)
+        self._recovered_key_sizes: dict[ObjectKey, int] = dict(recovered_items)
+        if recovered_items:
+            self._seed_usage(
+                [key for key, _size in recovered_items],
+                [size for _key, size in recovered_items],
+            )
         # Pending store sizes: native future_id -> (keys, per_key_sizes).
         # Bridges the async store submit → demux completion gap so the
         # demux thread can fire ``_notify_keys_stored(keys, sizes)``.
@@ -403,6 +421,27 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # we feed it the byte sizes from each store/delete completion.
 
     # ---------------------------------------------------------------
+    # Listener Interface
+    # ---------------------------------------------------------------
+
+    def register_listener(self, listener: "L2AdapterListener") -> None:
+        """Register a listener and replay startup-recovered objects.
+
+        Args:
+            listener: Listener that receives future adapter events and the
+                recovered startup snapshot.
+        """
+        super().register_listener(listener)
+        with self._lock:
+            recovered_items = list(self._recovered_key_sizes.items())
+        if not recovered_items:
+            return
+        listener.on_l2_keys_stored(
+            [key for key, _size in recovered_items],
+            [size for _key, size in recovered_items],
+        )
+
+    # ---------------------------------------------------------------
     # Status Interface
     # ---------------------------------------------------------------
 
@@ -575,11 +614,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                 if not deleted:
                                     continue
                                 key = lookup_keys[i]
-                                # A key stored before this process started
+                                # A key not tracked by this adapter
                                 # has no recorded size: report it with size
                                 # 0, since it was never added to the byte
                                 # accounting, so listeners still see it.
                                 sizes_deleted.append(self._key_sizes.pop(key, 0))
+                                self._recovered_key_sizes.pop(key, None)
                                 keys_deleted.append(key)
                         evt = self._pending_delete_events.pop(task_id, None)
                         if evt is not None:

@@ -13,6 +13,8 @@ import msgspec
 from lmcache.v1.distributed.api import ObjectKey, validate_identity_tags
 from lmcache.v1.utils.frozen_dict import freeze_dict
 
+FS_FILE_EXTENSION = ".data"
+
 
 def encode_tags(tags: Mapping[str, str]) -> str:
     """Return a canonical path-safe tag token."""
@@ -95,7 +97,7 @@ def encode_fs_filename(key: ObjectKey) -> str:
     """Return the Python/native FS filename, preserving legacy untagged names."""
     return format_storage_key(
         key,
-        "{model}@{rank}@{group}@{hash}{suffix}.data",
+        "{model}@{rank}@{group}@{hash}{suffix}" + FS_FILE_EXTENSION,
         model_separator="-SEP-",
         rank_format="#010x",
     )
@@ -135,8 +137,29 @@ def decode_storage_key(
 
 def decode_fs_filename(filename: str) -> ObjectKey:
     """Recover a Python/native FS key; reject invalid suffixes and fields."""
-    if not filename.endswith(".data"):
+    if not filename.endswith(FS_FILE_EXTENSION):
         raise ValueError("invalid ObjectKey filename extension")
     return decode_storage_key(
-        filename[:-5], model_decoder=lambda model: model.replace("-SEP-", "/")
+        filename.removesuffix(FS_FILE_EXTENSION),
+        model_decoder=lambda model: model.replace("-SEP-", "/"),
     )
+
+
+def decode_canonical_fs_filename(filename: str) -> ObjectKey | None:
+    """Decode a cache filename that the filesystem connectors can reopen.
+
+    Accepts canonical unsalted, salted and tagged names. A legacy
+    three-field name has no object-group ID and cannot be recovered.
+
+    Args:
+        filename: Basename of a candidate cache file.
+
+    Returns:
+        Its key, or None if the filename is invalid or uses an alias.
+    """
+    try:
+        key = decode_fs_filename(filename)
+    except ValueError:
+        return None
+
+    return key if encode_fs_filename(key) == filename else None
