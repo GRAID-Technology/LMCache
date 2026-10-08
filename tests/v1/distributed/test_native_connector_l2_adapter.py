@@ -7,6 +7,7 @@ C++ IStorageConnector interface, so no Redis or C++ build is needed.
 """
 
 # Standard
+from pathlib import Path
 from types import ModuleType
 import ctypes
 import os
@@ -986,6 +987,7 @@ class TestFSNativeL2AdapterConfig:
         assert config.relative_tmp_dir == ""
         assert config.use_odirect is False
         assert config.read_ahead_size is None
+        assert config.recover_on_startup is True
 
     def test_from_dict_full(self):
         # First Party
@@ -1001,6 +1003,7 @@ class TestFSNativeL2AdapterConfig:
                 "relative_tmp_dir": ".tmp",
                 "use_odirect": True,
                 "read_ahead_size": 4096,
+                "recover_on_startup": False,
             }
         )
         assert config.base_path == "/data/kv_cache"
@@ -1008,6 +1011,7 @@ class TestFSNativeL2AdapterConfig:
         assert config.relative_tmp_dir == ".tmp"
         assert config.use_odirect is True
         assert config.read_ahead_size == 4096
+        assert config.recover_on_startup is False
 
     def test_from_dict_missing_base_path_raises(self):
         # First Party
@@ -1123,6 +1127,22 @@ class TestFSNativeL2AdapterConfig:
                 }
             )
 
+    @pytest.mark.parametrize("value", [0, 1, "true", None])
+    def test_invalid_recover_on_startup_raises(self, value):
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+        )
+
+        with pytest.raises(ValueError, match="recover_on_startup"):
+            FSNativeL2AdapterConfig.from_dict(
+                {
+                    "type": "fs_native",
+                    "base_path": "/tmp/x",
+                    "recover_on_startup": value,
+                }
+            )
+
     def test_registered_as_fs_native(self):
         # First Party
         from lmcache.v1.distributed.l2_adapters.config import (
@@ -1143,6 +1163,7 @@ class TestFSNativeL2AdapterConfig:
         assert "num_workers" in h
         assert "use_odirect" in h
         assert "read_ahead_size" in h
+        assert "recover_on_startup" in h
 
     def test_type_name_lookup(self):
         # First Party
@@ -1176,7 +1197,12 @@ class TestFSNativeL2AdapterConfig:
         assert not hasattr(config, "pad_buffers_to_alignment")
 
     @pytest.mark.parametrize("use_odirect", [True, False])
-    def test_factory_derives_padding_from_use_odirect(self, monkeypatch, use_odirect):
+    def test_factory_derives_padding_from_use_odirect(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        use_odirect: bool,
+        tmp_path: Path,
+    ) -> None:
         """The real fs_native factory pads exactly when O_DIRECT is on."""
         # First Party
         from lmcache.v1.distributed.l2_adapters import create_l2_adapter
@@ -1207,7 +1233,7 @@ class TestFSNativeL2AdapterConfig:
         config = FSNativeL2AdapterConfig.from_dict(
             {
                 "type": "fs_native",
-                "base_path": "/tmp/lmcache_test",
+                "base_path": str(tmp_path),
                 "use_odirect": use_odirect,
             }
         )
@@ -1386,6 +1412,20 @@ class TestDeleteAfterRestart:
 # =============================================================================
 
 
+class _RecordingL2Listener:
+    def __init__(self) -> None:
+        self.stored: list[tuple[list[ObjectKey], list[int]]] = []
+
+    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        self.stored.append((list(keys), list(sizes)))
+
+    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        pass
+
+
 @pytest.fixture
 def adapter_with_capacity():
     """Adapter with max_capacity_gb set for usage tracking tests."""
@@ -1399,6 +1439,116 @@ def adapter_with_capacity():
 
 
 class TestUsageTracking:
+    def test_recovered_usage_and_listener_bootstrap(self) -> None:
+        client = MockNativeConnector()
+        alice = ObjectKey(
+            chunk_hash=b"alice",
+            model_name="model",
+            kv_rank=0,
+            cache_salt="alice",
+        )
+        bob = ObjectKey(
+            chunk_hash=b"bob",
+            model_name="model",
+            kv_rank=0,
+            cache_salt="bob",
+        )
+        adapter = NativeConnectorL2Adapter(
+            client,
+            _MEMORY_TAGS,
+            max_capacity_gb=1000 / (1024**3),
+            initial_key_sizes={alice: 200, bob: 300},
+        )
+        try:
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == 500
+            assert usage.usage_fraction == pytest.approx(0.5)
+            assert dict(usage.bytes_by_cache_salt) == {"alice": 200, "bob": 300}
+
+            listener = _RecordingL2Listener()
+            adapter.register_listener(listener)  # type: ignore[arg-type]
+            assert listener.stored == [([alice, bob], [200, 300])]
+        finally:
+            adapter.close()
+
+    def test_recovered_key_is_not_double_counted_and_can_be_deleted(self) -> None:
+        client = MockNativeConnector()
+        key = create_object_key(1)
+        adapter = NativeConnectorL2Adapter(
+            client,
+            _MEMORY_TAGS,
+            max_capacity_gb=2000 / (1024**3),
+            initial_key_sizes={key: 400},
+        )
+        try:
+            obj = create_memory_obj(size=100)
+            adapter.submit_store_task([key], [obj])
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            adapter.pop_completed_store_tasks()
+            assert adapter.get_usage().total_bytes_used == 400
+
+            adapter.delete([key])
+            assert adapter.get_usage().total_bytes_used == 0
+            listener = _RecordingL2Listener()
+            adapter.register_listener(listener)  # type: ignore[arg-type]
+            assert listener.stored == []
+        finally:
+            adapter.close()
+
+    def test_recovered_order_seeds_oldest_lru_key_first(self) -> None:
+        # First Party
+        from lmcache.v1.distributed.eviction import L2EvictionPolicy
+        from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
+
+        newest = create_object_key(2)
+        oldest = create_object_key(1)
+        adapter = NativeConnectorL2Adapter(
+            MockNativeConnector(),
+            _MEMORY_TAGS,
+            initial_key_sizes={newest: 100, oldest: 100},
+        )
+        policy = LRUEvictionPolicy()
+        try:
+            adapter.register_listener(L2EvictionPolicy(policy))
+            actions = policy.get_eviction_actions(0.5)
+            assert len(actions) == 1
+            assert actions[0].keys == [oldest]
+        finally:
+            adapter.close()
+
+    def test_recovered_order_seeds_oldest_isolated_lru_key_first(self) -> None:
+        # First Party
+        from lmcache.v1.distributed.eviction import L2EvictionPolicy
+        from lmcache.v1.distributed.eviction_policy.isolated_lru import (
+            IsolatedLRUEvictionPolicy,
+        )
+
+        newest = ObjectKey(
+            chunk_hash=b"newest",
+            model_name="model",
+            kv_rank=0,
+            cache_salt="alice",
+        )
+        oldest = ObjectKey(
+            chunk_hash=b"oldest",
+            model_name="model",
+            kv_rank=0,
+            cache_salt="alice",
+        )
+        adapter = NativeConnectorL2Adapter(
+            MockNativeConnector(),
+            _MEMORY_TAGS,
+            initial_key_sizes={newest: 100, oldest: 100},
+        )
+        policy = IsolatedLRUEvictionPolicy()
+        try:
+            adapter.register_listener(L2EvictionPolicy(policy))
+            actions = policy.get_eviction_actions(0.5, cache_salt="alice")
+            assert len(actions) == 1
+            assert actions[0].keys == [oldest]
+        finally:
+            adapter.close()
+
     def test_get_usage_without_capacity(self, adapter):
         """Without max_capacity_bytes, usage_fraction == -1 (sentinel)."""
         usage = adapter.get_usage()

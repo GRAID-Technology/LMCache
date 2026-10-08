@@ -25,7 +25,12 @@ I/O queue depth on a single Python thread.
   issuing a warm-up read of this many bytes at open time.  This is skipped
   for reads that use ``O_DIRECT`` because direct I/O bypasses the page cache.
 - ``max_capacity_gb`` (float, default ``0``): Maximum L2 capacity in GB
-  for client-side usage tracking.  Default ``0`` disables tracking.
+  used to calculate aggregate utilization and trigger eviction. Byte accounting
+  remains available when this is ``0``, but capacity-based eviction is disabled.
+- ``recover_on_startup`` (bool, default ``true``): Before the server becomes
+  ready, scan existing top-level ``.data`` files and seed object, byte,
+  per-``cache_salt``, and eviction accounting. Set this to ``false`` to avoid
+  the startup scan and retain the previous start-from-zero behavior.
 - ``num_read_workers`` (int, default ``256``): Threads that run lookups
   and reads, and so the maximum reads in flight.  Lookups and reads go
   straight to these threads, so they do not queue behind writes on the
@@ -41,6 +46,25 @@ I/O queue depth on a single Python thread.
   ``num_read_workers`` x object size, so ``num_read_workers`` must be
   large enough for the budget to bind.  Sizing notes:
   ``docs/design/v1/distributed/l2_adapters/fs_native_read_depth.md``.
+
+Startup recovery
+----------------
+
+Recovery is synchronous and single-threaded. It counts each canonical cache
+file's logical size (``st_size``), ignores temporary and unrelated files, and
+skips malformed ``.data`` filenames. Because file access times are not tracked,
+recovered eviction order uses file modification time as a creation-order
+approximation, with the oldest files selected first.
+
+Adapter status reports ``startup_recovery_enabled``,
+``startup_recovered_object_count``, ``startup_recovered_bytes``,
+``startup_recovery_skipped_files``, and
+``startup_recovery_duration_seconds`` for startup verification.
+
+The recovered view assumes one LMCache server owns ``base_path`` while it is
+running. With ``"shared": true``, startup still captures a point-in-time
+snapshot, but later writes or deletes made by other servers are not reflected
+in this process's accounting. LMCache logs a warning for that configuration.
 
 .. important::
 
@@ -78,6 +102,9 @@ I/O queue depth on a single Python thread.
 
     # Many worker threads for a parallel filesystem (e.g. GPFS, Lustre)
     --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2", "num_workers": 32}'
+
+    # Skip recovery when startup latency matters more than occupancy accounting
+    --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2", "recover_on_startup": false}'
 
     # O_DIRECT for real-disk benchmarking
     --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2", "num_workers": 32, "use_odirect": true}'

@@ -5,9 +5,11 @@ PluginL2AdapterConfig.
 """
 
 # Standard
+from pathlib import Path
 from unittest.mock import Mock
 import importlib
 import os
+import sys
 import tempfile
 import types
 
@@ -27,6 +29,7 @@ from lmcache.v1.distributed.l2_adapters.factory import (
     get_all_registered_names,
     register_l2_adapter_factory,
 )
+from lmcache.v1.distributed.l2_adapters.fs_key_codec import object_key_to_filename
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.plugin_l2_adapter import PluginL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
@@ -942,17 +945,24 @@ class _FakeLMCacheFSClient:
         relative_tmp_dir="",
         use_odirect=False,
         read_ahead_size=0,
+        num_read_workers=256,
+        read_max_bytes_in_flight=0,
     ):
         self.base_path = base_path
         self.num_workers = num_workers
         self.relative_tmp_dir = relative_tmp_dir
         self.use_odirect = use_odirect
         self.read_ahead_size = read_ahead_size
+        self.num_read_workers = num_read_workers
+        self.read_max_bytes_in_flight = read_max_bytes_in_flight
         self._efd = create_event_notifier()
         self._closed = False
 
     def event_fd(self):
         return self._efd.fileno()
+
+    def read_budget_bytes(self) -> int:
+        return self.read_max_bytes_in_flight or (1536 << 20)
 
     def submit_batch_get(self, keys, memoryviews):
         return 0
@@ -974,6 +984,73 @@ class _FakeLMCacheFSClient:
 
 class TestFSNativeAdapterFactory:
     """Tests for the fs_native adapter factory."""
+
+    def test_factory_recovers_existing_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # First Party
+        from lmcache.v1.distributed.api import ObjectKey
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+            _create_fs_native_l2_adapter,
+        )
+
+        key = ObjectKey(
+            chunk_hash=b"recovered",
+            model_name="model",
+            kv_rank=0,
+            cache_salt="alice",
+        )
+        (tmp_path / object_key_to_filename(key)).write_bytes(b"payload")
+        monkeypatch.setitem(
+            sys.modules,
+            "lmcache.lmcache_fs",
+            types.SimpleNamespace(LMCacheFSClient=_FakeLMCacheFSClient),
+        )
+
+        adapter = _create_fs_native_l2_adapter(
+            FSNativeL2AdapterConfig(base_path=str(tmp_path))
+        )
+        try:
+            assert adapter.get_usage().total_bytes_used == len(b"payload")
+            assert dict(adapter.get_usage().bytes_by_cache_salt) == {
+                "alice": len(b"payload")
+            }
+            status = adapter.report_status()
+            assert status["startup_recovery_enabled"] is True
+            assert status["startup_recovered_object_count"] == 1
+            assert status["startup_recovered_bytes"] == len(b"payload")
+        finally:
+            adapter.close()
+
+    def test_factory_can_disable_startup_recovery(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # First Party
+        from lmcache.v1.distributed.api import ObjectKey
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+            _create_fs_native_l2_adapter,
+        )
+
+        key = ObjectKey(chunk_hash=b"existing", model_name="model", kv_rank=0)
+        (tmp_path / object_key_to_filename(key)).write_bytes(b"payload")
+        monkeypatch.setitem(
+            sys.modules,
+            "lmcache.lmcache_fs",
+            types.SimpleNamespace(LMCacheFSClient=_FakeLMCacheFSClient),
+        )
+
+        adapter = _create_fs_native_l2_adapter(
+            FSNativeL2AdapterConfig(base_path=str(tmp_path), recover_on_startup=False)
+        )
+        try:
+            assert adapter.get_usage().total_bytes_used == 0
+            status = adapter.report_status()
+            assert status["startup_recovery_enabled"] is False
+            assert status["startup_recovered_object_count"] == 0
+        finally:
+            adapter.close()
 
     def test_factory_creates_adapter(self, monkeypatch):
         """Factory creates a NativeConnectorL2Adapter

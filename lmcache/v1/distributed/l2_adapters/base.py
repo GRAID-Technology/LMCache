@@ -385,6 +385,38 @@ class L2AdapterInterface(ABC):
         """Register a listener to receive L2 adapter events."""
         self._listeners.append(listener)
 
+    def _seed_usage(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        """Seed accounting for objects recovered before listeners exist.
+
+        Unlike :meth:`_notify_keys_stored`, this method updates only the
+        aggregate and per-cache-salt byte counters. It intentionally emits
+        no listener callbacks or observability events; adapters that support
+        restart recovery replay the recovered snapshot when listeners are
+        registered.
+
+        Args:
+            keys: Recovered object keys.
+            sizes: Logical byte size corresponding to each key.
+
+        Raises:
+            ValueError: If the list lengths differ or any size is negative.
+        """
+        if len(keys) != len(sizes):
+            raise ValueError("keys and sizes must have the same length")
+        if any(size < 0 for size in sizes):
+            raise ValueError("recovered object sizes must be non-negative")
+
+        delta: dict[str, int] = {}
+        for key, size in zip(keys, sizes, strict=True):
+            delta[key.cache_salt] = delta.get(key.cache_salt, 0) + size
+
+        with self._usage_lock:
+            self._total_bytes_used += sum(sizes)
+            for salt, size in delta.items():
+                self._bytes_by_cache_salt[salt] = (
+                    self._bytes_by_cache_salt.get(salt, 0) + size
+                )
+
     def set_backend_identity(self, name: str, shared: bool = False) -> None:
         """Set the identity used to tag this adapter's cache events.
 
