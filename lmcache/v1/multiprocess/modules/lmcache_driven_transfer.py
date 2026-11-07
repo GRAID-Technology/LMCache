@@ -2,7 +2,11 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from dataclasses import dataclass
+from collections.abc import Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from itertools import count
 from typing import Any, Sequence
 import threading
 import time
@@ -23,10 +27,12 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints
 from lmcache.v1.distributed.api import (
+    L1BackendType,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
 )
+from lmcache.v1.distributed.internal_api import L1IOPin
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
 from lmcache.v1.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.memory_management import MemoryObj
@@ -68,6 +74,7 @@ from lmcache.v1.platform.fd_channel import (
     fd_channel_path,
     is_fd_channel_supported,
 )
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -188,6 +195,35 @@ def _fold_shard_replication_desc(
 
 
 @dataclass
+class PinnedStoreCompletion:
+    """Stream-terminal store outcome and the physical allocations it protects."""
+
+    owners: dict[ObjectKey, int]
+    pins: list[L1IOPin]
+    succeeded: bool
+    completion_id: int | None = None
+
+
+@dataclass
+class PinnedReadCompletion:
+    """Stream-terminal read locks and physical allocation tokens."""
+
+    pins: list[L1IOPin]
+    succeeded: bool = True
+    completion_id: int | None = None
+
+
+@dataclass
+class _IOCompletionState:
+    """Operation-owned native receipts, terminal telemetry and response future."""
+
+    receipts: list[TransferCompletion]
+    end_event: Event | None
+    future: Future[bool]
+    entry: "ContextEntry"
+
+
+@dataclass
 class ContextEntry:
     """Registered cache context metadata for a single worker instance.
 
@@ -209,6 +245,12 @@ class ContextEntry:
             PING. Selects the reap window (timeout vs registration grace).
             Latched only by PING, never by traffic.
         event_backend: Cached event backend selected for this context's device.
+        active_operations: Borrowed handlers; native submission and callback
+            registration are covered before any device work can be enqueued.
+        pending_callbacks: Terminal callbacks still owning this context,
+            including callbacks currently performing cleanup.
+        io_quarantine_reason: Fatal completion-enqueue failure. New transfers
+            and lifecycle replacement are blocked until process restart.
     """
 
     cache_context: BaseCacheContext
@@ -217,6 +259,12 @@ class ContextEntry:
     last_seen: float = 0.0
     has_liveness_signal: bool = False
     event_backend: EventIPCBackend | None = None
+    active_operations: int = 0
+    """Handlers borrowing this registration, including native submission windows."""
+    pending_callbacks: int = 0
+    """Callbacks whose terminal cleanup still owns this registration."""
+    io_quarantine_reason: str = ""
+    """Fatal completion-enqueue failure; keep resources until process restart."""
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -261,6 +309,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # ops -- never across context creation, layout-registry calls, or
         # empty_cache (leaf-lock invariant: no thread holds two locks).
         self._lock = threading.Lock()
+        # Entries exist only until a terminal callback. Failed callback enqueue
+        # deliberately quarantines the entry and its physical allocation pins.
+        self._io_completion_states: dict[int, _IOCompletionState] = {}
+        self._io_completion_ids = count()
 
         # Route finish_write / finish_read_prefetched through a C++ host
         # callback so the driver thread doesn't acquire the GIL.
@@ -289,6 +341,16 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             "release_imported_event",
             self._release_imported_event,
             payload_type=tuple[int, int],
+        )
+        self._device_host_func_dispatcher.register(
+            "finish_pinned_store",
+            self._finish_pinned_store,
+            payload_type=PinnedStoreCompletion,
+        )
+        self._device_host_func_dispatcher.register(
+            "finish_pinned_read",
+            self._finish_pinned_read,
+            payload_type=PinnedReadCompletion,
         )
         self._device_host_func_dispatcher.start()
 
@@ -382,6 +444,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 )
                 return None
         return entry
+        return entry
 
     def context_entries_snapshot(self) -> dict[int, ContextEntry]:
         """Return a shallow copy of the registry for iteration or status.
@@ -434,7 +497,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             stale_ids = [
                 iid
                 for iid, entry in self._cache_contexts.items()
-                if now - entry.last_seen
+                if not entry.io_quarantine_reason
+                and not entry.active_operations
+                and not entry.pending_callbacks
+                and now - entry.last_seen
                 > (
                     reap_timeout_s
                     if entry.has_liveness_signal
@@ -497,13 +563,23 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for instance_id, entry in self.context_entries_snapshot().items():
             registered_gpu_ids.append(instance_id)
             ctx = entry.cache_context
+            with self._lock:
+                quarantine_reason = entry.io_quarantine_reason
+                active_operations = entry.active_operations
+                pending_callbacks = entry.pending_callbacks
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
+                "io_quarantine_reason": quarantine_reason,
+                "active_operations": active_operations,
+                "pending_callbacks": pending_callbacks,
             }
 
+        with self._lock:
+            pending_io_completions = len(self._io_completion_states)
         status = {
+            "pending_io_completions": pending_io_completions,
             "registered_gpu_ids": registered_gpu_ids,
             "cache_context_meta": cache_context_meta,
         }
@@ -512,11 +588,28 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         return status
 
     def close(self) -> None:
-        """Release GPU resources owned by this module."""
+        """Release GPU resources owned by this module.
+
+        Raises:
+            RuntimeError: A quarantined context requires process restart;
+                physical I/O completion cannot be proven for reclamation.
+        """
         if self._host_event_waiter is not None:
             self._host_event_waiter.stop()
         # Stop the drain thread before storage_manager.close() so any
         # in-flight completions reach a live storage manager.
+        with self._lock:
+            if any(
+                entry.io_quarantine_reason for entry in self._cache_contexts.values()
+            ):
+                raise RuntimeError("GPU I/O quarantine requires process restart")
+            if self._io_completion_states or any(
+                entry.active_operations or entry.pending_callbacks
+                for entry in self._cache_contexts.values()
+            ):
+                raise RuntimeError(
+                    "Pending GPU I/O completions must drain before close"
+                )
         self._device_host_func_dispatcher.stop()
 
         with self._lock:
@@ -552,6 +645,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 GPUCacheContext for GPU KV format detection.
             engine_group_infos: Engine-neutral KV cache group metadata
                 (already msgspec-decoded by the message queue).
+
+        Raises:
+            RuntimeError: The existing context is quarantined after terminal
+                completion failure and requires process restart.
         """
         now = time.monotonic()
         # NOOP-register: an already-registered instance (e.g. a recovering
@@ -561,6 +658,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             existing = self._cache_contexts.get(instance_id)
             if existing is not None:
+                if existing.io_quarantine_reason:
+                    raise RuntimeError("GPU I/O quarantine requires process restart")
+                if existing.active_operations or existing.pending_callbacks:
+                    raise RuntimeError(
+                        "GPU context operations must drain before registration"
+                    )
                 existing.last_seen = now
                 logger.info(
                     "Instance %d already registered; refreshing liveness",
@@ -634,8 +737,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         Args:
             instance_id: The GPU instance ID (such as PID).
+
+        Raises:
+            RuntimeError: The context is quarantined; restart rather than
+                reclaim allocations whose physical completion is unknown.
         """
         with self._lock:
+            existing = self._cache_contexts.get(instance_id)
+            if existing is not None and existing.io_quarantine_reason:
+                raise RuntimeError("GPU I/O quarantine requires process restart")
+            if existing is not None and (
+                existing.active_operations or existing.pending_callbacks
+            ):
+                raise RuntimeError(
+                    "GPU context operations must drain before unregister"
+                )
             popped = [
                 e
                 for e in (self._cache_contexts.pop(instance_id, None),)
@@ -735,248 +851,261 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id)
-        if entry is None:
-            # The worker can reconnect to a replacement server before its next
-            # registration probe. No device work was submitted in that window,
-            # so return an empty completion-event handle and a terminal False
-            # response instead of leaving the MQ future unanswered. Echoing the
-            # producer handle would make the originating process import its own
-            # IPC event, which is invalid on HIP.
-            logger.warning(
-                "Rejecting STORE for unregistered GPU instance ID %d",
-                instance_id,
-            )
-            return b"", False, []
-        cache_context = entry.cache_context
-        model_name = entry.model_name
-        event_backend = entry.event_backend
-        if event_backend is None:
-            raise RuntimeError("Registered cache context has no event backend")
-
-        num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
-        obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups))
-        )
-        unfull_obj_keys = (
-            self._ctx.resolve_unfull_chunk_obj_keys(key, list(range(num_object_groups)))
-            if key.has_unfull_chunk(self._ctx.chunk_size)
-            else []
-        )
-        num_chunks = len(obj_keys_per_obj_group[0])
-
-        # NOTE: different engine groups may have different block sizes, so
-        # ``blocks_per_chunk[i]`` is the number of blocks in one chunk for
-        # group ``i``.
-        blocks_per_chunk = [
-            cache_context.calculate_num_blocks(self._ctx.chunk_size, group_idx)
-            for group_idx in range(
-                cache_context.kv_layer_groups_manager.num_kernel_groups
-            )
-        ]
-        gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
-            gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
-        )
-
-        with (
-            torch_dev.device(cache_context.device),
-            torch_dev.stream(cache_context.stream),
-        ):
-            event = event_backend.create_event(cache_context.device)
-
-            # Fail closed: every LMCache group must have block IDs covering all
-            # chunks. A short list (e.g. a caller/protocol bug) would otherwise
-            # drive the transfer kernel to read out-of-bounds GPU memory, so skip
-            # the whole store and commit nothing rather than caching a partial or
-            # garbage entry. A later request can store it once the block IDs are
-            # complete. Checked on the raw block ids, before cutting drops the
-            # per-chunk blocks that sliding-window groups do not need.
-            if any(
-                len(group_block_ids) < num_chunks * bpc
-                for group_block_ids, bpc in zip(
-                    gpu_block_ids, blocks_per_chunk, strict=True
-                )
-            ):
+        with self._borrow_context(instance_id) as entry:
+            if entry is None:
+                # The worker can reconnect to a replacement server before its next
+                # registration probe. No device work was submitted in that window,
+                # so return an empty completion-event handle and a terminal False
+                # response instead of leaving the MQ future unanswered. Echoing the
+                # producer handle would make the originating process import its own
+                # IPC event, which is invalid on HIP.
                 logger.warning(
-                    "STORE block ID underflow for request_id=%s: each group needs "
-                    "num_chunks * blocks_per_chunk block IDs for %d chunks "
-                    "(per-group blocks_per_chunk=%s); skipping the store.",
-                    key.request_id,
-                    num_chunks,
-                    blocks_per_chunk,
+                    "Rejecting STORE for unregistered GPU instance ID %d",
+                    instance_id,
                 )
-                event_backend.record_event(event, cache_context.stream)
-                return (
-                    event_backend.export_event(event, cache_context.device),
-                    False,
-                    [],
+                return b"", False, []
+            if self._context_is_quarantined(entry):
+                return b"", False, []
+            cache_context = entry.cache_context
+            model_name = entry.model_name
+            event_backend = entry.event_backend
+            if event_backend is None:
+                raise RuntimeError("Registered cache context has no event backend")
+
+            num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
+            obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
+                key, list(range(num_object_groups))
+            )
+            unfull_obj_keys = (
+                self._ctx.resolve_unfull_chunk_obj_keys(
+                    key, list(range(num_object_groups))
                 )
-
-            # Chunks whose block ids are all the null block (e.g. align-mode
-            # Mamba chunks holding no real state) carry no valid KV and must not
-            # be committed. Computed on the raw block ids before downsampling
-            # mutates them.
-            null_block_id = self._ctx.null_block_id
-            skipped_chunks = all_null_chunk_masks(
-                gpu_block_ids,
-                cache_context.kv_layer_groups_manager.object_groups,
-                blocks_per_chunk,
-                num_chunks,
-                null_block_id,
+                if key.has_unfull_chunk(self._ctx.chunk_size)
+                else []
             )
+            num_chunks = len(obj_keys_per_obj_group[0])
 
-            block_ids_per_group_gpu = downsample_and_stage_block_ids(
-                cache_context, gpu_block_ids
-            )
-
-            producer_event = event_backend.import_event(
-                event_ipc_handle, cache_context.device
-            )
-            event_backend.wait_event(producer_event, cache_context.stream)
-            import_token = cache_context.hold_imported_event(producer_event)
-            submit_callback_to_stream(
-                cache_context.cupy_stream,
-                "release_imported_event",
-                (instance_id, import_token),
-            )
-
-            # CPU-synchronous sentinel: a GPU store is about to be enqueued.
-            # Must be published via publish() (not publish_on_stream) so the
-            # drain thread sees it before MP_REQUEST_END can race MP_STORE_END.
-            self._ctx.event_bus.publish(
-                Event(
-                    event_type=EventType.MP_STORE_SUBMITTED,
-                    session_id=key.request_id,
-                    metadata={"device": str(cache_context.device)},
+            # NOTE: different engine groups may have different block sizes, so
+            # ``blocks_per_chunk[i]`` is the number of blocks in one chunk for
+            # group ``i``.
+            blocks_per_chunk = [
+                cache_context.calculate_num_blocks(self._ctx.chunk_size, group_idx)
+                for group_idx in range(
+                    cache_context.kv_layer_groups_manager.num_kernel_groups
                 )
+            ]
+            gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
+                gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
             )
 
-            # Worker 0 only: bindings depend on token content alone, so one
-            # report covers every rank's keys. Published before finish_write
-            # is enqueued so the token bindings precede the write-finished
-            # events on the bus.
-            if key.worker_id == 0 and self._ctx.event_bus.has_subscribers(
-                EventType.MP_TOKENS
+            with (
+                torch_dev.device(cache_context.device),
+                torch_dev.stream(cache_context.stream),
             ):
-                self._publish_token_bindings(key, obj_keys_per_obj_group[0])
+                event = event_backend.create_event(cache_context.device)
 
-            transfer_key = next_transfer_key(key.request_id)
-            self._ctx.event_bus.publish_on_stream(
-                cache_context.cupy_stream,
-                Event(
-                    event_type=EventType.MP_STORE_START,
-                    session_id=key.request_id,
-                    metadata={
-                        "device": str(cache_context.device),
-                        "engine_id": instance_id,
-                        "model_name": model_name,
-                        "transfer_key": transfer_key,
-                    },
-                ),
-            )
-
-            reserved_dict: dict[ObjectKey, MemoryObj] = {}
-            all_dict: dict[ObjectKey, MemoryObj] = {}
-            # Captured before any copy runs, so a failed store aborts per owner.
-            l1_owners: dict[ObjectKey, int] = {}
-            total_bytes: int = 0
-            store_succeeded = False
-            try:
-                for obj_group_id in range(num_object_groups):
-                    obj_keys = obj_keys_per_obj_group[obj_group_id]
-                    skip_mask = skipped_chunks[obj_group_id]
-                    if skip_chunks is not None:
-                        skip_mask = [
-                            s or (i < len(skip_chunks) and skip_chunks[i])
-                            for i, s in enumerate(skip_mask)
-                        ]
-                    keys_to_reserve = [
-                        k for i, k in enumerate(obj_keys) if not skip_mask[i]
-                    ]
-                    layout_desc = get_layout_desc(
-                        cache_context,
-                        self._ctx.chunk_size,
-                        object_group_id=obj_group_id,
+                # Fail closed: every LMCache group must have block IDs covering all
+                # chunks. A short list (e.g. a caller/protocol bug) would otherwise
+                # drive the transfer kernel to read out-of-bounds GPU memory, so skip
+                # the whole store and commit nothing rather than caching a partial or
+                # garbage entry. A later request can store it once the block IDs are
+                # complete. Checked on the raw block ids, before cutting drops the
+                # per-chunk blocks that sliding-window groups do not need.
+                if any(
+                    len(group_block_ids) < num_chunks * bpc
+                    for group_block_ids, bpc in zip(
+                        gpu_block_ids, blocks_per_chunk, strict=True
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
-                        keys_to_reserve, layout_desc
-                    )
-                    all_dict.update(reserved_dict)
-                    l1_owners.update(l1_owners_of(reserved_dict))
-                    if reserved_dict:
-                        total_bytes += next(
-                            iter(reserved_dict.values())
-                        ).get_size() * len(reserved_dict)
-
-                    # Keys not in reserved_dict (all-null chunks skipped above, or
-                    # skipped by the storage manager) become None entries; the
-                    # helper skips them for D2H.
-                    memory_objs: list[MemoryObj | None] = [
-                        reserved_dict.get(obj_key) for obj_key in obj_keys
-                    ]
-
-                    # NOTE: batch_size must stay 1 for store.
-                    cache_context.transfer_object_group(
-                        block_ids_per_group_gpu,
-                        memory_objs,
-                        object_group_id=obj_group_id,
-                        batch_size=1,
-                        skip_first_n_tokens=0,
-                        direction=lmcache_native.TransferDirection.D2H,
-                        transfer_key=transfer_key,
-                        block_ids_host=gpu_block_ids,
-                    )
-
-                if unfull_obj_keys:
-                    unfull_reserved = self._store_unfull_chunk_objects(
-                        cache_context, key, unfull_obj_keys, unfull_block_ids, l1_owners
-                    )
-                    all_dict.update(unfull_reserved)
-                    total_bytes += sum(
-                        memory_obj.get_size() for memory_obj in unfull_reserved.values()
-                    )
-
-                store_succeeded = True
-            except Exception:
-                logger.exception("Cannot store keys due to exception")
-            finally:
-                event_backend.record_event(event, cache_context.stream)
-                # Fail closed: commit the reserved objects only when every chunk
-                # copied successfully; otherwise the whole store is skipped.
-                stored_count = len(all_dict) if store_succeeded else 0
-                if stored_count:
-                    submit_callback_to_stream(
-                        cache_context.cupy_stream,
-                        "finish_write",
-                        l1_owners,
-                    )
-                else:
-                    total_bytes = 0
-                    if l1_owners:
-                        # Abort after the partial copies drain, not at write TTL.
-                        submit_callback_to_stream(
-                            cache_context.cupy_stream, "abort_write", l1_owners
-                        )
-                # Report only chunks that actually stored, plus the unfull
-                # chunk's tokens when every object group stored it.
-                stored_chunks = (
-                    sum(
-                        any(keys[i] in all_dict for keys in obj_keys_per_obj_group)
-                        for i in range(num_chunks)
-                    )
-                    if stored_count
-                    else 0
-                )
-                num_tokens = stored_chunks * self._ctx.chunk_size
-                if (
-                    stored_count
-                    and unfull_obj_keys
-                    and all(k in all_dict for k in unfull_obj_keys)
                 ):
-                    num_tokens += key.end % self._ctx.chunk_size
+                    logger.warning(
+                        "STORE block ID underflow for request_id=%s: each group needs "
+                        "num_chunks * blocks_per_chunk block IDs for %d chunks "
+                        "(per-group blocks_per_chunk=%s); skipping the store.",
+                        key.request_id,
+                        num_chunks,
+                        blocks_per_chunk,
+                    )
+                    self._record_terminal_event(
+                        entry, event_backend, event, cache_context.stream
+                    )
+                    return (
+                        event_backend.export_event(event, cache_context.device),
+                        False,
+                        [],
+                    )
+
+                # Chunks whose block ids are all the null block (e.g. align-mode
+                # Mamba chunks holding no real state) carry no valid KV and must not
+                # be committed. Computed on the raw block ids before downsampling
+                # mutates them.
+                null_block_id = self._ctx.null_block_id
+                skipped_chunks = all_null_chunk_masks(
+                    gpu_block_ids,
+                    cache_context.kv_layer_groups_manager.object_groups,
+                    blocks_per_chunk,
+                    num_chunks,
+                    null_block_id,
+                )
+
+                block_ids_per_group_gpu = downsample_and_stage_block_ids(
+                    cache_context, gpu_block_ids
+                )
+
+                producer_event = event_backend.import_event(
+                    event_ipc_handle, cache_context.device
+                )
+                event_backend.wait_event(producer_event, cache_context.stream)
+                import_token = cache_context.hold_imported_event(producer_event)
+                submit_callback_to_stream(
+                    cache_context.cupy_stream,
+                    "release_imported_event",
+                    (instance_id, import_token),
+                )
+
+                # CPU-synchronous sentinel: a GPU store is about to be enqueued.
+                # Must be published via publish() (not publish_on_stream) so the
+                # drain thread sees it before MP_REQUEST_END can race MP_STORE_END.
+                self._ctx.event_bus.publish(
+                    Event(
+                        event_type=EventType.MP_STORE_SUBMITTED,
+                        session_id=key.request_id,
+                        metadata={"device": str(cache_context.device)},
+                    )
+                )
+
+                # Worker 0 only: bindings depend on token content alone, so one
+                # report covers every rank's keys. Published before finish_write
+                # is enqueued so the token bindings precede the write-finished
+                # events on the bus.
+                if key.worker_id == 0 and self._ctx.event_bus.has_subscribers(
+                    EventType.MP_TOKENS
+                ):
+                    self._publish_token_bindings(key, obj_keys_per_obj_group[0])
+
+                transfer_key = next_transfer_key(key.request_id)
                 self._ctx.event_bus.publish_on_stream(
                     cache_context.cupy_stream,
                     Event(
+                        event_type=EventType.MP_STORE_START,
+                        session_id=key.request_id,
+                        metadata={
+                            "device": str(cache_context.device),
+                            "engine_id": instance_id,
+                            "model_name": model_name,
+                            "transfer_key": transfer_key,
+                        },
+                    ),
+                )
+
+                reserved_dict: dict[ObjectKey, MemoryObj] = {}
+                all_dict: dict[ObjectKey, MemoryObj] = {}
+                # Captured before any copy runs, so a failed store aborts per owner.
+                l1_owners: dict[ObjectKey, int] = {}
+                total_bytes: int = 0
+                store_succeeded = False
+                receipts: list[TransferCompletion] = []
+                io_pins: list[L1IOPin] = []
+                pinned_operation = self._requires_io_pins()
+                outcome_future: Future[bool] | None = None
+                try:
+                    for obj_group_id in range(num_object_groups):
+                        obj_keys = obj_keys_per_obj_group[obj_group_id]
+                        skip_mask = skipped_chunks[obj_group_id]
+                        if skip_chunks is not None:
+                            skip_mask = [
+                                s or (i < len(skip_chunks) and skip_chunks[i])
+                                for i, s in enumerate(skip_mask)
+                            ]
+                        keys_to_reserve = [
+                            k for i, k in enumerate(obj_keys) if not skip_mask[i]
+                        ]
+                        layout_desc = get_layout_desc(
+                            cache_context,
+                            self._ctx.chunk_size,
+                            object_group_id=obj_group_id,
+                        )
+                        reserved_dict = self._ctx.storage_manager.reserve_write(
+                            keys_to_reserve, layout_desc
+                        )
+                        self._track_write_reservation(
+                            reserved_dict,
+                            l1_owners,
+                            io_pins if pinned_operation else None,
+                        )
+                        all_dict.update(reserved_dict)
+                        if reserved_dict:
+                            total_bytes += next(
+                                iter(reserved_dict.values())
+                            ).get_size() * len(reserved_dict)
+
+                        # Keys not in reserved_dict (all-null chunks skipped above, or
+                        # skipped by the storage manager) become None entries; the
+                        # helper skips them for D2H.
+                        memory_objs: list[MemoryObj | None] = [
+                            reserved_dict.get(obj_key) for obj_key in obj_keys
+                        ]
+
+                        # NOTE: batch_size must stay 1 for store.
+                        receipts.extend(
+                            cache_context.transfer_object_group(
+                                block_ids_per_group_gpu,
+                                memory_objs,
+                                object_group_id=obj_group_id,
+                                batch_size=1,
+                                skip_first_n_tokens=0,
+                                direction=lmcache_native.TransferDirection.D2H,
+                                transfer_key=transfer_key,
+                                block_ids_host=gpu_block_ids,
+                            )
+                            or ()
+                        )
+
+                    if unfull_obj_keys:
+                        unfull_reserved = self._store_unfull_chunk_objects(
+                            cache_context,
+                            key,
+                            unfull_obj_keys,
+                            unfull_block_ids,
+                            l1_owners,
+                            receipts,
+                            io_pins if pinned_operation else None,
+                        )
+                        all_dict.update(unfull_reserved)
+                        total_bytes += sum(
+                            memory_obj.get_size()
+                            for memory_obj in unfull_reserved.values()
+                        )
+
+                    store_succeeded = True
+                except Exception:
+                    logger.exception("Cannot store keys due to exception")
+                finally:
+                    self._record_terminal_event(
+                        entry, event_backend, event, cache_context.stream
+                    )
+                    # Fail closed: commit the reserved objects only when every chunk
+                    # copied successfully; otherwise the whole store is skipped.
+                    stored_count = len(all_dict) if store_succeeded else 0
+                    if not stored_count:
+                        total_bytes = 0
+                    # Report only chunks that actually stored, plus the unfull
+                    # chunk's tokens when every object group stored it.
+                    stored_chunks = (
+                        sum(
+                            any(keys[i] in all_dict for keys in obj_keys_per_obj_group)
+                            for i in range(num_chunks)
+                        )
+                        if stored_count
+                        else 0
+                    )
+                    num_tokens = stored_chunks * self._ctx.chunk_size
+                    if (
+                        stored_count
+                        and unfull_obj_keys
+                        and all(k in all_dict for k in unfull_obj_keys)
+                    ):
+                        num_tokens += key.end % self._ctx.chunk_size
+                    end_event = Event(
                         event_type=EventType.MP_STORE_END,
                         session_id=key.request_id,
                         metadata={
@@ -988,41 +1117,75 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             "num_tokens": num_tokens,
                             "transfer_key": transfer_key,
                         },
-                    ),
+                    )
+                    if pinned_operation and l1_owners:
+                        completion_id, terminal_future = self._register_io_completion(
+                            receipts, end_event if receipts else None, entry
+                        )
+                        if receipts:
+                            outcome_future = terminal_future
+                        self._enqueue_pinned_completion(
+                            entry,
+                            cache_context.cupy_stream,
+                            "finish_pinned_store",
+                            PinnedStoreCompletion(
+                                l1_owners, io_pins, store_succeeded, completion_id
+                            ),
+                        )
+                    elif stored_count:
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream,
+                            "finish_write",
+                            l1_owners,
+                        )
+                    else:
+                        if l1_owners:
+                            # Abort after the partial copies drain, not at write TTL.
+                            submit_callback_to_stream(
+                                cache_context.cupy_stream, "abort_write", l1_owners
+                            )
+                    if not receipts:
+                        self._ctx.event_bus.publish_on_stream(
+                            cache_context.cupy_stream, end_event
+                        )
+
+            if outcome_future is not None:
+                store_succeeded = outcome_future.result()
+                if not store_succeeded:
+                    num_tokens = 0
+
+            ed = time.perf_counter()
+            if num_tokens:
+                logger.info(
+                    "Stored %d of %d requested tokens in %.3f seconds",
+                    num_tokens,
+                    num_chunks * self._ctx.chunk_size
+                    + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0),
+                    ed - st,
                 )
 
-        ed = time.perf_counter()
-        if num_tokens:
-            logger.info(
-                "Stored %d of %d requested tokens in %.3f seconds",
-                num_tokens,
-                num_chunks * self._ctx.chunk_size
-                + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0),
-                ed - st,
+            # A chunk is stored only when every checked object group committed
+            # its key.
+            mask_gids = (
+                range(num_object_groups)
+                if mask_object_groups is None
+                else [g for g in mask_object_groups if 0 <= g < num_object_groups]
             )
-
-        # A chunk is stored only when every checked object group committed
-        # its key.
-        mask_gids = (
-            range(num_object_groups)
-            if mask_object_groups is None
-            else [g for g in mask_object_groups if 0 <= g < num_object_groups]
-        )
-        stored_mask = [
-            store_succeeded
-            and all(obj_keys_per_obj_group[g][i] in all_dict for g in mask_gids)
-            for i in range(num_chunks)
-        ]
-        if unfull_obj_keys:
-            stored_mask.append(
+            stored_mask = [
                 store_succeeded
-                and all(unfull_obj_keys[g] in all_dict for g in mask_gids)
+                and all(obj_keys_per_obj_group[g][i] in all_dict for g in mask_gids)
+                for i in range(num_chunks)
+            ]
+            if unfull_obj_keys:
+                stored_mask.append(
+                    store_succeeded
+                    and all(unfull_obj_keys[g] in all_dict for g in mask_gids)
+                )
+            return (
+                event_backend.export_event(event, cache_context.device),
+                store_succeeded,
+                stored_mask,
             )
-        return (
-            event_backend.export_event(event, cache_context.device),
-            store_succeeded,
-            stored_mask,
-        )
 
     def _create_cache_context(
         self,
@@ -1112,218 +1275,176 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id)
-        if entry is None:
-            # See store(): there is no completion event because no device work
-            # was submitted. The False result lets the caller recover or
-            # recompute without importing its own producer event.
-            logger.warning(
-                "Rejecting RETRIEVE for unregistered GPU instance ID %d",
-                instance_id,
-            )
-            return b"", False
-        cache_context = entry.cache_context
-        model_name = entry.model_name
-        event_backend = entry.event_backend
-        if event_backend is None:
-            raise RuntimeError("Registered cache context has no event backend")
-
-        num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
-        obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups))
-        )
-        unfull_obj_keys = (
-            self._ctx.resolve_unfull_chunk_obj_keys(key, list(range(num_object_groups)))
-            if key.has_unfull_chunk(self._ctx.chunk_size)
-            else []
-        )
-        num_chunks = len(obj_keys_per_obj_group[0])
-
-        # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
-        # Must be published via publish() (not publish_on_stream) so the
-        # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
-        self._ctx.event_bus.publish(
-            Event(
-                event_type=EventType.MP_RETRIEVE_SUBMITTED,
-                session_id=key.request_id,
-                metadata={"device": str(cache_context.device)},
-            )
-        )
-
-        transfer_key = next_transfer_key(key.request_id)
-        self._ctx.event_bus.publish_on_stream(
-            cache_context.cupy_stream,
-            Event(
-                event_type=EventType.MP_RETRIEVE_START,
-                session_id=key.request_id,
-                metadata={
-                    "device": str(cache_context.device),
-                    "engine_id": instance_id,
-                    "model_name": model_name,
-                    "transfer_key": transfer_key,
-                },
-            ),
-        )
-
-        blocks_per_chunk = [
-            cache_context.calculate_num_blocks(self._ctx.chunk_size, group_idx)
-            for group_idx in range(
-                cache_context.kv_layer_groups_manager.num_kernel_groups
-            )
-        ]
-        gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
-            gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
-        )
-
-        with (
-            torch_dev.device(cache_context.device),
-            torch_dev.stream(cache_context.stream),
-        ):
-            event = event_backend.create_event(cache_context.device)
-
-            # Fail closed: a short block-id list would drive the transfer
-            # kernel to write out-of-bounds GPU memory. Checked on the raw
-            # block ids, before cutting drops the per-chunk blocks that
-            # sliding-window groups do not need.
-            if any(
-                len(group_block_ids) < num_chunks * bpc
-                for group_block_ids, bpc in zip(
-                    gpu_block_ids, blocks_per_chunk, strict=True
+        with self._borrow_context(instance_id) as entry:
+            if entry is None:
+                # See store(): there is no completion event because no device work
+                # was submitted. The False result lets the caller recover or
+                # recompute without importing its own producer event.
+                logger.warning(
+                    "Rejecting RETRIEVE for unregistered GPU instance ID %d",
+                    instance_id,
                 )
-            ):
-                logger.error(
-                    "RETRIEVE block ID underflow for request_id=%s: each group "
-                    "needs num_chunks * blocks_per_chunk block IDs for %d "
-                    "chunks (per-group blocks_per_chunk=%s); skipping the "
-                    "retrieve.",
-                    key.request_id,
-                    num_chunks,
-                    blocks_per_chunk,
-                )
-                event_backend.record_event(event, cache_context.stream)
-                return event_backend.export_event(event, cache_context.device), False
+                return b"", False
+            if self._context_is_quarantined(entry):
+                return b"", False
+            cache_context = entry.cache_context
+            model_name = entry.model_name
+            event_backend = entry.event_backend
+            if event_backend is None:
+                raise RuntimeError("Registered cache context has no event backend")
 
-            # Cut and stage all block_ids to GPU once before the transfer
-            block_ids_per_group_gpu = downsample_and_stage_block_ids(
-                cache_context, gpu_block_ids
+            num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
+            obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
+                key, list(range(num_object_groups))
             )
-            producer_event = event_backend.import_event(
-                event_ipc_handle, cache_context.device
+            unfull_obj_keys = (
+                self._ctx.resolve_unfull_chunk_obj_keys(
+                    key, list(range(num_object_groups))
+                )
+                if key.has_unfull_chunk(self._ctx.chunk_size)
+                else []
             )
-            event_backend.wait_event(producer_event, cache_context.stream)
-            import_token = cache_context.hold_imported_event(producer_event)
-            submit_callback_to_stream(
+            num_chunks = len(obj_keys_per_obj_group[0])
+
+            # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
+            # Must be published via publish() (not publish_on_stream) so the
+            # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
+            self._ctx.event_bus.publish(
+                Event(
+                    event_type=EventType.MP_RETRIEVE_SUBMITTED,
+                    session_id=key.request_id,
+                    metadata={"device": str(cache_context.device)},
+                )
+            )
+
+            transfer_key = next_transfer_key(key.request_id)
+            self._ctx.event_bus.publish_on_stream(
                 cache_context.cupy_stream,
-                "release_imported_event",
-                (instance_id, import_token),
+                Event(
+                    event_type=EventType.MP_RETRIEVE_START,
+                    session_id=key.request_id,
+                    metadata={
+                        "device": str(cache_context.device),
+                        "engine_id": instance_id,
+                        "model_name": model_name,
+                        "transfer_key": transfer_key,
+                    },
+                ),
             )
 
-            # Per object group, the prefetch only locked the in-window suffix
-            # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
-            # attention, where the value is < 0). Read and transfer only those.
-            # Aux (connector-private) groups are never served by the
-            # std retrieve: the lookup does not lock their keys and their
-            # block-id entry is a placeholder -- reading them would be an
-            # unlocked read of a plane nobody consumes here.
-            attn_desc = cache_context.kv_layer_groups_manager.get_attn_desc()
-            skipped_groups = {
-                g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
-            }
-            group_skips = [
-                0 if window < 0 else max(0, num_chunks - window)
-                for window in attn_desc.num_chunks_in_sw
-            ]
-            unfull_retained_keys = [
-                obj_key
-                for group, obj_key in enumerate(unfull_obj_keys)
-                if group not in skipped_groups
-            ]
-            expected_retained = len(unfull_retained_keys) + sum(
-                num_chunks - skip
-                for g, skip in enumerate(group_skips)
-                if g not in skipped_groups
-            )
-
-            prefetched_keys: list[ObjectKey] = []
-            read_owners = self._ctx.get_read_owners(key.request_id)
-            retained_keys = [
-                obj_key
-                for group, keys in enumerate(obj_keys_per_obj_group)
-                if group not in skipped_groups
-                for obj_key in keys[group_skips[group] :]
-            ] + unfull_retained_keys
-            # Capture every retained lock before enqueuing GPU work, including
-            # groups that a later transfer failure may leave unvisited.
-            read_completion = self._ctx.storage_manager.prepare_read_completion(
-                retained_keys, read_owners
-            )
-            total_bytes = 0
-            retrieve_succeeded = True
-            try:
-                for obj_group_id in range(num_object_groups):
-                    if obj_group_id in skipped_groups:
-                        continue
-                    skip = group_skips[obj_group_id]
-                    in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
-                    # Only an unfull chunk: no full chunk to read.
-                    if unfull_obj_keys and (not in_window_keys):
-                        continue
-                    found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
-                        in_window_keys, l1_owners=read_owners
-                    )
-                    if not window_objs or found_keys != in_window_keys:
-                        logger.error("Some keys not found during retrieve!")
-                        retrieve_succeeded = False
-                        break
-
-                    total_bytes += sum(mo.get_size() for mo in window_objs)
-                    # None-pad the skipped prefix so block-id slicing is unchanged.
-                    memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
-                    cache_context.transfer_object_group(
-                        block_ids_per_group_gpu,
-                        memory_objs,
-                        object_group_id=obj_group_id,
-                        batch_size=cache_context.max_batch_size,
-                        skip_first_n_tokens=skip_first_n_tokens,
-                        direction=lmcache_native.TransferDirection.H2D,
-                        transfer_key=transfer_key,
-                        block_ids_host=gpu_block_ids,
-                    )
-                    prefetched_keys.extend(in_window_keys)
-                if retrieve_succeeded and unfull_retained_keys:
-                    total_bytes += self._retrieve_unfull_chunk_objects(
-                        cache_context,
-                        key,
-                        unfull_retained_keys,
-                        [
-                            group
-                            for group in range(num_object_groups)
-                            if group not in skipped_groups
-                        ],
-                        unfull_block_ids,
-                        max(0, skip_first_n_tokens - num_chunks * self._ctx.chunk_size),
-                    )
-                    prefetched_keys.extend(unfull_retained_keys)
-            except Exception:
-                logger.exception("Cannot retrieve keys due to exception")
-                retrieve_succeeded = False
-            finally:
-                event_backend.record_event(event, cache_context.stream)
-                if retained_keys:
-                    submit_callback_to_stream(
-                        cache_context.cupy_stream,
-                        "finish_read_by_owner",
-                        read_completion,
-                    )
-                num_tokens = (
-                    num_chunks * self._ctx.chunk_size
-                    + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0)
-                    if len(prefetched_keys) == expected_retained
-                    else 0
+            blocks_per_chunk = [
+                cache_context.calculate_num_blocks(self._ctx.chunk_size, group_idx)
+                for group_idx in range(
+                    cache_context.kv_layer_groups_manager.num_kernel_groups
                 )
-                self._ctx.event_bus.publish_on_stream(
+            ]
+            gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
+                gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
+            )
+
+            with (
+                torch_dev.device(cache_context.device),
+                torch_dev.stream(cache_context.stream),
+            ):
+                event = event_backend.create_event(cache_context.device)
+
+                # Fail closed: a short block-id list would drive the transfer
+                # kernel to write out-of-bounds GPU memory. Checked on the raw
+                # block ids, before cutting drops the per-chunk blocks that
+                # sliding-window groups do not need.
+                if any(
+                    len(group_block_ids) < num_chunks * bpc
+                    for group_block_ids, bpc in zip(
+                        gpu_block_ids, blocks_per_chunk, strict=True
+                    )
+                ):
+                    logger.error(
+                        "RETRIEVE block ID underflow for request_id=%s: each group "
+                        "needs num_chunks * blocks_per_chunk block IDs for %d "
+                        "chunks (per-group blocks_per_chunk=%s); skipping the "
+                        "retrieve.",
+                        key.request_id,
+                        num_chunks,
+                        blocks_per_chunk,
+                    )
+                    self._record_terminal_event(
+                        entry, event_backend, event, cache_context.stream
+                    )
+                    return event_backend.export_event(
+                        event, cache_context.device
+                    ), False
+
+                # Cut and stage all block_ids to GPU once before the transfer
+                block_ids_per_group_gpu = downsample_and_stage_block_ids(
+                    cache_context, gpu_block_ids
+                )
+                producer_event = event_backend.import_event(
+                    event_ipc_handle, cache_context.device
+                )
+                event_backend.wait_event(producer_event, cache_context.stream)
+                import_token = cache_context.hold_imported_event(producer_event)
+                submit_callback_to_stream(
                     cache_context.cupy_stream,
-                    Event(
+                    "release_imported_event",
+                    (instance_id, import_token),
+                )
+
+                # Per object group, the prefetch only locked the in-window suffix
+                # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
+                # attention, where the value is < 0). Read and transfer only those.
+                # Aux (connector-private) groups are never served by the
+                # std retrieve: the lookup does not lock their keys and their
+                # block-id entry is a placeholder -- reading them would be an
+                # unlocked read of a plane nobody consumes here.
+                attn_desc = cache_context.kv_layer_groups_manager.get_attn_desc()
+                skipped_groups = {
+                    g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
+                }
+                group_skips = [
+                    0 if window < 0 else max(0, num_chunks - window)
+                    for window in attn_desc.num_chunks_in_sw
+                ]
+                unfull_retained_keys = [
+                    obj_key
+                    for group, obj_key in enumerate(unfull_obj_keys)
+                    if group not in skipped_groups
+                ]
+                expected_retained = len(unfull_retained_keys) + sum(
+                    num_chunks - skip
+                    for g, skip in enumerate(group_skips)
+                    if g not in skipped_groups
+                )
+
+                prefetched_keys: list[ObjectKey] = []
+                read_owners = self._ctx.get_read_owners(key.request_id)
+                retained_keys = [
+                    obj_key
+                    for group, keys in enumerate(obj_keys_per_obj_group)
+                    if group not in skipped_groups
+                    for obj_key in keys[group_skips[group] :]
+                ] + unfull_retained_keys
+                pinned_operation = self._requires_io_pins()
+                read_completion = (
+                    self._ctx.storage_manager.prepare_read_completion(
+                        retained_keys, read_owners
+                    )
+                    if not pinned_operation and retained_keys
+                    else []
+                )
+                receipts: list[TransferCompletion] = []
+                io_pins: list[L1IOPin] = []
+                outcome_future: Future[bool] | None = None
+                pinned_objects: dict[ObjectKey, MemoryObj] = {}
+                total_bytes = 0
+                retrieve_succeeded = True
+                try:
+                    num_tokens = (
+                        num_chunks * self._ctx.chunk_size
+                        + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0)
+                        if len(prefetched_keys) == expected_retained
+                        else 0
+                    )
+                    end_event = Event(
                         event_type=EventType.MP_RETRIEVE_END,
                         session_id=key.request_id,
                         metadata={
@@ -1336,20 +1457,129 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             "num_tokens": num_tokens,
                             "transfer_key": transfer_key,
                         },
-                    ),
-                )
-        if retrieve_succeeded:
-            ed = time.perf_counter()
-            logger.info(
-                "Retrieved %d tokens in %.3f seconds",
-                num_tokens,
-                ed - st,
-            )
+                    )
+                    if pinned_operation and retained_keys:
+                        found_keys, found_objects = (
+                            self._ctx.storage_manager.unsafe_read(
+                                retained_keys, l1_owners=read_owners
+                            )
+                        )
+                        pinned_objects = dict(
+                            zip(found_keys, found_objects, strict=True)
+                        )
+                        io_pins = self._ctx.storage_manager.acquire_io_pins(
+                            pinned_objects,
+                            read_deadline=self._ctx.get_read_deadline(key.request_id),
+                        )
+                        if found_keys != retained_keys:
+                            raise ValueError(
+                                "Some retained keys are missing during retrieve"
+                            )
+                    for obj_group_id in range(num_object_groups):
+                        if obj_group_id in skipped_groups:
+                            continue
+                        skip = group_skips[obj_group_id]
+                        in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
+                        # Only an unfull chunk: no full chunk to read.
+                        if unfull_obj_keys and (not in_window_keys):
+                            continue
+                        if pinned_operation:
+                            found_keys = in_window_keys
+                            window_objs = [pinned_objects[k] for k in in_window_keys]
+                        else:
+                            found_keys, window_objs = (
+                                self._ctx.storage_manager.unsafe_read(
+                                    in_window_keys, l1_owners=read_owners
+                                )
+                            )
+                        if not window_objs or found_keys != in_window_keys:
+                            logger.error("Some keys not found during retrieve!")
+                            retrieve_succeeded = False
+                            break
 
-        return (
-            event_backend.export_event(event, cache_context.device),
-            retrieve_succeeded,
-        )
+                        total_bytes += sum(mo.get_size() for mo in window_objs)
+                        # None-pad the skipped prefix so block-id slicing is unchanged.
+                        memory_objs: list[MemoryObj | None] = [
+                            None
+                        ] * skip + window_objs
+                        receipts.extend(
+                            cache_context.transfer_object_group(
+                                block_ids_per_group_gpu,
+                                memory_objs,
+                                object_group_id=obj_group_id,
+                                batch_size=cache_context.max_batch_size,
+                                skip_first_n_tokens=skip_first_n_tokens,
+                                direction=lmcache_native.TransferDirection.H2D,
+                                transfer_key=transfer_key,
+                                block_ids_host=gpu_block_ids,
+                            )
+                            or ()
+                        )
+                        prefetched_keys.extend(in_window_keys)
+                    if retrieve_succeeded and unfull_retained_keys:
+                        total_bytes += self._retrieve_unfull_chunk_objects(
+                            cache_context,
+                            key,
+                            unfull_retained_keys,
+                            [
+                                group
+                                for group in range(num_object_groups)
+                                if group not in skipped_groups
+                            ],
+                            unfull_block_ids,
+                            max(
+                                0,
+                                skip_first_n_tokens - num_chunks * self._ctx.chunk_size,
+                            ),
+                            receipts,
+                            pinned_objects if pinned_operation else None,
+                        )
+                        prefetched_keys.extend(unfull_retained_keys)
+                except Exception:
+                    logger.exception("Cannot retrieve keys due to exception")
+                    retrieve_succeeded = False
+                finally:
+                    self._record_terminal_event(
+                        entry, event_backend, event, cache_context.stream
+                    )
+                    if pinned_operation and retained_keys:
+                        completion_id, terminal_future = self._register_io_completion(
+                            receipts, end_event if receipts else None, entry
+                        )
+                        if receipts:
+                            outcome_future = terminal_future
+                        self._enqueue_pinned_completion(
+                            entry,
+                            cache_context.cupy_stream,
+                            "finish_pinned_read",
+                            PinnedReadCompletion(
+                                io_pins, retrieve_succeeded, completion_id
+                            ),
+                        )
+                    elif retained_keys:
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream,
+                            "finish_read_by_owner",
+                            read_completion,
+                        )
+                    if not receipts:
+                        self._ctx.event_bus.publish_on_stream(
+                            cache_context.cupy_stream, end_event
+                        )
+            if outcome_future is not None:
+                retrieve_succeeded = outcome_future.result()
+            if retrieve_succeeded:
+                ed = time.perf_counter()
+                logger.info(
+                    "Retrieved %d tokens in %.3f seconds",
+                    num_tokens,
+                    ed - st,
+                )
+
+            return (
+                event_backend.export_event(event, cache_context.device),
+                retrieve_succeeded,
+            )
 
     def _publish_token_bindings(
         self, key: IPCCacheServerKey, obj_keys: list[ObjectKey]
@@ -1417,6 +1647,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
         )
 
+    def _track_write_reservation(
+        self,
+        objects: dict[ObjectKey, MemoryObj],
+        owners: dict[ObjectKey, int],
+        pins: list[L1IOPin] | None,
+    ) -> None:
+        """Record owners and pin this reservation before handing it to DMA."""
+        if pins is not None:
+            try:
+                pins.extend(self._ctx.storage_manager.acquire_write_io_pins(objects))
+            except RuntimeError:
+                self._ctx.storage_manager.abort_write(objects)
+                raise
+        owners.update(l1_owners_of(objects))
+
     def _store_unfull_chunk_objects(
         self,
         cache_context: BaseCacheContext,
@@ -1424,6 +1669,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         obj_keys: list[ObjectKey],
         block_ids: list[list[int]],
         l1_owners: dict[ObjectKey, int],
+        receipts: list[TransferCompletion],
+        pins: list[L1IOPin] | None,
     ) -> dict[ObjectKey, MemoryObj]:
         """Reserve and copy out one object per object group for an unfull chunk.
 
@@ -1485,20 +1732,23 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 is_temporary=is_temporary,
             )
             reserved.update(group_reserved)
-            l1_owners.update(l1_owners_of(group_reserved))
+            self._track_write_reservation(group_reserved, l1_owners, pins)
             memory_obj = reserved.get(obj_key)
             # Unreserved: already resident or out of memory.
             if memory_obj is None:
                 continue
-            transfer_unfull_chunk(
-                cache_context,
-                block_ids_gpu,
-                skip_blocks,
-                lead_blocks,
-                memory_obj,
-                obj_group_id,
-                object_buffer,
-                lmcache_native.TransferDirection.D2H,
+            receipts.extend(
+                transfer_unfull_chunk(
+                    cache_context,
+                    block_ids_gpu,
+                    skip_blocks,
+                    lead_blocks,
+                    memory_obj,
+                    obj_group_id,
+                    object_buffer,
+                    lmcache_native.TransferDirection.D2H,
+                )
+                or ()
             )
         return reserved
 
@@ -1510,6 +1760,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         obj_group_ids: list[int],
         block_ids: list[list[int]],
         skip_first_n_tokens: int,
+        receipts: list[TransferCompletion],
+        pinned_objects: dict[ObjectKey, MemoryObj] | None,
     ) -> int:
         """Copy an unfull chunk's read-locked objects into the GPU blocks.
 
@@ -1540,9 +1792,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             key.end % self._ctx.chunk_size,
             skip_first_n_tokens,
         )
-        found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
-            obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
-        )
+        if pinned_objects is None:
+            found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
+                obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
+            )
+        else:
+            found_keys = obj_keys
+            memory_objs = [pinned_objects[obj_key] for obj_key in obj_keys]
         object_buffers: list[torch.Tensor] = []
         for obj_group_id in obj_group_ids:
             object_buffer = get_unfull_chunk_staging_buffer(cache_context, obj_group_id)
@@ -1555,14 +1811,191 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for obj_group_id, memory_obj, object_buffer in zip(
             obj_group_ids, memory_objs, object_buffers, strict=True
         ):
-            transfer_unfull_chunk(
-                cache_context,
-                block_ids_gpu,
-                skip_blocks,
-                lead_blocks,
-                memory_obj,
-                obj_group_id,
-                object_buffer,
-                lmcache_native.TransferDirection.H2D,
+            receipts.extend(
+                transfer_unfull_chunk(
+                    cache_context,
+                    block_ids_gpu,
+                    skip_blocks,
+                    lead_blocks,
+                    memory_obj,
+                    obj_group_id,
+                    object_buffer,
+                    lmcache_native.TransferDirection.H2D,
+                )
+                or ()
             )
         return sum(memory_obj.get_size() for memory_obj in memory_objs)
+
+    def _requires_io_pins(self) -> bool:
+        """Select physical pinning from the complete topology before any group."""
+        return self._ctx.storage_manager.hierarchy_enabled or any(
+            manager.backend_type == L1BackendType.GDS
+            for manager in self._ctx.storage_manager.l1_managers()
+        )
+
+    @contextmanager
+    def _borrow_context(self, instance_id: int) -> Iterator[ContextEntry | None]:
+        """Hold lifecycle admission from before enqueue through callback handoff."""
+        entry = self.get_and_touch_context_entry(instance_id)
+        if entry is None:
+            yield None
+            return
+        with self._lock:
+            borrowed = self._cache_contexts.get(instance_id) is entry
+            if borrowed:
+                entry.active_operations += 1
+        if not borrowed:
+            yield None
+            return
+        try:
+            yield entry
+        finally:
+            with self._lock:
+                entry.active_operations -= 1
+
+    def _record_terminal_event(
+        self,
+        entry: ContextEntry,
+        backend: EventIPCBackend,
+        event: Any,
+        stream: Any,
+    ) -> None:
+        """Retain physical allocations if terminal event recording fails."""
+        try:
+            backend.record_event(event, stream)
+        except Exception:
+            with self._lock:
+                entry.io_quarantine_reason = (
+                    "terminal event recording failed; restart required"
+                )
+            logger.exception("Quarantined GPU context after terminal event failure")
+            raise
+
+    def _context_is_quarantined(self, entry: ContextEntry) -> bool:
+        """Reject repeated submissions after an unobservable stream completion."""
+        with self._lock:
+            return bool(entry.io_quarantine_reason)
+
+    def _enqueue_pinned_completion(
+        self,
+        entry: ContextEntry,
+        stream: Any,
+        kind: str,
+        payload: PinnedStoreCompletion | PinnedReadCompletion,
+    ) -> None:
+        """Fail closed if terminal callback enqueue cannot prove completion."""
+        try:
+            submit_callback_to_stream(stream, kind, payload)
+        except Exception:
+            with self._lock:
+                entry.io_quarantine_reason = (
+                    "terminal callback enqueue failed; restart required"
+                )
+            logger.exception("Quarantined GPU context after callback enqueue failure")
+            raise
+
+    def _register_io_completion(
+        self,
+        receipts: list[TransferCompletion],
+        end_event: Event | None,
+        entry: ContextEntry,
+    ) -> tuple[int, Future[bool]]:
+        """Retain native results until one terminal callback validates them."""
+        future: Future[bool] = Future()
+        with self._lock:
+            completion_id = next(self._io_completion_ids)
+            self._io_completion_states[completion_id] = _IOCompletionState(
+                receipts,
+                end_event,
+                future,
+                entry,
+            )
+            entry.pending_callbacks += 1
+        return completion_id, future
+
+    def _take_io_completion(
+        self, completion_id: int | None
+    ) -> _IOCompletionState | None:
+        """Remove a terminal operation's bounded completion registry entry."""
+        if completion_id is None:
+            return None
+        with self._lock:
+            return self._io_completion_states.pop(completion_id)
+
+    def _validate_io_completion(self, state: _IOCompletionState | None) -> bool:
+        """Check completed native byte counts without a device synchronization."""
+        if state is None:
+            return True
+        succeeded = True
+        for receipt in state.receipts:
+            try:
+                receipt.validate()
+            except OSError:
+                logger.exception("Deferred GPU storage transfer failed")
+                succeeded = False
+        return succeeded
+
+    def _complete_io_result(self, state: _IOCompletionState, succeeded: bool) -> None:
+        """Publish checked terminal telemetry, then resolve the request response."""
+        try:
+            if state.end_event is None:
+                state.future.set_result(succeeded)
+                return
+            metadata = dict(state.end_event.metadata)
+            metadata["io_succeeded"] = succeeded
+            if not succeeded:
+                for field in (
+                    "stored_count",
+                    "retrieved_count",
+                    "total_bytes",
+                    "num_tokens",
+                ):
+                    if field in metadata:
+                        metadata[field] = 0
+            try:
+                self._ctx.event_bus.publish(replace(state.end_event, metadata=metadata))
+            finally:
+                state.future.set_result(succeeded)
+
+        finally:
+            with self._lock:
+                state.entry.pending_callbacks -= 1
+
+    def _finish_pinned_store(self, payload: PinnedStoreCompletion) -> None:
+        """Validate drained stores before publishing or aborting their allocations."""
+        state = self._take_io_completion(payload.completion_id)
+        succeeded = payload.succeeded
+        try:
+            succeeded = self._validate_io_completion(state) and succeeded
+            if succeeded:
+                self._ctx.storage_manager.finish_write(
+                    list(payload.owners), payload.owners
+                )
+            else:
+                self._ctx.storage_manager.abort_write_by_owner(payload.owners)
+        except Exception:
+            logger.exception("Cannot complete GPU store")
+            succeeded = False
+        finally:
+            try:
+                self._ctx.storage_manager.release_io_pins(payload.pins)
+            finally:
+                if state is not None:
+                    self._complete_io_result(state, succeeded)
+
+    def _finish_pinned_read(self, payload: PinnedReadCompletion) -> None:
+        """Validate drained reads and report their checked result before replying."""
+        state = self._take_io_completion(payload.completion_id)
+        succeeded = payload.succeeded
+        try:
+            succeeded = self._validate_io_completion(state) and succeeded
+            self._ctx.storage_manager.finish_read_with_io_pins(payload.pins)
+        except Exception:
+            logger.exception("Cannot complete GPU read")
+            succeeded = False
+        finally:
+            try:
+                self._ctx.storage_manager.release_io_pins(payload.pins)
+            finally:
+                if state is not None:
+                    self._complete_io_result(state, succeeded)

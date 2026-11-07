@@ -36,8 +36,12 @@ import time
 from lmcache.lmcache_native import Bitmap, PeriodicEventNotifier
 from lmcache.logging import init_logger
 from lmcache.v1.client.transport.errors import REQUEST_FAILURES
-from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
+from lmcache.v1.common.transfer_channel.api import (
+    TransferChannelAddress,
+    TransferChannelUncertainError,
+)
 from lmcache.v1.distributed.api import (
+    L1AllocationPurpose,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -53,7 +57,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
 from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
@@ -62,6 +66,8 @@ logger = init_logger(__name__)
 
 _LOOKUP_RPC_TIMEOUT_S = 3.0
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
+_PIN_RELEASE_RETRY_S = 0.1
+_MAX_UNRESOLVED_RELEASE_ATTEMPTS = 3
 
 
 @dataclass
@@ -78,6 +84,16 @@ class _LoadTask:
     read_task_id: int
     deadline: float
     failed: bool = False
+    uncertainty: str = ""
+
+
+@dataclass
+class _PinRelease:
+    """Bounded unresolved RPCs; acknowledgment separates source and control cleanup."""
+
+    futures: list[MessagingFuture[None]] = field(default_factory=list)
+    retry_at: float = 0.0
+    acknowledged: bool = False
 
 
 @dataclass
@@ -104,9 +120,15 @@ class PeerL2AdapterConfigBase(L2AdapterConfigBase):
     - lookup_timeout_s: deadline for a lookup result before it counts as a miss.
     """
 
-    def __init__(self, peer_mq_server_url: str, lookup_timeout_s: float) -> None:
+    def __init__(
+        self,
+        peer_mq_server_url: str,
+        lookup_timeout_s: float,
+        use_io_pins: bool = False,
+    ) -> None:
         self.peer_mq_server_url = peer_mq_server_url
         self.lookup_timeout_s = lookup_timeout_s
+        self.use_io_pins = use_io_pins
 
 
 class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
@@ -132,8 +154,9 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
         write_enabled: bool = False,
         store_timeout_s: float = 10.0,
         write_l1_usage_threshold: float = 0.7,
+        use_io_pins: bool = False,
     ) -> None:
-        super().__init__(peer_mq_server_url, lookup_timeout_s)
+        super().__init__(peer_mq_server_url, lookup_timeout_s, use_io_pins)
         self.peer_transfer_channel_server_url = peer_transfer_channel_server_url
         self.load_timeout_s = load_timeout_s
         self.write_enabled = write_enabled
@@ -173,6 +196,9 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
             or not 0 < write_l1_usage_threshold <= 1
         ):
             raise ValueError("write_l1_usage_threshold must be a number in (0, 1]")
+        use_io_pins = d.get("use_io_pins", False)
+        if not isinstance(use_io_pins, bool):
+            raise ValueError("use_io_pins must be a boolean")
 
         return cls(
             peer_mq_server_url=peer_mq_server_url,
@@ -182,6 +208,7 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
             write_enabled=write_enabled,
             store_timeout_s=float(store_timeout_s),
             write_l1_usage_threshold=float(write_l1_usage_threshold),
+            use_io_pins=use_io_pins,
         )
 
     @classmethod
@@ -234,18 +261,33 @@ class PeerL2AdapterBase(L2AdapterInterface):
         # Prefetch-loop-thread state (lookup / load).
         self._next_task_id: L2TaskId = 0
         self._lookup_tasks: dict[L2TaskId, _LookupTask] = {}
+        self._leases_by_key: dict[ObjectKey, set[int]] = {}
+        self._references_by_key: dict[ObjectKey, int] = {}
+        self._active_reads_by_key: dict[ObjectKey, int] = {}
+        self._pending_pin_releases: dict[tuple[int, ObjectKey], _PinRelease] = {}
+        self._data_quarantine_reason = ""
 
         # Store-loop-thread state (store no-op completions).
         self._next_store_task_id: L2TaskId = 0
         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
 
         self._closed = False
+        self._control_reconnect_at = 0.0
 
         with ExitStack() as resources:
             self._req_client: P2PClient = P2PClient(
                 config.peer_mq_server_url,
             )
-            resources.callback(self._req_client.close)
+            self._control_client_open = True
+            resources.callback(self._close_request_client)
+            if config.use_io_pins:
+                version, accepted = self._req_client.p2p_protocol_handshake(1).result(
+                    timeout=_LOOKUP_RPC_TIMEOUT_S
+                )
+                if version != 1 or not accepted:
+                    raise ValueError(
+                        "Peer does not support reservation-scoped I/O pins"
+                    )
             self._store_efd = create_event_notifier()
             resources.callback(self._store_efd.close)
             self._lookup_efd = create_event_notifier()
@@ -273,6 +315,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
     # --------------------
     # Event Fd Interface
     # --------------------
+
+    def get_load_allocation_purpose(self) -> L1AllocationPurpose:
+        """Return the dedicated peer receive allocation intent."""
+        return L1AllocationPurpose.PEER_RECEIVE
 
     def get_store_event_fd(self) -> int:
         return self._store_efd.fileno()
@@ -322,13 +368,23 @@ class PeerL2AdapterBase(L2AdapterInterface):
         task_id = self._next_task_id
         self._next_task_id += 1
 
-        if self._closed:
+        self.poll_background_tasks()
+        if (
+            self._closed
+            or self._pending_pin_releases
+            or not self._control_client_open
+            or self._data_quarantine_reason
+        ):
             self._lookup_tasks[task_id] = _LookupTask(
                 keys=keys, remote_task_id=-1, deadline=0.0, failed=True
             )
             return task_id
 
-        future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+        future = (
+            self._req_client.p2p_lookup_and_pin(keys, group_layout_descs)
+            if self._config.use_io_pins
+            else self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+        )
         failed = False
         remote_task_id = -1
         try:
@@ -344,11 +400,12 @@ class PeerL2AdapterBase(L2AdapterInterface):
             keys=keys,
             remote_task_id=remote_task_id,
             deadline=time.monotonic() + self._config.lookup_timeout_s,
-            failed=failed,
+            failed=failed or remote_task_id < 0,
         )
         return task_id
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
+        self.poll_background_tasks()
         task = self._lookup_tasks.get(task_id)
         if task is None:
             return None
@@ -357,6 +414,9 @@ class PeerL2AdapterBase(L2AdapterInterface):
             return Bitmap(len(task.keys))
         if time.monotonic() > task.deadline:
             del self._lookup_tasks[task_id]
+            if self._config.use_io_pins:
+                self._queue_pin_release(task.remote_task_id, task.keys)
+                self.poll_background_tasks()
             logger.warning("P2P lookup task %d timed out; treating as a miss", task_id)
             return Bitmap(len(task.keys))
 
@@ -369,14 +429,40 @@ class PeerL2AdapterBase(L2AdapterInterface):
         if addresses is None:
             return None
 
-        bitmap = self._process_lookup_result(task.keys, addresses)
+        processed = False
+        try:
+            if len(addresses) != len(task.keys):
+                raise ValueError("Peer lookup address length does not match its keys")
+            bitmap = self._process_lookup_result(task.keys, addresses)
+            if len(bitmap) != len(task.keys):
+                raise ValueError("Peer lookup bitmap length does not match its keys")
+            processed = True
+        finally:
+            if not processed and self._config.use_io_pins:
+                self._queue_pin_release(task.remote_task_id, task.keys)
+                self._lookup_tasks.pop(task_id)
+                self.poll_background_tasks()
+        if self._config.use_io_pins:
+            for key in bitmap.gather(task.keys):
+                self._leases_by_key.setdefault(key, set()).add(task.remote_task_id)
+                self._references_by_key[key] = self._references_by_key.get(key, 0) + 1
         del self._lookup_tasks[task_id]
         return bitmap
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         if not keys:
             return
-        self._req_client.p2p_unlock_objects(keys)
+        if not self._config.use_io_pins:
+            self._req_client.p2p_unlock_objects(keys)
+            return
+        for key in keys:
+            count = self._references_by_key.get(key, 0)
+            if count > 1:
+                self._references_by_key[key] = count - 1
+            else:
+                self._references_by_key.pop(key, None)
+            self._release_unused_pin(key)
+        self.poll_background_tasks()
 
     # --------------------
     # Lifecycle / status
@@ -385,22 +471,49 @@ class PeerL2AdapterBase(L2AdapterInterface):
     def close(self) -> None:
         """Unregister the drained peer region, then close shared RPC resources.
 
-        Idempotent after success. If region teardown raises, the adapter
-        stays open, so the caller keeps the unlock connection and can retry.
+        Outstanding pinned lookups first queue scoped release acknowledgments.
+        Pending cleanup or region teardown failure leaves resources owned so
+        periodic cleanup or a later close can retry. Idempotent after success.
         Once the region is released the adapter counts as closed: closing the
         RPC and fd resources is attempted for every one of them, the first
         error propagates, and a retry is a no-op.
         """
         if self._closed:
             return
+        if self._config.use_io_pins:
+            for task in self._lookup_tasks.values():
+                if task.remote_task_id >= 0:
+                    self._queue_pin_release(task.remote_task_id, task.keys)
+            self._lookup_tasks.clear()
+        self.poll_background_tasks()
+        if self._pending_pin_releases or not self._control_client_open:
+            raise RuntimeError(
+                "Cannot close a peer with pending pin release acknowledgments"
+            )
         self._unregister_peer_region()
         self._closed = True
         self._resources.close()
 
     def report_status(self) -> dict[str, Any]:
-        """Return health, the peer endpoint and the in-flight lookup count."""
+        """Return health, peer endpoint, lookup count, and pending cleanup counts."""
+        releases = list(self._pending_pin_releases.copy().values())
+        now = time.monotonic()
         return {
-            "is_healthy": True,
+            "is_healthy": not releases
+            and self._control_client_open
+            and not self._data_quarantine_reason,
+            "data_path_quarantine_reason": self._data_quarantine_reason,
+            "control_client_connected": self._control_client_open,
+            "pending_pin_releases": sum(not task.acknowledged for task in releases),
+            "pending_pin_release_rpcs": sum(len(task.futures) for task in releases),
+            "quarantined_pin_releases": sum(
+                task.acknowledged
+                or (
+                    len(task.futures) >= _MAX_UNRESOLVED_RELEASE_ATTEMPTS
+                    and now >= task.retry_at
+                )
+                for task in releases
+            ),
             "peer_mq_server_url": self._config.peer_mq_server_url,
             "in_flight_lookups": len(self._lookup_tasks),
         }
@@ -415,6 +528,153 @@ class PeerL2AdapterBase(L2AdapterInterface):
         and needs no pulse.
         """
         return False
+
+    def poll_background_tasks(self) -> None:
+        """Observe source-release acknowledgments and advance bounded retries.
+
+        Each lease/key holds at most three unresolved control RPCs. Terminal
+        failures can retry after a delay; lost responses retain their futures
+        so a late acknowledgment can be observed. Once release is acknowledged,
+        remaining unanswered RPCs still block admission and teardown. An idle
+        control connection can be recycled to reset bounded retry slots while
+        retaining every unacknowledged lease identity.
+        """
+        now = time.monotonic()
+        if not self._control_client_open:
+            if self._data_quarantine_reason:
+                return
+            if now < self._control_reconnect_at:
+                return
+            self._recycle_idle_control_client(now)
+            if not self._control_client_open:
+                return
+        for identity, pending in list(self._pending_pin_releases.items()):
+            lease_id, key = identity
+            for future in list(pending.futures):
+                if not future.query():
+                    continue
+                try:
+                    future.result(timeout=0)
+                except (
+                    TimeoutError,
+                    ConnectionError,
+                    RuntimeError,
+                    ValueError,
+                ):
+                    logger.exception(
+                        "Peer pin release failed; retaining lease %d for retry",
+                        lease_id,
+                    )
+                    pending.retry_at = min(pending.retry_at, now + _PIN_RELEASE_RETRY_S)
+                else:
+                    pending.acknowledged = True
+                    leases = self._leases_by_key.get(key)
+                    if leases is not None:
+                        leases.discard(lease_id)
+                        if not leases:
+                            self._leases_by_key.pop(key)
+                pending.futures.remove(future)
+            if pending.acknowledged:
+                if not pending.futures:
+                    del self._pending_pin_releases[identity]
+                continue
+            if (
+                now < pending.retry_at
+                or len(pending.futures) >= _MAX_UNRESOLVED_RELEASE_ATTEMPTS
+            ):
+                continue
+            try:
+                future = self._req_client.p2p_release_pins(lease_id, [key])
+            except (
+                TimeoutError,
+                ConnectionError,
+                RuntimeError,
+                ValueError,
+            ):
+                logger.exception(
+                    "Peer pin release submission failed; retaining lease %d", lease_id
+                )
+                pending.retry_at = now + _PIN_RELEASE_RETRY_S
+            else:
+                pending.futures.append(future)
+                pending.retry_at = now + _LOOKUP_RPC_TIMEOUT_S + _PIN_RELEASE_RETRY_S
+
+        if (
+            self._pending_pin_releases
+            and not self._data_quarantine_reason
+            and not self._lookup_tasks
+            and not self._references_by_key
+            and not self._active_reads_by_key
+            and not self._has_pending_load_tasks()
+            and all(
+                (lease_id, key) in self._pending_pin_releases
+                for key, leases in self._leases_by_key.items()
+                for lease_id in leases
+            )
+            and any(
+                task.acknowledged
+                or (
+                    len(task.futures) >= _MAX_UNRESOLVED_RELEASE_ATTEMPTS
+                    and now >= task.retry_at
+                )
+                for task in self._pending_pin_releases.values()
+            )
+            and now >= self._control_reconnect_at
+        ):
+            self._recycle_idle_control_client(now)
+
+    def has_pending_background_tasks(self) -> bool:
+        """Return whether unresolved release acknowledgments prevent detach."""
+        return bool(self._pending_pin_releases) or not self._control_client_open
+
+    def _close_request_client(self) -> None:
+        """Close the currently owned client, including a recycled replacement."""
+        if self._control_client_open:
+            self._req_client.close()
+            self._control_client_open = False
+
+    def _recycle_idle_control_client(self, now: float) -> None:
+        """Recycle idle control bookkeeping while preserving unacknowledged leases."""
+        self._control_reconnect_at = now + _PIN_RELEASE_RETRY_S
+        self._close_request_client()
+        for identity, pending in list(self._pending_pin_releases.items()):
+            if pending.acknowledged:
+                del self._pending_pin_releases[identity]
+            else:
+                pending.futures.clear()
+                pending.retry_at = now + _PIN_RELEASE_RETRY_S
+        try:
+            with ExitStack() as cleanup:
+                client = P2PClient(self._config.peer_mq_server_url)
+                cleanup.callback(client.close)
+                version, accepted = client.p2p_protocol_handshake(1).result(
+                    timeout=_LOOKUP_RPC_TIMEOUT_S
+                )
+                if version != 1 or not accepted:
+                    raise ValueError(
+                        "Peer pin protocol changed during control reconnect"
+                    )
+                self._req_client = client
+                self._control_client_open = True
+                cleanup.pop_all()
+        except (TimeoutError, ConnectionError, RuntimeError, ValueError):
+            logger.exception("Peer control reconnect failed; retaining orphan cleanup")
+
+    def _has_pending_load_tasks(self) -> bool:
+        """Keep control recovery behind the read strategy's load completion."""
+        return bool(self._active_reads_by_key)
+
+    def _queue_pin_release(self, lease_id: int, keys: list[ObjectKey]) -> None:
+        """Keep lease identity until an idempotent subset release is acknowledged."""
+        for key in keys:
+            self._pending_pin_releases.setdefault((lease_id, key), _PinRelease())
+
+    def _release_unused_pin(self, key: ObjectKey) -> None:
+        """Release source leases only after consumers and physical reads drain."""
+        if key in self._references_by_key or self._active_reads_by_key.get(key, 0):
+            return
+        for lease_id in self._leases_by_key.get(key, set()):
+            self._queue_pin_release(lease_id, [key])
 
     @abstractmethod
     def _register_peer_region(self) -> None:
@@ -473,6 +733,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
     _config: P2PL2AdapterConfig
 
     def __init__(self, config: P2PL2AdapterConfig) -> None:
+        if config.use_io_pins and config.write_enabled:
+            raise ValueError("Hierarchy peers do not support peer writes")
         # Prefetch-loop-thread state (load), set before the base constructor
         # runs the region hook so nothing is acquired after it returns.
         self._load_tasks: dict[L2TaskId, _LoadTask] = {}
@@ -500,6 +762,14 @@ class P2PL2Adapter(PeerL2AdapterBase):
 
         Called by ``close`` after controllers stop submissions and drain reads.
         """
+        if self._load_tasks:
+            raise RuntimeError("Cannot detach a peer with undrained physical reads")
+        if self._data_quarantine_reason:
+            raise TransferChannelUncertainError(self._data_quarantine_reason)
+        if self._leases_by_key:
+            raise RuntimeError(
+                "Cannot detach a peer with unreleased source reservations"
+            )
         self._tc_context.remove_transfer_channel_client(
             self._config.peer_transfer_channel_server_url
         )
@@ -512,7 +782,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """
         super().submit_unlock(keys)
         for key in keys:
-            self._remote_addresses.pop(key, None)
+            if key not in self._references_by_key and not self._active_reads_by_key.get(
+                key, 0
+            ):
+                self._remote_addresses.pop(key, None)
 
     # --------------------
     # Store Interface
@@ -598,8 +871,16 @@ class P2PL2Adapter(PeerL2AdapterBase):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
+        if len(keys) != len(objects):
+            raise ValueError("P2P keys and destination objects must have equal lengths")
+        if any(isinstance(obj, GDSMemoryObject) for obj in objects):
+            raise ValueError("P2P destinations must be registered RAM, not GDS offsets")
         task_id = self._next_task_id
         self._next_task_id += 1
+
+        if self._data_quarantine_reason:
+            self._load_tasks[task_id] = _LoadTask(keys, -1, 0.0, failed=True)
+            return task_id
 
         remote_addresses: list[TransferChannelAddress] = []
         for key in keys:
@@ -616,38 +897,72 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 return task_id
             remote_addresses.append(addr)
 
+        if any(obj.shm_offset < 0 or obj.shm_byte_length <= 0 for obj in objects):
+            raise ValueError("P2P destination has an invalid registered RAM range")
         local_addresses = self._tc_context.get_transfer_channel_address(
             [(obj.shm_offset, obj.shm_byte_length) for obj in objects]
         )
-        read_task_id = self._tc_client.submit_read(
-            local_addresses,
-            remote_addresses,  # type: ignore
-        )
-
-        self._load_tasks[task_id] = _LoadTask(
+        task = _LoadTask(
             keys=keys,
-            read_task_id=read_task_id,
+            read_task_id=-1,
             deadline=time.monotonic() + self._config.load_timeout_s,
+            uncertainty="Peer transfer submission has unknown physical completion",
         )
+        self._load_tasks[task_id] = task
+        if self._config.use_io_pins:
+            for key in keys:
+                self._active_reads_by_key[key] = (
+                    self._active_reads_by_key.get(key, 0) + 1
+                )
+        submitted = False
+        try:
+            task.read_task_id = self._tc_client.submit_read(
+                local_addresses, remote_addresses
+            )
+            submitted = True
+        finally:
+            if not submitted:
+                self._data_quarantine_reason = task.uncertainty
+        task.uncertainty = ""
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        self.poll_background_tasks()
         task = self._load_tasks.get(task_id)
         if task is None:
             return None
         if task.failed:
             del self._load_tasks[task_id]
             return Bitmap(len(task.keys))
-        if time.monotonic() > task.deadline:
-            del self._load_tasks[task_id]
-            logger.warning("P2P load task %d timed out; treating as a failure", task_id)
-            return Bitmap(len(task.keys))
 
-        result = self._tc_client.query_status(task.read_task_id)
+        if task.uncertainty:
+            raise TransferChannelUncertainError(task.uncertainty)
+        task.uncertainty = (
+            "Peer transfer status query did not prove physical completion"
+        )
+        queried = False
+        try:
+            result = self._tc_client.query_status(task.read_task_id)
+            queried = True
+        finally:
+            if not queried:
+                self._data_quarantine_reason = task.uncertainty
+        task.uncertainty = ""
         if not result.is_finished():
             return None
 
+        if self._config.use_io_pins:
+            for key in task.keys:
+                self._active_reads_by_key[key] -= 1
+                if not self._active_reads_by_key[key]:
+                    del self._active_reads_by_key[key]
+                self._release_unused_pin(key)
+            self.poll_background_tasks()
         bitmap = Bitmap(len(task.keys))
+        if time.monotonic() > task.deadline:
+            del self._load_tasks[task_id]
+            logger.warning("P2P load task %d drained after deadline", task_id)
+            return bitmap
         for i, succeeded in enumerate(result.succeeded_mask):
             if succeeded:
                 bitmap.set(i)
@@ -877,6 +1192,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
             step,
         )
         return L2StoreResult(False, 0)
+
+    def _has_pending_load_tasks(self) -> bool:
+        """Include terminal results not yet consumed by the prefetch controller."""
+        return bool(self._load_tasks)
 
     def _process_lookup_result(
         self,

@@ -17,6 +17,7 @@ releasing a request at any point is a walk over its maps.
 
 # Standard
 from collections import Counter, defaultdict, deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 import enum
@@ -31,6 +32,7 @@ from lmcache.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FetchingPolicy,
     GroupedObjectKeys,
+    L1AllocationPurpose,
     MemoryResidency,
     MemoryTags,
     ObjectKey,
@@ -40,7 +42,8 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1IOPin, L1ManagerInterface
+from lmcache.v1.distributed.l1_manager.placement import L1PlacementCoordinator
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
@@ -297,6 +300,7 @@ def _reserve_l1_cells(
     retain: dict[ObjectKey, bool],
     tag: str,
     allow_resident: bool,
+    purposes: dict[ObjectKey, L1AllocationPurpose],
 ) -> tuple[Bitmap2D, dict[ObjectKey, "MemoryObj"], int]:
     """Reserve a staging buffer in one L1 manager for every cell in ``cells``.
 
@@ -314,6 +318,7 @@ def _reserve_l1_cells(
             admission then read-locks the resident copy. Pass ``True`` only
             for an L1 the request may read, as the lock pass covers only
             those: a resident key there landed after the lock pass.
+        purposes: The allocation budget intent of every selected key.
 
     Returns:
         The tuple of (L1 reserve result, reserved objects, failed count).
@@ -330,13 +335,27 @@ def _reserve_l1_cells(
         if not cols:
             continue
         keys = row.gather(group.keys)
-        results = l1_manager.reserve_write(
-            keys=keys,
-            is_temporary=[not retain[key] for key in keys],
-            layout_desc=group.layout_desc,
-            tag=tag,
-            allow_resident=allow_resident,
-        )
+        results = {}
+        for purpose in L1AllocationPurpose:
+            purpose_keys = [key for key in keys if purposes[key] == purpose]
+            if not purpose_keys:
+                continue
+            batches = (
+                [[key] for key in purpose_keys]
+                if purpose == L1AllocationPurpose.PEER_RECEIVE
+                else [purpose_keys]
+            )
+            for batch in batches:
+                results.update(
+                    l1_manager.reserve_write(
+                        keys=batch,
+                        is_temporary=[not retain[key] for key in batch],
+                        layout_desc=group.layout_desc,
+                        tag=tag,
+                        purpose=purpose,
+                        allow_resident=allow_resident,
+                    )
+                )
         for col, key in zip(cols, keys, strict=True):
             error, mem_obj = results[key]
             if error != L1Error.SUCCESS or mem_obj is None:
@@ -476,6 +495,9 @@ class InFlightPrefetchRequest:
     inflight_lookup_tasks: dict[int, L2TaskId] = field(default_factory=dict)
     inflight_load_tasks: dict[int, L2TaskId] = field(default_factory=dict)
 
+    # Adapter lookup input positions in the original grouped request.
+    lookup_cells_by_adapter: dict[int, Bitmap2D] = field(default_factory=dict)
+
     # L2 adapter idx -> L1 bytes reserved for that adapter's in-flight load.
     # Entries are removed as load results arrive.
     load_bytes_by_adapter: dict[int, int] = field(default_factory=dict)
@@ -487,6 +509,8 @@ class InFlightPrefetchRequest:
     # Every cell an allowed L1 held or an L2 lookup pinned, recorded before
     # the plan trims anything; reported as found_cells at finish.
     found_cells: Bitmap2D = field(init=False)
+    io_pins_by_adapter: dict[int, list[L1IOPin]] = field(default_factory=dict)
+    quarantined: bool = False
 
     # private fields
     _flattened_keys: list[ObjectKey] = field(init=False, repr=False)
@@ -579,6 +603,7 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        placement_coordinator: L1PlacementCoordinator | None = None,
     ) -> None:
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
@@ -595,6 +620,7 @@ class PrefetchController(StorageControllerInterface):
         self._adapter_descriptors: dict[int, L2AdapterDescriptor] = {
             desc.index: desc for desc in adapter_descriptors
         }
+        self._placement_coordinator = placement_coordinator
         self._policy = policy
         self._l2_affinity = {
             d.index: resolve_l1_affinity(d.config, self._l1_managers)
@@ -785,6 +811,12 @@ class PrefetchController(StorageControllerInterface):
             1 for request in in_flight if request.phase == PrefetchPhase.LOOKUP
         )
         return {
+            "quarantined_requests": sum(r.quarantined for r in in_flight),
+            "quarantined_bytes": sum(
+                sum(r.load_bytes_by_adapter.values())
+                for r in in_flight
+                if r.quarantined
+            ),
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
             "inflight_watermark": self._inflight_watermark,
@@ -998,6 +1030,14 @@ class PrefetchController(StorageControllerInterface):
                     )
 
             if any(signaled_adapters.values()):
+                for adapter_idx in set().union(*signaled_adapters.values()):
+                    try:
+                        self._l2_adapters[adapter_idx].poll_background_tasks()
+                    except Exception:
+                        logger.exception(
+                            "Unexpected adapter cleanup polling failure for %d",
+                            adapter_idx,
+                        )
                 for request in list(self._in_flight_requests.values()):
                     try:
                         self._advance_request(request, signaled_adapters)
@@ -1028,6 +1068,8 @@ class PrefetchController(StorageControllerInterface):
         """State-transition dispatcher by phase: poll signaled adapters for
         the request's current phase via the per-phase helper, then trigger
         the phase transition when done."""
+        if request.quarantined:
+            return
         phase_adapters = signaled_adapters[request.phase]
         if not phase_adapters:
             return
@@ -1095,7 +1137,7 @@ class PrefetchController(StorageControllerInterface):
                 or adapter_id in request.key_states.l2_locked_keys
             ):
                 return True
-        return False
+        return self._l2_adapters[adapter_id].has_pending_background_tasks()
 
     def _finalize_drained_adapters(self, poller: "select.poll") -> None:
         """Detach draining adapters no longer referenced by any request."""
@@ -1163,7 +1205,7 @@ class PrefetchController(StorageControllerInterface):
         Returns:
             True if ``spec`` may start.
         """
-        if not self._in_flight_requests:
+        if self._placement_coordinator is not None or not self._in_flight_requests:
             return True
         request_bytes = _get_max_load_bytes(spec.key_groups)
         lookup_bytes = sum(
@@ -1224,17 +1266,23 @@ class PrefetchController(StorageControllerInterface):
             self._retire_request(request)
             return
 
-        # TODO(ApostaC): Here, we submit the full keys to L2 adapters.
-        # In the future, we can do `All keys - L1 hit keys` to reduce the
-        # L2 lookup overhead.
-        # However, for P2P case, this will require the storage manager to
-        # support unequal length of key groups. We left this as future refactor
-        # TODOs.
+        local_hits = request.key_states.l1_locked_keys.merge()
+        lookup_cells = Bitmap2D.zeros(
+            len(request.key_groups), len(request.key_groups[0].keys)
+        ).ones_like()
+        if len(local_hits):
+            lookup_cells = lookup_cells - local_hits
+        lookup_keys = [
+            key
+            for group, cells in zip(request.key_groups, lookup_cells, strict=True)
+            for key in cells.gather(group.keys)
+        ]
         for adapter_idx, adapter in active_adapters.items():
             task_id = adapter.submit_lookup_and_lock_task(
-                flattened_keys, spec.group_layout_descs
+                lookup_keys, spec.group_layout_descs
             )
             request.inflight_lookup_tasks[adapter_idx] = task_id
+            request.lookup_cells_by_adapter[adapter_idx] = lookup_cells
 
         self._event_bus.publish(
             Event(
@@ -1293,6 +1341,42 @@ class PrefetchController(StorageControllerInterface):
             if not completed:
                 self._release_all_locks(request)
 
+    def _lock_arrived_l1_keys(
+        self, request: InFlightPrefetchRequest, keys: set[ObjectKey]
+    ) -> None:
+        """Acquire resident local arrivals without duplicating existing read locks."""
+        remaining = set(keys)
+        for l1_idx, manager in self._l1_managers.items():
+            if not _tags_allowed(
+                manager.get_memory_tags(), request.allowed_l1_memory_tags
+            ):
+                continue
+            acquired: set[ObjectKey] = set()
+            for group in request.key_groups:
+                group_keys = [key for key in group.keys if key in remaining]
+                results = manager.reserve_read(group_keys, group.num_kv_readers)
+                acquired.update(
+                    key
+                    for key, (error, _obj) in results.items()
+                    if error == L1Error.SUCCESS
+                )
+            if not acquired:
+                continue
+            grid = Bitmap2D.zeros(
+                len(request.key_groups), len(request.key_groups[0].keys)
+            )
+            for group, row in zip(request.key_groups, grid, strict=True):
+                for col, key in enumerate(group.keys):
+                    if key in acquired:
+                        row.set(col)
+            if l1_idx in request.key_states.l1_locked_keys:
+                request.key_states.l1_locked_keys[l1_idx] += grid
+            else:
+                request.key_states.l1_locked_keys[l1_idx] = grid
+            remaining -= acquired
+            if not remaining:
+                break
+
     def _plan_load(
         self,
         request: InFlightPrefetchRequest,
@@ -1349,8 +1433,6 @@ class PrefetchController(StorageControllerInterface):
             signaled_adapters: Set of adapter indices that have signaled
                 completion of lookup tasks.
         """
-        num_rows = len(request.key_groups)
-        num_cols = len(request.key_groups[0].keys)
         for adapter_idx in list(request.inflight_lookup_tasks):
             if adapter_idx not in signaled_adapters:
                 continue
@@ -1362,12 +1444,9 @@ class PrefetchController(StorageControllerInterface):
             if result is None:
                 continue
 
-            # Update the l2 locked key states
-            # NOTE: since we do full global bitmap for L2 load, we use
-            # _scatter_bitmaps_full_global instead of _scatter_bitmaps here.
-            # Will be changed in the future after we implemented partial L2
-            # lookup.
-            l2_found_bitmap = _scatter_bitmaps_full_global(result, num_rows, num_cols)
+            l2_found_bitmap = _scatter_bitmaps(
+                request.lookup_cells_by_adapter.pop(adapter_idx), result
+            )
             request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
             request.found_cells += l2_found_bitmap
 
@@ -1397,6 +1476,8 @@ class PrefetchController(StorageControllerInterface):
         }
         self._plan_load(request, active_l2_descs)
 
+        # Warm requests need retained ordinary capacity; reserve-only buffers
+        # disappear when NO_LOCK consumers release them at request completion.
         # Step 3: reserve L1 write buffers for the planned L2 keys
         # with L1-L2 affinity.
         tag = _get_prefetch_write_tag(request.request_id)
@@ -1405,21 +1486,56 @@ class PrefetchController(StorageControllerInterface):
         num_failed_reservations = 0
 
         cells_by_l1, retain = self._build_l1_allocation_plans(request)
+        purposes = {
+            key: self._l2_adapters[l2_idx].get_load_allocation_purpose()
+            for l2_idx, cells in states.l2_locked_keys.items()
+            for key in _gather_keys(request.key_groups, cells)
+        }
+        allocation_purposes = {
+            key: (
+                L1AllocationPurpose.ENGINE_STORE
+                if request.lock_mode == PrefetchLockMode.NO_LOCK
+                and purpose == L1AllocationPurpose.PEER_RECEIVE
+                else purpose
+            )
+            for key, purpose in purposes.items()
+        }
         for l1_idx, cells in cells_by_l1.items():
             l1_manager = self._l1_managers[l1_idx]
-            # A key that landed in a readable L1 after the lock pass is staged
-            # anyway and admission read-locks the resident copy, so it stays a
-            # hit; in an L1 the request may not read it stays a miss.
-            success, objs, l1_failed_count = _reserve_l1_cells(
-                l1_manager,
-                request.key_groups,
-                cells,
-                retain,
-                tag,
-                allow_resident=_tags_allowed(
-                    l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
-                ),
-            )
+            coordinator = self._placement_coordinator
+            with (
+                coordinator.reservation_scope()
+                if coordinator is not None
+                else nullcontext()
+            ):
+                reserve_cells = cells.copy()
+                duplicates: set[ObjectKey] = set()
+                if coordinator is not None:
+                    peer_keys = [
+                        key
+                        for key in _gather_keys(request.key_groups, cells)
+                        if purposes[key] == L1AllocationPurpose.PEER_RECEIVE
+                    ]
+                    duplicates = coordinator.contains_keys(peer_keys)
+                    self._lock_arrived_l1_keys(request, duplicates)
+                    for group, row in zip(
+                        request.key_groups, reserve_cells, strict=True
+                    ):
+                        for col, key in enumerate(group.keys):
+                            if key in duplicates:
+                                row.clear(col)
+                success, objs, l1_failed_count = _reserve_l1_cells(
+                    self._l1_managers[l1_idx],
+                    request.key_groups,
+                    reserve_cells,
+                    retain,
+                    tag,
+                    allow_resident=_tags_allowed(
+                        l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
+                    ),
+                    purposes=allocation_purposes,
+                )
+                l1_failed_count += len(duplicates)
             l1_reserved_keys[l1_idx] = success
             reserved_objs.update(objs)
             num_failed_reservations += l1_failed_count
@@ -1479,6 +1595,32 @@ class PrefetchController(StorageControllerInterface):
             if not keys:
                 continue
             objects = [reserved_objs[key] for key in keys]
+            if (
+                self._l2_adapters[l2_idx].get_load_allocation_purpose()
+                == L1AllocationPurpose.PEER_RECEIVE
+            ):
+                manager = self._l1_managers[self._get_l2_affinity_manager(l2_idx)]
+                pins: list[L1IOPin] = []
+                request.io_pins_by_adapter[l2_idx] = pins
+                for key, obj in zip(keys, objects, strict=True):
+                    pin = manager.acquire_io_pin(
+                        key,
+                        tag=_get_prefetch_write_tag(request.request_id),
+                        memory_obj=obj,
+                    )
+                    if pin is None:
+                        for acquired in pins:
+                            manager.release_io_pin(acquired)
+                        request.io_pins_by_adapter.pop(l2_idx)
+                        raise RuntimeError(
+                            "Peer receive allocation expired before I/O pin"
+                        )
+                    pins.append(pin)
+                # Submission may fail without proving that the transport is idle.
+                request.inflight_load_tasks[l2_idx] = -1
+                request.load_bytes_by_adapter[l2_idx] = sum(
+                    obj.get_size() for obj in objects
+                )
             task_id = self._l2_adapters[l2_idx].submit_load_task(keys, objects)
             request.inflight_load_tasks[l2_idx] = task_id
             plan_keys.extend(keys)
@@ -1543,7 +1685,11 @@ class PrefetchController(StorageControllerInterface):
         for l2_idx, planned in request.key_states.l2_locked_keys.items():
             l1_idx = self._get_l2_affinity_manager(l2_idx)
             keys = _gather_keys(request.key_groups, planned)
-            if request.lock_mode == PrefetchLockMode.NO_LOCK:
+            if request.lock_mode == PrefetchLockMode.NO_LOCK or (
+                self._placement_coordinator is not None
+                and self._l2_adapters[l2_idx].get_load_allocation_purpose()
+                == L1AllocationPurpose.PEER_RECEIVE
+            ):
                 retention = [True] * len(keys)
             else:
                 retention = self._policy.plan_l1_retention(
@@ -1631,14 +1777,58 @@ class PrefetchController(StorageControllerInterface):
             loaded_keys = _gather_keys(request.key_groups, loaded)
             failed_keys = _gather_keys(request.key_groups, failed)
 
-            # Update L1 key status
-            for row, keys in _gather_keys_by_row(request.key_groups, loaded):
-                if keys:
-                    l1_manager.finish_write_and_reserve_read(
-                        keys, read_locks=row.num_kv_readers, tag=tag
+            coordinator = self._placement_coordinator
+            with (
+                coordinator.reservation_scope()
+                if coordinator is not None
+                else nullcontext()
+            ):
+                duplicate_keys = (
+                    coordinator.contains_keys(
+                        loaded_keys, exclude_owner=l1_manager.l1_manager_id
                     )
-            if failed_keys:
-                l1_manager.finish_write_and_delete(failed_keys, tag=tag)
+                    if coordinator is not None
+                    else set()
+                )
+                if duplicate_keys:
+                    self._lock_arrived_l1_keys(request, duplicate_keys)
+                    loaded_keys = [
+                        key for key in loaded_keys if key not in duplicate_keys
+                    ]
+                    failed_keys.extend(duplicate_keys)
+                    for group, row in zip(request.key_groups, loaded, strict=True):
+                        for col, key in enumerate(group.keys):
+                            if key in duplicate_keys:
+                                row.clear(col)
+                if loaded_keys:
+                    admitted = {}
+                    for group, row in zip(request.key_groups, loaded, strict=True):
+                        keys = row.gather(group.keys)
+                        if keys:
+                            admitted.update(
+                                l1_manager.finish_write_and_reserve_read(
+                                    keys, read_locks=group.num_kv_readers, tag=tag
+                                )
+                            )
+                    admission_failed = {
+                        key
+                        for key, (error, _obj) in admitted.items()
+                        if error != L1Error.SUCCESS
+                    }
+                    if admission_failed:
+                        loaded_keys = [
+                            key for key in loaded_keys if key not in admission_failed
+                        ]
+                        failed_keys.extend(admission_failed)
+                        for group, row in zip(request.key_groups, loaded, strict=True):
+                            for col, key in enumerate(group.keys):
+                                if key in admission_failed:
+                                    row.clear(col)
+                if failed_keys:
+                    l1_manager.finish_write_and_delete(failed_keys, tag=tag)
+            # Pins outlive admission so metadata expiry cannot recycle an I/O target.
+            for pin in request.io_pins_by_adapter.pop(adapter_idx, []):
+                l1_manager.release_io_pin(pin)
 
             # Unlock L2
             self._l2_adapters[adapter_idx].submit_unlock(
@@ -1774,7 +1964,14 @@ class PrefetchController(StorageControllerInterface):
     def _abort_request(self, request: InFlightPrefetchRequest) -> None:
         """Give up on a request after an error: return everything it holds,
         report a miss for every cell, and drop it from the in-flight table."""
-        self._release_all_locks(request)
+        if request.io_pins_by_adapter and request.inflight_load_tasks:
+            request.quarantined = True
+            logger.error(
+                "Quarantining prefetch request %d with active peer I/O",
+                request.request_id,
+            )
+        else:
+            self._release_all_locks(request)
         empty = Bitmap2D.zeros(len(request.key_groups), len(request.key_groups[0].keys))
         self._publish_result(
             request,
@@ -1784,7 +1981,8 @@ class PrefetchController(StorageControllerInterface):
                 l2_hit_cells=empty.zeros_like().to_list(),
             ),
         )
-        self._retire_request(request)
+        if not request.quarantined:
+            self._retire_request(request)
 
     def _retire_request(self, request: InFlightPrefetchRequest) -> None:
         """Remove a finished request from the in-flight table."""
@@ -1824,5 +2022,8 @@ class PrefetchController(StorageControllerInterface):
                 request.request_id,
                 len(request.get_flattened_keys()),
             )
-            self._release_all_locks(request)
-            self._retire_request(request)
+            if request.io_pins_by_adapter and request.inflight_load_tasks:
+                request.quarantined = True
+            elif not request.quarantined:
+                self._release_all_locks(request)
+                self._retire_request(request)

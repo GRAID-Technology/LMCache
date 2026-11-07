@@ -17,6 +17,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     stage,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -214,7 +215,7 @@ def transfer_unfull_chunk(
     object_group_id: int,
     object_buffer: torch.Tensor,
     direction: "lmcache_native.TransferDirection",
-) -> None:
+) -> list[TransferCompletion]:
     """Copy one object group's unfull-chunk object to or from the GPU.
 
     Args:
@@ -272,8 +273,7 @@ def transfer_unfull_chunk(
         ]
         lead_ptrs = {}
 
-    if is_h2d:
-        stage(engine, [memory_obj], [object_buffer], direction)
+    receipts = stage(engine, [memory_obj], [object_buffer], direction) if is_h2d else []
     for kernel_group_id, regular_ptr in zip(
         kernel_group_ids, regular_ptrs, strict=True
     ):
@@ -305,7 +305,8 @@ def transfer_unfull_chunk(
             skip_blocks[kernel_group_id],
         )
     if not is_h2d:
-        stage(engine, [memory_obj], [object_buffer], direction)
+        receipts = stage(engine, [memory_obj], [object_buffer], direction)
+    return receipts
 
 
 def split_unfull_chunk_block_ids(

@@ -10,6 +10,7 @@ import threading
 from lmcache.v1.common.transfer_channel.api import (
     TransferChannelAddress,
     TransferChannelTransferResult,
+    TransferChannelUncertainError,
 )
 from lmcache.v1.distributed.transfer_channel.abstract import (
     TransferChannelClient,
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 __all__ = [
     "TransferChannelAddress",
     "TransferChannelTransferResult",
+    "TransferChannelUncertainError",
     "TransferChannelContext",
     "TransferChannelServer",
     "TransferChannelClient",

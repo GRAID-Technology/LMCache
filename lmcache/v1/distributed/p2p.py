@@ -36,6 +36,9 @@ T = TypeVar("T")
 _lookup_request, _ = compile_request_codec_for_types(
     pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc])
 )
+_release_pins_request, _ = compile_request_codec_for_types(
+    pb.P2pReleasePinsRequest, (int, list[ObjectKey])
+)
 _unlock_request, _ = compile_request_codec_for_types(
     pb.P2pUnlockObjectsRequest, (list[ObjectKey],)
 )
@@ -97,6 +100,43 @@ class P2PClient:
             )
         self._channel = channel
         self._stub = P2PServiceStub(channel)
+
+    @rpc_method
+    def p2p_protocol_handshake(
+        self, client_version: int
+    ) -> MessagingFuture[tuple[int, bool]]:
+        """Negotiate reservation-scoped physical pin support before peer reads."""
+        return _future(
+            self._stub.P2PProtocolHandshake.future(
+                pb.P2pProtocolHandshakeRequest(client_version=client_version),
+                wait_for_ready=True,
+            ),
+            lambda reply: (int(reply.server_version), bool(reply.accepted)),
+        )
+
+    @rpc_method
+    def p2p_lookup_and_pin(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> MessagingFuture[int]:
+        """Reserve peer RAM under an opaque lease surviving metadata expiry."""
+        return _future(
+            self._stub.P2PLookupAndPin.future(
+                _lookup_request((keys, group_layout_descs), {}), wait_for_ready=True
+            ),
+            lambda reply: int(reply.task_id),
+        )
+
+    @rpc_method
+    def p2p_release_pins(
+        self, task_id: int, keys: list[ObjectKey]
+    ) -> MessagingFuture[None]:
+        """Idempotently release the supplied subset of one source pin lease."""
+        return _future(
+            self._stub.P2PReleasePins.future(
+                _release_pins_request((task_id, keys), {}), wait_for_ready=True
+            ),
+            lambda _reply: None,
+        )
 
     @rpc_method
     def p2p_lookup_and_lock(

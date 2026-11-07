@@ -26,6 +26,7 @@ from lmcache.v1.common.utils import (
     get_concrete_engine_kv_shape_from_shape_desc,
     get_engine_kv_shape_description,
 )
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
@@ -389,7 +390,7 @@ class BaseCacheContext(ABC):
         direction: lmcache_native.TransferDirection,
         transfer_key: str,
         block_ids_host: Sequence[Sequence[int]] = (),
-    ) -> None:
+    ) -> list[TransferCompletion]:
         """Enqueue the copy of one object group between the KV cache and
         *memory_objs*, in either direction.
 
@@ -399,13 +400,17 @@ class BaseCacheContext(ABC):
         and the two cannot disagree. The default is
         :func:`~lmcache.v1.multiprocess.object_group_transfer.transfer_kv_per_object_group`;
         see it for the argument semantics.
+
+        Returns:
+            Deferred I/O receipts. Validate these after terminal stream
+            completion before reporting success; pure RAM transfers return [].
         """
         # First Party
         from lmcache.v1.multiprocess.object_group_transfer import (
             transfer_kv_per_object_group,
         )
 
-        transfer_kv_per_object_group(
+        return transfer_kv_per_object_group(
             self,
             block_ids_gpu,
             memory_objs,

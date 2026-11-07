@@ -9,6 +9,7 @@ import threading
 from lmcache import torch_dev
 from lmcache.lmcache_native import TTLLock
 from lmcache.v1.distributed.api import (
+    L1AllocationPurpose,
     L1BackendType,
     MemoryLayoutDesc,
     MemoryResidency,
@@ -120,6 +121,7 @@ class ShadowL1Manager(BaseL1Manager):
         tag: str = "",
         *,
         allow_resident: bool = False,
+        purpose: L1AllocationPurpose = L1AllocationPurpose.ENGINE_STORE,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Stage an unbound placeholder per key, with no capacity check.
 
@@ -128,7 +130,8 @@ class ShadowL1Manager(BaseL1Manager):
         staged as well, so this request's lease can renew the resident view
         at admission. Entries no reader holds any more, and placeholders
         whose write reservation expired, are swept first. ``allow_resident``
-        changes nothing here: resident keys are always staged.
+        changes nothing here: resident keys are always staged. ``purpose``
+        is accepted for interface compatibility; borrowed bytes use no local budget.
 
         Returns:
             Per key: ``(SUCCESS, placeholder)``, or ``(KEY_NOT_WRITABLE,
@@ -141,7 +144,9 @@ class ShadowL1Manager(BaseL1Manager):
         ret: dict[ObjectKey, L1OperationResult] = {}
         if fresh:
             ret.update(
-                super().reserve_write(fresh, [True] * len(fresh), layout_desc, tag)
+                super().reserve_write(
+                    fresh, [True] * len(fresh), layout_desc, tag, purpose=purpose
+                )
             )
         for key in resident:
             if self._get_staging(key, tag) is not None:

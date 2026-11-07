@@ -56,10 +56,11 @@ Requirements
   which ships as the optional ``lmcache[nixl]`` extra — install it with
   ``uv pip install lmcache[nixl]`` (or ``pip install lmcache[nixl]``) before
   enabling P2P.
-* **A single, contiguous L1 region.** The transfer channel registers the whole
-  L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
-  (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+* **A contiguous local DRAM region.** The transfer channel registers the
+  local DRAM buffer for RDMA. Exactly one registerable local DRAM L1 is
+  required. A pure GDS or Device-DAX server cannot serve P2P, but a RAM+GDS
+  server can register its RAM and keep GDS as a local tier. For the opt-in
+  RAM → GDS → P2P hierarchy, use the setup in :doc:`multi_l1`.
 
 Configuration
 -------------
@@ -88,8 +89,9 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-lookup-timeout SECONDS``
      - Deadline for a peer lookup before it counts as a miss (default ``30``).
    * - ``--p2p-load-timeout SECONDS``
-     - Deadline for a peer KV read before it counts as a failure
-       (default ``30``).
+     - Deadline for a peer KV read (default ``30``). A failed result is
+       reported only after the physical transfer reaches a terminal state;
+       expiry alone does not release its buffers.
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
    * - ``--enable-p2p-write``
@@ -114,6 +116,74 @@ heartbeat interval doubles as the peer-discovery poll interval. See
    alignment lets the transfer channel issue bigger, better-aligned RDMA reads
    and noticeably improves transfer performance. The default (4 KB) is fine for
    non-P2P deployments.
+
+RAM/GDS hierarchy and transfer lifetime
+----------------------------------------------------------------
+
+The opt-in hierarchy in :doc:`multi_l1` uses local RAM first, local GDS second,
+and queries peers only for the remaining keys. It requires
+``--supported-transfer-mode lmcache_driven`` and a positive
+``p2p_receive_reserve_gb`` in ``--local-hierarchy``. Peers expose RAM objects
+only, including when the owner also has GDS; no peer-side GDS read or
+recursive peer lookup is performed.
+
+Hierarchy peers must support the reservation-scoped pinned-peer protocol.
+A version handshake happens before lookup: an incompatible peer is refused,
+with no fallback to the older key-only unlock protocol. Hierarchy sources
+also reject inbound legacy lookup-and-lock and key-only unlock RPCs before
+changing locks. RAM-only sources continue to support the pinned protocol
+without enabling the hierarchy. Each lookup owns a
+lease ID, and subset releases apply only to that lease. Lease IDs are opaque,
+nonmonotonic, cryptographically random positive 63-bit integers; active
+collisions are retried. Independent server incarnations have a very low
+probability of reusing an identity; stale releases retain their original
+random identity. Nonexpiring I/O pins
+protect the exact source and destination allocations through the physical
+read, independently of ordinary read/write metadata TTLs. Source lease counts
+and their charged physical bytes are bounded.
+
+Mooncake transfers track one SDK batch per object and wait for all objects
+to succeed. Mooncake error/timeout statuses and NIXL ``ERR`` do not establish
+physical quiescence; they retain transfer state and quarantine the affected
+allocations instead of reporting a completed failure.
+
+A load deadline does not prove that DMA stopped. An expired read is drained
+before reporting failure and releasing its buffers. If transfer completion
+cannot be established, affected buffers and source reservations remain pinned;
+an uncertain submission or shutdown may quarantine the request and prevent
+adapter or memory teardown. Hard transport failures can require process
+recovery. Increasing a metadata TTL or merely discarding a transfer handle
+does not make those allocations safe to reuse.
+
+Warm prefetches (``NO_LOCK``) use ordinary RAM capacity for peer loads.
+They do not consume receive-reserve overflow, whose temporary buffers would
+be deleted at immediate unlock; exhausted ordinary RAM therefore produces a
+miss rather than a false warmed-cache hit.
+
+Source releases are acknowledged and retried using the same lease ID and
+key subset. New peer lookups pause while cleanup is outstanding. Each
+lease/key permits at most three unanswered release RPCs; after that, cleanup
+is quarantined until a reply or recovery establishes completion. A late ACK
+releases the source lease. When no lookup, live consumer, or physical read
+depends on the connection, the adapter can reconnect its control client,
+repeat the protocol handshake, and retry the same pending lease identities.
+Closing the old control client discards unanswered control replies and resets
+the bounded attempt slots; unacknowledged source leases remain tracked.
+This recovery preserves the transfer channel. Permanent response loss with
+live dependencies can still require process recovery, and close refuses to
+discard unresolved cleanup.
+
+Adapter status includes ``pending_pin_releases``,
+``pending_pin_release_rpcs``, and ``quarantined_pin_releases``; pending cleanup
+marks the adapter unhealthy. Periodic cleanup continues after its last request
+finishes, and adapter removal waits for that cleanup.
+
+Use ``GET /status`` to inspect ``p2p_outstanding_pin_leases`` and
+``p2p_outstanding_pin_bytes`` under the P2P controller, and
+``quarantined_requests`` and ``quarantined_bytes`` under the storage manager's
+prefetch controller. Each L1 also reports ``io_pin_count`` and
+``retired_bytes``. These allocations continue to consume capacity while
+pinned.
 
 Transfer engine backends
 ------------------------
@@ -359,3 +429,9 @@ Limitations
   pair may enable them. See :doc:`p2p_deployment`.
 * **One hop.** A node reads directly from the peer that holds the prefix; reads
   are not chained across multiple peers.
+
+Hierarchy mode supports peer reads only. The upstream standalone peer-write
+settings ``enable_write`` and adapter ``write_enabled`` remain available
+without the hierarchy. Hierarchy startup rejects peer writes, and hierarchy
+sources reject inbound reserve/finish-write RPCs: those RPCs do not carry the
+allocation-scoped physical pins required to protect hierarchy buffers.

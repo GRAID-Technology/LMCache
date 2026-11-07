@@ -2,9 +2,11 @@
 """P2PController: peer discovery, adapter lifecycle, lookup and write serving."""
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+import secrets
 import threading
 import time
 
@@ -12,21 +14,18 @@ import time
 import httpx
 
 # First Party
-from lmcache.lmcache_native import Bitmap
 from lmcache.logging import init_logger
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
-    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
-    PrefetchHandle,
-    PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1IOPin, L1ManagerInterface
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
@@ -64,60 +63,7 @@ _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.
 _P2P_WRITE_TAG = "p2p"
 
 
-def _group_keys_by_object_group(
-    keys: list[ObjectKey],
-    group_layout_descs: dict[int, MemoryLayoutDesc],
-) -> list[GroupedObjectKeys]:
-    """Bucket a flat key list into one key row per object group.
-
-    Each object group becomes a single row holding its keys in request
-    order (kv ranks mixed), paired with that group's layout.
-
-    Args:
-        keys: The keys received over RPC, in request order.
-        group_layout_descs: Memory layout per object group id.
-
-    Returns:
-        One :class:`GroupedObjectKeys` per object group, in first-seen order.
-        Empty when ``keys`` is empty, when the object groups received
-        different numbers of keys, or when a key's object group has no entry
-        in ``group_layout_descs``.
-
-    Note:
-        Now we only do ``"full"`` fetching.
-    """
-    by_group: dict[int, list[ObjectKey]] = {}
-    for key in keys:
-        by_group.setdefault(key.object_group_id, []).append(key)
-    group_sizes = {gid: len(group_keys) for gid, group_keys in by_group.items()}
-    if len(set(group_sizes.values())) > 1:
-        logger.error(
-            "P2P lookup: object groups received different numbers of keys "
-            "(%s); treating all %d keys as misses",
-            group_sizes,
-            len(keys),
-        )
-        return []
-    rows: list[GroupedObjectKeys] = []
-    for object_group_id, group_keys in by_group.items():
-        layout_desc = group_layout_descs.get(object_group_id)
-        if layout_desc is None:
-            logger.error(
-                "P2P lookup: no layout for object group %d (have %s); "
-                "treating all %d keys as misses",
-                object_group_id,
-                sorted(group_layout_descs),
-                len(keys),
-            )
-            return []
-        rows.append(
-            GroupedObjectKeys(
-                keys=group_keys,
-                object_group_id=object_group_id,
-                layout_desc=layout_desc,
-            )
-        )
-    return rows
+_MAX_PINNED_LEASES = 1024
 
 
 class _P2PState(Enum):
@@ -151,19 +97,21 @@ class _PeerAdapter:
 
 @dataclass
 class _P2PLookupJob:
-    handle: PrefetchHandle
-    """ The handle returned by the storage manager """
+    addresses: list[TransferChannelAddress]
+    """RAM addresses in the original flat request order."""
 
-    keys: list[ObjectKey]
-    """ The object keys submitted for this lookup, in request order """
-
-    key_groups: list[GroupedObjectKeys]
-    """ The same keys as submitted to the storage manager, one row per
-    object group; the status result is one bitmap per row """
+    pins: dict[ObjectKey, L1IOPin]
+    queried: bool
+    pin_sizes: dict[ObjectKey, int]
 
     submitted_at: float
     """ ``time.monotonic()`` when the lookup was submitted; a job older than
     the lookup timeout is treated as abandoned by its requester """
+
+    @property
+    def pin_bytes(self) -> int:
+        """Return current physical bytes charged to this source lease."""
+        return sum(self.pin_sizes.values())
 
 
 class P2PController(DiscoverableModule):
@@ -201,6 +149,8 @@ class P2PController(DiscoverableModule):
         coordinator_config: CoordinatorConfig,
         instance_id: str,
     ) -> None:
+        if ctx.storage_manager.hierarchy_enabled and p2p_config.enable_write:
+            raise ValueError("Hierarchy peers do not support peer writes")
         self._ctx = ctx
         self._p2p_config = p2p_config
         self._instance_id = instance_id
@@ -279,9 +229,15 @@ class P2PController(DiscoverableModule):
         with self._orch_lock:
             state = self._state.value
             peers = sorted(self._adapters.keys())
+        with self._job_lock:
+            pin_leases = sum(bool(job.pins) for job in self._jobs.values())
+            pin_bytes = sum(job.pin_bytes for job in self._jobs.values() if job.pins)
         return {
+            "p2p_outstanding_pin_leases": pin_leases,
+            "p2p_outstanding_pin_bytes": pin_bytes,
             "active_p2p_lookup_jobs": self._active_job_count(),
             "p2p_enabled": self._p2p_config.enabled,
+            "p2p_pin_protocol_version": 1,
             "p2p_state": state,
             "p2p_peer_count": len(peers),
             "p2p_peers": peers,
@@ -300,6 +256,11 @@ class P2PController(DiscoverableModule):
             self._http_client.close()
             self._http_client = None
 
+        with self._job_lock:
+            if any(job.pins for job in self._jobs.values()):
+                raise RuntimeError(
+                    "Cannot close P2P context with outstanding source I/O pins"
+                )
         if self._p2p_config.enabled:
             delete_transfer_channel_context()
 
@@ -324,55 +285,188 @@ class P2PController(DiscoverableModule):
                 group.
 
         Returns:
-            A unique task id (int) for querying the lookup status later
+            A unique task id (int) for querying the lookup status later.
+
+        Raises:
+            ValueError: Hierarchy sources require the scoped pinned protocol.
         """
+        if self._ctx.storage_manager.hierarchy_enabled:
+            raise ValueError(
+                "Hierarchy sources require reservation-scoped P2P pin leases"
+            )
         # Scan at most once per lookup timeout; abandoned jobs live <= 2 timeouts.
         now = time.monotonic()
         if now - self._last_drop_time >= self._p2p_config.lookup_timeout:
             self._last_drop_time = now
             self._drop_abandoned_jobs(now)
         with self._job_lock:
+            if len(self._jobs) >= _MAX_PINNED_LEASES:
+                return -1
             task_id = self._next_task_id
-            self._next_task_id += 1
+            while task_id in self._jobs:
+                task_id += 1
+            self._next_task_id = task_id + 1
 
-        key_groups = _group_keys_by_object_group(keys, group_layout_descs)
-        if key_groups:
-            # NOTE: only objects already resident in the local DRAM L1 (the L1
-            # registered with the transfer channel) are locked, from no other
-            # L1 and no L2; "full" keeps every resident key, gaps allowed.
-            handle = self._ctx.storage_manager.submit_prefetch_task(
-                PrefetchTaskSpec(
-                    key_groups=key_groups,
-                    fetching_policy="full",
-                    allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
-                    allowed_l2_memory_tags=frozenset(),
-                ),
-                external_request_id=f"p2p-{task_id}",
-            )
+        manager = self._ctx.storage_manager.get_l1_manager_by_tags(
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+        )
+        if any(key.object_group_id not in group_layout_descs for key in keys):
+            addresses = [_INVALID_ADDRESS] * len(keys)
         else:
-            # Nothing to look up: an already-complete empty handle.
-            handle = PrefetchHandle(
-                prefetch_request_id=-1,
-                external_request_id=f"p2p-{task_id}",
-                total_requested_keys=0,
-                submit_time=time.monotonic(),
-            )
-
+            memory_desc = manager.get_l1_memory_desc()
+            if memory_desc is None:
+                raise ValueError("Peer serving requires registered RAM")
+            results = manager.reserve_read(list(dict.fromkeys(keys)))
+            addresses = []
+            for key in keys:
+                error, obj = results[key]
+                layout = group_layout_descs[key.object_group_id]
+                if error != L1Error.SUCCESS or obj is None:
+                    addresses.append(_INVALID_ADDRESS)
+                elif (
+                    obj.get_shapes() != layout.shapes
+                    or obj.get_dtypes() != layout.dtypes
+                    or obj.shm_offset < 0
+                    or obj.shm_byte_length <= 0
+                    or obj.shm_offset + obj.shm_byte_length > memory_desc.size
+                ):
+                    manager.finish_read([key])
+                    addresses.append(_INVALID_ADDRESS)
+                else:
+                    addresses.append(
+                        TransferChannelAddress(
+                            offset=obj.shm_offset, size=obj.shm_byte_length
+                        )
+                    )
         with self._job_lock:
             self._jobs[task_id] = _P2PLookupJob(
-                handle=handle,
-                keys=keys,
-                key_groups=key_groups,
+                addresses=addresses,
+                pins={},
+                queried=False,
+                pin_sizes={},
                 submitted_at=time.monotonic(),
             )
 
-        logger.debug(
-            "P2P lookup submitted: task_id=%d, %d keys, %d requested",
-            task_id,
-            len(keys),
-            handle.total_requested_keys,
-        )
         return task_id
+
+    @request_handler(HandlerType.BLOCKING)
+    def p2p_protocol_handshake(self, client_version: int) -> tuple[int, bool]:
+        """Advertise reservation-scoped I/O pin protocol support.
+
+        Args:
+            client_version: Protocol version understood by the requester.
+
+        Returns:
+            Server protocol version and whether the versions are compatible.
+        """
+        return 1, client_version == 1
+
+    @request_handler(HandlerType.BLOCKING)
+    def p2p_lookup_and_pin(
+        self,
+        keys: list[ObjectKey],
+        group_layout_descs: dict[int, MemoryLayoutDesc],
+    ) -> int:
+        """Reserve RAM allocations until reservation-scoped explicit release.
+
+        Args:
+            keys: Flat keys in request order, allowing unequal object groups.
+            group_layout_descs: Expected layout of each requested object group.
+
+        Returns:
+            Opaque positive random 63-bit lease ID, or -1 at the record limit.
+            IDs are not monotonic and active collisions are retried. Missing,
+            incompatible,
+            or over-limit objects have invalid addresses in the query result.
+        """
+        manager = self._ctx.storage_manager.get_l1_manager_by_tags(
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+        )
+        now = time.monotonic()
+        self._drop_abandoned_jobs(now)
+        with self._job_lock:
+            if len(self._jobs) >= _MAX_PINNED_LEASES:
+                return -1
+            task_id = secrets.randbits(63)
+            while task_id == 0 or task_id in self._jobs:
+                task_id = secrets.randbits(63)
+            pins: dict[ObjectKey, L1IOPin] = {}
+            pin_bytes = 0
+            pin_sizes: dict[ObjectKey, int] = {}
+            existing_pin_bytes = sum(job.pin_bytes for job in self._jobs.values())
+            addresses = [_INVALID_ADDRESS] * len(keys)
+            if sum(
+                bool(job.pins) for job in self._jobs.values()
+            ) < _MAX_PINNED_LEASES and all(
+                key.object_group_id in group_layout_descs for key in keys
+            ):
+                unique_keys = list(dict.fromkeys(keys))
+                memory_desc = manager.get_l1_memory_desc()
+                if memory_desc is None:
+                    raise ValueError("Peer serving requires registered RAM")
+                results = manager.reserve_read(unique_keys)
+                by_key: dict[ObjectKey, TransferChannelAddress] = {}
+                successful_keys = [
+                    key
+                    for key, (error, _obj) in results.items()
+                    if error == L1Error.SUCCESS
+                ]
+                try:
+                    with ExitStack() as cleanup:
+                        for key, (error, obj) in results.items():
+                            if error != L1Error.SUCCESS or obj is None:
+                                continue
+                            layout = group_layout_descs[key.object_group_id]
+                            if (
+                                obj.get_shapes() == layout.shapes
+                                and obj.get_dtypes() == layout.dtypes
+                                and obj.shm_offset >= 0
+                                and obj.shm_byte_length > 0
+                                and obj.shm_offset + obj.shm_byte_length
+                                <= memory_desc.size
+                                and existing_pin_bytes
+                                + pin_bytes
+                                + obj.get_physical_size()
+                                <= manager.get_capacity_bytes()
+                            ):
+                                pin = manager.acquire_io_pin(key, memory_obj=obj)
+                                if pin is not None:
+                                    cleanup.callback(manager.release_io_pin, pin)
+                                    pins[key] = pin
+                                    pin_sizes[key] = obj.get_physical_size()
+                                    pin_bytes += obj.get_physical_size()
+                                    by_key[key] = TransferChannelAddress(
+                                        obj.shm_offset, obj.shm_byte_length
+                                    )
+                        cleanup.pop_all()
+                finally:
+                    manager.finish_read(successful_keys)
+                addresses = [by_key.get(key, _INVALID_ADDRESS) for key in keys]
+            self._jobs[task_id] = _P2PLookupJob(addresses, pins, False, pin_sizes, now)
+        return task_id
+
+    @request_handler(HandlerType.BLOCKING)
+    def p2p_release_pins(self, task_id: int, keys: list[ObjectKey]) -> None:
+        """Release only this lease's pins; repeated subset releases are harmless.
+
+        Args:
+            task_id: Lease returned by ``p2p_lookup_and_pin``.
+            keys: Subset whose transfer has reached a terminal state.
+        """
+        manager = self._ctx.storage_manager.get_l1_manager_by_tags(
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+        )
+        with self._job_lock:
+            job = self._jobs.get(task_id)
+            if job is None:
+                return
+            for key in keys:
+                pin = job.pins.pop(key, None)
+                job.pin_sizes.pop(key, None)
+                if pin is not None:
+                    manager.release_io_pin(pin)
+            if not job.pins:
+                self._jobs.pop(task_id, None)
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_query_lookup_results(
@@ -399,23 +493,13 @@ class P2PController(DiscoverableModule):
         """
         with self._job_lock:
             job = self._jobs.get(task_id)
-        if job is None:
-            logger.warning(
-                "P2P lookup job %d not found (already consumed or invalid)",
-                task_id,
-            )
-            return None
-
-        result = self._ctx.storage_manager.query_prefetch_status(job.handle)
-        if result is None:
-            # Still in progress (only possible once L2 prefetch is enabled).
-            return None
-
-        addresses = self._build_addresses(job, result.hit_cells)
-
-        with self._job_lock:
-            self._jobs.pop(task_id, None)
-        return addresses
+            if job is None:
+                logger.debug("P2P lookup job %d not found", task_id)
+                return None
+            job.queried = True
+            if not job.pins:
+                self._jobs.pop(task_id, None)
+            return job.addresses
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_unlock_objects(
@@ -426,10 +510,20 @@ class P2PController(DiscoverableModule):
 
         Args:
             keys: the list of object keys to unlock.
+
+        Raises:
+            ValueError: Hierarchy sources reject unscoped key-only releases.
         """
+        if self._ctx.storage_manager.hierarchy_enabled:
+            raise ValueError(
+                "Hierarchy sources require reservation-scoped P2P pin releases"
+            )
         if not keys:
             return
-        self._ctx.storage_manager.finish_read_prefetched(keys)
+        manager = self._ctx.storage_manager.get_l1_manager_by_tags(
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+        )
+        manager.finish_read(keys)
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_reserve_write(
@@ -450,6 +544,8 @@ class P2PController(DiscoverableModule):
             of memory, the key is already resident here, or another peer
             write of the key is in progress.
         """
+        if self._ctx.storage_manager.hierarchy_enabled:
+            raise ValueError("Hierarchy sources do not support peer writes")
         results = self._p2p_write_l1().reserve_write(
             keys,
             is_temporary=[False] * len(keys),
@@ -502,6 +598,8 @@ class P2PController(DiscoverableModule):
         Raises:
             ValueError: If ``keys`` and ``succeeded`` differ in length.
         """
+        if self._ctx.storage_manager.hierarchy_enabled:
+            raise ValueError("Hierarchy sources do not support peer writes")
         written: list[ObjectKey] = []
         failed: list[ObjectKey] = []
         for key, ok in zip(keys, succeeded, strict=True):
@@ -546,65 +644,17 @@ class P2PController(DiscoverableModule):
             stale = [
                 task_id
                 for task_id, job in self._jobs.items()
-                if job.submitted_at < cutoff
+                if job.submitted_at < cutoff and not (job.pins and job.queried)
             ]
             jobs = [(task_id, self._jobs.pop(task_id)) for task_id in stale]
-        unfinished: list[tuple[int, _P2PLookupJob]] = []
-        for task_id, job in jobs:
-            if self._ctx.storage_manager.query_prefetch_status(job.handle) is None:
-                unfinished.append((task_id, job))
+        manager = self._ctx.storage_manager.get_l1_manager_by_tags(
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+        )
+        for _task_id, job in jobs:
+            for pin in job.pins.values():
+                manager.release_io_pin(pin)
         if jobs:
-            logger.debug(
-                "Dropped %d abandoned P2P lookup jobs (%d still running)",
-                len(jobs) - len(unfinished),
-                len(unfinished),
-            )
-        if unfinished:
-            with self._job_lock:
-                self._jobs.update(unfinished)
-
-    def _build_addresses(
-        self,
-        job: _P2PLookupJob,
-        found_rows: list[Bitmap],
-    ) -> list[TransferChannelAddress]:
-        """Build the per-key transfer addresses for a completed lookup.
-
-        ``found_rows`` is parallel to ``job.key_groups``; the keys at its set
-        bits are the locked L1 hits, whose addresses are read via
-        ``unsafe_read``. Every other key gets an invalid address. Addresses
-        are returned in ``job.keys`` (request) order.
-        """
-        addresses = [_INVALID_ADDRESS] * len(job.keys)
-        if not job.key_groups:
-            return addresses
-        found_keys = [
-            key
-            for row, found in zip(job.key_groups, found_rows, strict=True)
-            for key in found.gather(row.keys)
-        ]
-        if not found_keys:
-            return addresses
-
-        good_keys, good_objs = self._ctx.storage_manager.unsafe_read(found_keys)
-        obj_by_key = dict(zip(good_keys, good_objs, strict=True))
-
-        positions: dict[ObjectKey, list[int]] = {}
-        for i, key in enumerate(job.keys):
-            positions.setdefault(key, []).append(i)
-        for key in found_keys:
-            obj = obj_by_key.get(key)
-            if obj is None:
-                # Locked but unreadable (e.g. evicted under a race); leave it
-                # marked invalid so the peer skips it.
-                continue
-            address = TransferChannelAddress(
-                offset=obj.shm_offset,
-                size=obj.shm_byte_length,
-            )
-            for i in positions.get(key, ()):
-                addresses[i] = address
-        return addresses
+            logger.debug("Dropped %d abandoned P2P lookup jobs", len(jobs))
 
     # -----------------------------------------------------------------
     # Orchestration (poll thread)
@@ -773,7 +823,6 @@ class P2PController(DiscoverableModule):
             ``True`` if the adapter was created and tracked.
         """
         # First Party
-        from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 
         config = P2PL2AdapterConfig(
             peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
@@ -783,6 +832,7 @@ class P2PController(DiscoverableModule):
             write_enabled=self._p2p_config.enable_write,
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
+            use_io_pins=self._ctx.storage_manager.hierarchy_enabled,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)

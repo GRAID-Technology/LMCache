@@ -324,6 +324,22 @@ def run_cache_server(
         If return_engine is True: tuple of (request server, MPCacheServer).
         If return_engine is False: None (blocks until interrupted).
     """
+    if (
+        storage_manager_config.local_hierarchy is not None
+        and mp_config.supported_transfer_mode != "lmcache_driven"
+    ):
+        raise ValueError(
+            "Local hierarchy requires --supported-transfer-mode lmcache_driven; "
+            "engine-driven transfers cannot access GDS allocations"
+        )
+    if (
+        storage_manager_config.local_hierarchy is not None
+        and mp_config.engine_type != "default"
+    ):
+        raise ValueError(
+            "Local hierarchy requires --engine-type default; "
+            "other cache engines do not support pinned hierarchy transfers"
+        )
     try:
         server, engine, event_bus = _start_cache_server(
             mp_config,

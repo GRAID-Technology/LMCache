@@ -342,3 +342,13 @@ class TestSessionManagerRemoveReturnsSession:
         """remove() on a non-existent request_id should return None."""
         mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
         assert mgr.remove("no-such-id") is None
+
+
+def test_session_keeps_earliest_lookup_read_deadline(session: Session) -> None:
+    """Repeated lookup results cannot extend ownership of abandoned old locks."""
+    assert session.get_prefetch_read_deadline() is None
+    session.record_prefetch_result(1, (0,), read_deadline=100.0)
+    session.record_prefetch_result(2, (0,), read_deadline=200.0)
+    assert session.get_prefetch_read_deadline() == 100.0
+    session.record_prefetch_result(3, (0,), read_deadline=50.0)
+    assert session.get_prefetch_read_deadline() == 50.0

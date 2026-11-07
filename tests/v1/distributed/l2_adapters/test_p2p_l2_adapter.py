@@ -3,6 +3,7 @@
 
 # Standard
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import select
 import time
@@ -17,6 +18,7 @@ from lmcache.v1.client.transport.errors import MPRequestError
 from lmcache.v1.common.transfer_channel.api import (
     TransferChannelAddress,
     TransferChannelTransferResult,
+    TransferChannelUncertainError,
 )
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
@@ -60,7 +62,7 @@ class _FakeFuture:
         return self._value
 
     def query(self) -> bool:
-        return self._exc is None
+        return True
 
 
 def _answered(outcome) -> MessagingFuture:
@@ -105,8 +107,11 @@ def _adapter(
     load_timeout_s: float = 10.0,
     write_enabled: bool = False,
     store_timeout_s: float = 10.0,
+    use_io_pins: bool = False,
 ):
     req_client = MagicMock(spec=P2PClient)
+    req_client.p2p_protocol_handshake.return_value = _FakeFuture((1, True))
+    req_client.p2p_release_pins.return_value = _FakeFuture(None)
     tc_ctx = MagicMock()
     tc_client = MagicMock()
     tc_ctx.get_transfer_channel_client.return_value = tc_client
@@ -132,12 +137,19 @@ def _adapter(
             load_timeout_s=load_timeout_s,
             write_enabled=write_enabled,
             store_timeout_s=store_timeout_s,
+            use_io_pins=use_io_pins,
         )
         adapter = P2PL2Adapter(config)
         try:
             yield adapter, req_client, tc_ctx, tc_client, notifier
         finally:
-            adapter.close()
+            if adapter.report_status()["data_path_quarantine_reason"]:
+                # An uncertain test read intentionally retains ownership until
+                # process recovery; fixture cleanup must verify close refuses.
+                with pytest.raises(RuntimeError):
+                    adapter.close()
+            else:
+                adapter.close()
 
 
 # ---------------------------------------------------------------------------
@@ -217,13 +229,13 @@ def test_config_writes_are_off_by_default():
         },
         {
             "type": "p2p",
-            "peer_mq_server_url": "tcp://peer:5555",
+            "peer_mq_server_url": "grpc://peer:5555",
             "peer_transfer_channel_server_url": "peer:7600",
             "write_l1_usage_threshold": 0,
         },
         {
             "type": "p2p",
-            "peer_mq_server_url": "tcp://peer:5555",
+            "peer_mq_server_url": "grpc://peer:5555",
             "peer_transfer_channel_server_url": "peer:7600",
             "write_l1_usage_threshold": 1.5,
         },
@@ -347,6 +359,8 @@ def test_base_contract_hook_order_and_one_lookup_result_per_lookup() -> None:
     closing the RPC client."""
     log: list[str] = []
     req_client = MagicMock(spec=P2PClient)
+    req_client.p2p_protocol_handshake.return_value = _FakeFuture((1, True))
+    req_client.p2p_release_pins.return_value = _FakeFuture(None)
     req_client.close.side_effect = lambda: log.append("rpc-closed")
     req_client.p2p_lookup_and_lock.return_value = _FakeFuture(9)
     with (
@@ -558,6 +572,10 @@ def test_load_not_finished_returns_none():
             keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
         )
         assert adapter.query_load_result(task_id) is None
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            True, [True]
+        )
+        assert adapter.query_load_result(task_id).popcount() == 1
 
 
 def test_load_deadline_expired_yields_failure():
@@ -908,3 +926,405 @@ def test_region_teardown_failure_keeps_rpc_open_for_retry() -> None:
         notifier.unregister_fd.assert_not_called()
         adapter.close()
         client.close.assert_called_once()
+
+
+def test_pinned_peer_deadline_drains_before_scoped_release() -> None:
+    """Timeout cannot report failure or release a source while DMA still runs."""
+    keys = [_key(0)]
+    with _adapter(load_timeout_s=0.01, use_io_pins=True) as (
+        adapter,
+        mq,
+        _ctx,
+        client,
+        _notifier,
+    ):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        objects = [MagicMock(shm_offset=64, shm_byte_length=64)]
+        client.submit_read.return_value = 1
+        load = adapter.submit_load_task(keys, objects)
+        time.sleep(0.02)
+        client.query_status.return_value = TransferChannelTransferResult(False)
+        assert adapter.query_load_result(load) is None
+        with pytest.raises(RuntimeError, match="undrained"):
+            adapter.close()
+        adapter.submit_unlock(keys)
+        mq.p2p_release_pins.assert_not_called()
+        client.query_status.return_value = TransferChannelTransferResult(True, [True])
+        assert adapter.query_load_result(load).popcount() == 0
+        mq.p2p_release_pins.assert_called_once_with(40, keys)
+
+
+def test_concurrent_same_key_lookups_keep_every_source_lease_until_reads_drain() -> (
+    None
+):
+    """Out-of-order request cleanup cannot unpin an allocation used by DMA."""
+    keys = [_key(0)]
+    with _adapter(use_io_pins=True) as (adapter, mq, _ctx, client, _notifier):
+        mq.p2p_lookup_and_pin.side_effect = [_FakeFuture(40), _FakeFuture(41)]
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        for _ in range(2):
+            lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+            assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        client.submit_read.return_value = 1
+        load = adapter.submit_load_task(
+            keys, [MagicMock(shm_offset=64, shm_byte_length=64)]
+        )
+        adapter.submit_unlock(keys)
+        adapter.submit_unlock(keys)
+        mq.p2p_release_pins.assert_not_called()
+        client.query_status.return_value = TransferChannelTransferResult(True, [True])
+        assert adapter.query_load_result(load).popcount() == 1
+        assert sorted(call.args[0] for call in mq.p2p_release_pins.call_args_list) == [
+            40,
+            41,
+        ]
+
+
+def test_gds_objects_are_rejected_before_transfer_submission() -> None:
+    """Disk slab offsets cannot masquerade as registered RAM addresses."""
+    with _adapter() as (adapter, _mq, _ctx, client, _notifier):
+        obj = MagicMock(spec=p2p_mod.GDSMemoryObject)
+        with pytest.raises(ValueError, match="GDS offsets"):
+            adapter.submit_load_task([_key(0)], [obj])
+        client.submit_read.assert_not_called()
+
+
+def test_pin_release_failure_retries_and_blocks_new_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed acknowledgment keeps lease identity and stops further pinning."""
+    now = [100.0]
+    monkeypatch.setattr(p2p_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    keys = [_key(0)]
+    with _adapter(use_io_pins=True) as (adapter, mq, _ctx, _client, _notifier):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        mq.p2p_release_pins.side_effect = [
+            _FakeFuture(exc=RuntimeError("offline")),
+            _FakeFuture(None),
+        ]
+        adapter.submit_unlock(keys)
+        adapter.poll_background_tasks()
+        assert adapter.has_pending_background_tasks()
+        assert adapter.report_status()["is_healthy"] is False
+        blocked = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(blocked).popcount() == 0
+        assert mq.p2p_lookup_and_pin.call_count == 1
+        now[0] += 0.11
+        adapter.poll_background_tasks()
+        adapter.poll_background_tasks()
+        assert not adapter.has_pending_background_tasks()
+        assert [call.args for call in mq.p2p_release_pins.call_args_list] == [
+            (40, keys),
+            (40, keys),
+        ]
+
+
+def test_lost_pin_release_reply_retries_same_identity_and_waits_for_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost reply is safely retried and close preserves the control connection."""
+    now = [100.0]
+    monkeypatch.setattr(p2p_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    keys = [_key(0)]
+    with _adapter(use_io_pins=True) as (adapter, mq, ctx, _client, notifier):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        lost = MessagingFuture[None]()
+        acknowledged = MessagingFuture[None]()
+        mq.p2p_release_pins.side_effect = [lost, acknowledged]
+        adapter.submit_unlock(keys)
+        with pytest.raises(RuntimeError, match="pending pin release"):
+            adapter.close()
+        mq.close.assert_not_called()
+        ctx.remove_transfer_channel_client.assert_not_called()
+        notifier.unregister_fd.assert_not_called()
+        now[0] += 3.01
+        adapter.poll_background_tasks()
+        now[0] += 0.11
+        adapter.poll_background_tasks()
+        assert mq.p2p_release_pins.call_count == 2
+        replacement = MagicMock(spec=P2PClient)
+        replacement.p2p_protocol_handshake.return_value = _FakeFuture((1, True))
+        monkeypatch.setattr(p2p_mod, "P2PClient", MagicMock(side_effect=[replacement]))
+        acknowledged.set_result(None)
+        adapter.poll_background_tasks()
+        assert not adapter.has_pending_background_tasks()
+        mq.close.assert_called_once()
+        ctx.remove_transfer_channel_client.assert_not_called()
+        adapter.close()
+        replacement.close.assert_called_once()
+
+
+def test_pinned_lookup_timeout_retains_cleanup_until_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lookup deadline also owns a retryable release even before DMA starts."""
+    now = [100.0]
+    monkeypatch.setattr(p2p_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    keys = [_key(0)]
+    with _adapter(lookup_timeout_s=1, use_io_pins=True) as (
+        adapter,
+        mq,
+        _ctx,
+        _client,
+        _notifier,
+    ):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        release = MessagingFuture[None]()
+        mq.p2p_release_pins.return_value = release
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        now[0] += 2
+        assert adapter.query_lookup_and_lock_result(lookup).popcount() == 0
+        assert adapter.has_pending_background_tasks()
+        mq.p2p_release_pins.assert_called_once_with(40, keys)
+        release.set_result(None)
+        adapter.poll_background_tasks()
+        assert not adapter.has_pending_background_tasks()
+
+
+def test_malformed_pinned_lookup_result_releases_unused_lease() -> None:
+    """Address decoding failure cannot orphan an already queried source lease."""
+    keys = [_key(0), _key(1)]
+    with _adapter(use_io_pins=True) as (adapter, mq, _ctx, _client, _notifier):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        with pytest.raises(ValueError, match="address length"):
+            adapter.query_lookup_and_lock_result(lookup)
+        adapter.poll_background_tasks()
+        assert not adapter.has_pending_background_tasks()
+        assert sorted(
+            call.args[1][0].chunk_hash for call in mq.p2p_release_pins.call_args_list
+        ) == sorted(key.chunk_hash for key in keys)
+
+
+def test_three_unanswered_releases_are_bounded_and_recycle_only_after_io_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lost replies are bounded; a late ACK permits safe idle control recovery."""
+    now = [100.0]
+    monkeypatch.setattr(p2p_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    first, active = _key(0), _key(1)
+    with _adapter(use_io_pins=True) as (adapter, mq, ctx, client, _notifier):
+        mq.p2p_lookup_and_pin.side_effect = [_FakeFuture(40), _FakeFuture(41)]
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        for key in [first, active]:
+            lookup = adapter.submit_lookup_and_lock_task([key], {0: _LAYOUT})
+            assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        client.submit_read.return_value = 12
+        load = adapter.submit_load_task(
+            [active], [MagicMock(shm_offset=64, shm_byte_length=64)]
+        )
+        replies = [MessagingFuture[None]() for _ in range(3)]
+        mq.p2p_release_pins.side_effect = replies
+        adapter.submit_unlock([first])
+        for _ in range(10):
+            now[0] += 3.11
+            adapter.poll_background_tasks()
+        assert mq.p2p_release_pins.call_count == 3
+        assert adapter.report_status()["pending_pin_release_rpcs"] == 3
+        assert adapter.report_status()["quarantined_pin_releases"] == 1
+        replacement = MagicMock(spec=P2PClient)
+        replacement.p2p_protocol_handshake.return_value = _FakeFuture((1, True))
+        replacement.p2p_release_pins.return_value = _FakeFuture(None)
+        monkeypatch.setattr(p2p_mod, "P2PClient", MagicMock(side_effect=[replacement]))
+        replies[0].set_result(None)
+        adapter.poll_background_tasks()
+        mq.close.assert_not_called()
+        assert adapter.report_status()["pending_pin_releases"] == 0
+        assert adapter.has_pending_background_tasks()
+        client.query_status.return_value = TransferChannelTransferResult(True, [True])
+        assert adapter.query_load_result(load) is not None
+        mq.close.assert_not_called()
+        mq.p2p_release_pins.side_effect = None
+        mq.p2p_release_pins.return_value = _FakeFuture(None)
+        adapter.submit_unlock([active])
+        now[0] += 0.11
+        adapter.poll_background_tasks()
+        adapter.poll_background_tasks()
+        assert not adapter.has_pending_background_tasks()
+        mq.close.assert_called_once()
+        ctx.remove_transfer_channel_client.assert_not_called()
+        replacement.p2p_lookup_and_pin.return_value = _FakeFuture(42)
+        replacement.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        resumed = adapter.submit_lookup_and_lock_task([first], {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(resumed).popcount() == 1
+        adapter.submit_unlock([first])
+        adapter.poll_background_tasks()
+    replacement.close.assert_called_once()
+
+
+def test_idle_control_reconnect_failure_keeps_cleanup_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed replacement handshake closes that client and retains the retry."""
+    now = [100.0]
+    monkeypatch.setattr(p2p_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    keys = [_key(0)]
+    with _adapter(use_io_pins=True) as (adapter, mq, ctx, _client, _notifier):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        unanswered = MessagingFuture[None]()
+        mq.p2p_release_pins.side_effect = [unanswered, _FakeFuture(None)]
+        adapter.submit_unlock(keys)
+        now[0] += 3.11
+        adapter.poll_background_tasks()
+        failed = MagicMock(spec=P2PClient)
+        failed.p2p_protocol_handshake.return_value = _FakeFuture(exc=TimeoutError())
+        replacement = MagicMock(spec=P2PClient)
+        replacement.p2p_protocol_handshake.return_value = _FakeFuture((1, True))
+        monkeypatch.setattr(
+            p2p_mod,
+            "P2PClient",
+            MagicMock(side_effect=[failed, replacement]),
+        )
+        adapter.poll_background_tasks()
+        assert adapter.has_pending_background_tasks()
+        failed.close.assert_called_once()
+        mq.close.assert_called_once()
+        ctx.remove_transfer_channel_client.assert_not_called()
+        now[0] += 0.11
+        adapter.poll_background_tasks()
+        assert not adapter.has_pending_background_tasks()
+        mq.close.assert_called_once()
+    replacement.close.assert_called_once()
+
+
+def test_close_releases_queried_but_unconsumed_lookup_lease() -> None:
+    """Closing retains known lookup lease cleanup even without a lookup bitmap."""
+    keys = [_key(0)]
+    with _adapter(use_io_pins=True) as (adapter, mq, ctx, _client, _notifier):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        release = MessagingFuture[None]()
+        mq.p2p_release_pins.return_value = release
+        with pytest.raises(RuntimeError, match="pending pin release"):
+            adapter.close()
+        mq.p2p_release_pins.assert_called_once_with(40, keys)
+        mq.close.assert_not_called()
+        ctx.remove_transfer_channel_client.assert_not_called()
+        release.set_result(None)
+        adapter.close()
+        mq.close.assert_called_once()
+
+
+def test_idle_peer_recovers_after_three_lost_releases_without_losing_lease_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Idle reconnect reissues the scoped release after all initial replies vanish."""
+    now = [100.0]
+    monkeypatch.setattr(p2p_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    keys = [_key(0)]
+    with _adapter(use_io_pins=True) as (adapter, mq, ctx, _client, _notifier):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        unanswered = [MessagingFuture[None]() for _ in range(3)]
+        mq.p2p_release_pins.side_effect = unanswered
+        replacement = MagicMock(spec=P2PClient)
+        replacement.p2p_protocol_handshake.return_value = _FakeFuture((1, True))
+        replacement.p2p_release_pins.return_value = _FakeFuture(None)
+        monkeypatch.setattr(p2p_mod, "P2PClient", MagicMock(side_effect=[replacement]))
+        adapter.submit_unlock(keys)
+        for _ in range(3):
+            now[0] += 3.11
+            adapter.poll_background_tasks()
+        assert mq.p2p_release_pins.call_count == 3
+        mq.close.assert_called_once()
+        ctx.remove_transfer_channel_client.assert_not_called()
+        assert adapter.report_status()["pending_pin_releases"] == 1
+        now[0] += 0.11
+        adapter.poll_background_tasks()
+        replacement.p2p_release_pins.assert_called_once_with(40, keys)
+        adapter.poll_background_tasks()
+        assert not adapter.has_pending_background_tasks()
+        assert adapter.report_status()["is_healthy"] is True
+    replacement.close.assert_called_once()
+
+
+@pytest.mark.parametrize("failure_phase", ["submit", "query"])
+def test_uncertain_data_path_quarantines_peer_and_rejects_new_work(
+    failure_phase: str,
+) -> None:
+    """A peer with unresolved I/O cannot accumulate new leases or transfers."""
+    keys = [_key(0)]
+    with _adapter(use_io_pins=True) as (adapter, mq, context, client, _notifier):
+        mq.p2p_lookup_and_pin.return_value = _FakeFuture(40)
+        mq.p2p_query_lookup_results.return_value = _FakeFuture(
+            [TransferChannelAddress(0, 64)]
+        )
+        lookup = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(lookup).popcount() == 1
+        objects = [MagicMock(shm_offset=64, shm_byte_length=64)]
+        if failure_phase == "submit":
+            client.submit_read.side_effect = TransferChannelUncertainError(
+                "partial submission"
+            )
+            with pytest.raises(TransferChannelUncertainError):
+                adapter.submit_load_task(keys, objects)
+        else:
+            client.submit_read.return_value = 42
+            load = adapter.submit_load_task(keys, objects)
+            client.query_status.side_effect = TransferChannelUncertainError(
+                "unknown DMA state"
+            )
+            with pytest.raises(TransferChannelUncertainError):
+                adapter.query_load_result(load)
+        status = adapter.report_status()
+        assert status["is_healthy"] is False
+        assert status["data_path_quarantine_reason"]
+        refused = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(refused).popcount() == 0
+        mq.p2p_lookup_and_pin.assert_called_once_with(keys, {0: _LAYOUT})
+        refused_load = adapter.submit_load_task(keys, objects)
+        assert adapter.query_load_result(refused_load).popcount() == 0
+        assert client.submit_read.call_count == 1
+        adapter.poll_background_tasks()
+        factory = p2p_mod.P2PClient
+        assert isinstance(factory, MagicMock)
+        assert factory.call_count == 1
+        mq.p2p_release_pins.assert_not_called()
+        with pytest.raises(RuntimeError, match="undrained"):
+            adapter.close()
+        mq.close.assert_not_called()
+        context.remove_transfer_channel_client.assert_not_called()
+
+
+def test_hierarchy_rejects_peer_writes_before_connecting() -> None:
+    """TTL-only peer writes cannot bypass hierarchy physical pin ownership."""
+    config = P2PL2AdapterConfig(
+        "grpc://peer:9555", "peer:7600", write_enabled=True, use_io_pins=True
+    )
+    with patch.object(p2p_mod, "P2PClient") as client:
+        with pytest.raises(ValueError, match="peer writes"):
+            P2PL2Adapter(config)
+        client.assert_not_called()

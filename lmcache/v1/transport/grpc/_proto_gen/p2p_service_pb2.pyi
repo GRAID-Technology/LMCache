@@ -117,3 +117,29 @@ class P2pFinishWriteResponse(_message.Message):
     COMMITTED_FIELD_NUMBER: _ClassVar[int]
     committed: _containers.RepeatedScalarFieldContainer[bool]
     def __init__(self, committed: _Optional[_Iterable[bool]] = ...) -> None: ...
+
+class P2pProtocolHandshakeRequest(_message.Message):
+    __slots__ = ("client_version",)
+    CLIENT_VERSION_FIELD_NUMBER: _ClassVar[int]
+    client_version: int
+    def __init__(self, client_version: _Optional[int] = ...) -> None: ...
+
+class P2pProtocolHandshakeResponse(_message.Message):
+    __slots__ = ("server_version", "accepted")
+    SERVER_VERSION_FIELD_NUMBER: _ClassVar[int]
+    ACCEPTED_FIELD_NUMBER: _ClassVar[int]
+    server_version: int
+    accepted: bool
+    def __init__(self, server_version: _Optional[int] = ..., accepted: bool = ...) -> None: ...
+
+class P2pReleasePinsRequest(_message.Message):
+    __slots__ = ("task_id", "keys")
+    TASK_ID_FIELD_NUMBER: _ClassVar[int]
+    KEYS_FIELD_NUMBER: _ClassVar[int]
+    task_id: int
+    keys: _containers.RepeatedCompositeFieldContainer[ObjectKey]
+    def __init__(self, task_id: _Optional[int] = ..., keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ...) -> None: ...
+
+class P2pReleasePinsResponse(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...

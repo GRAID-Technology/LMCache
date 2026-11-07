@@ -29,6 +29,7 @@ from lmcache.v1.multiprocess.object_group_transfer.planning import (
     resolve_chunk_range,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -326,7 +327,7 @@ def run_staged_loop(
     *,
     engine: TransferEngine,
     chunk_range: tuple[int, int] | None = None,
-) -> None:
+) -> list[TransferCompletion]:
     """Stage and transfer chunks one batch at a time, with any engine.
 
     Args:
@@ -364,6 +365,7 @@ def run_staged_loop(
     start_chunk, end_chunk = resolve_chunk_range(
         len(memory_objs), chunk_range, num_objects_to_skip
     )
+    receipts: list[TransferCompletion] = []
     for start_object_idx, memory_object_batch in batched_iteration_with_skip(
         memory_objs[:end_chunk], batch_size, skip_count=start_chunk
     ):
@@ -397,7 +399,7 @@ def run_staged_loop(
         ]
 
         if is_h2d:
-            stage(engine, staged_objs, staged_buffers, direction)
+            receipts.extend(stage(engine, staged_objs, staged_buffers, direction))
 
         _launch_batch_kernels(
             cache_context,
@@ -410,4 +412,5 @@ def run_staged_loop(
         )
 
         if not is_h2d:
-            stage(engine, staged_objs, staged_buffers, direction)
+            receipts.extend(stage(engine, staged_objs, staged_buffers, direction))
+    return receipts

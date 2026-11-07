@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.logging import init_logger
+from lmcache.v1.distributed.api import L1AllocationPurpose
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 
@@ -157,6 +158,35 @@ class L2AdapterInterface(ABC):
     # build fd-to-adapter lookup maps; if any two methods return the same fd
     # (within one adapter or across adapters), poll-based dispatch will
     # silently misroute events.
+
+    def poll_background_tasks(self) -> None:
+        """Advance adapter cleanup when a lookup or load event is signaled.
+
+        The prefetch loop calls this even if no request is waiting, allowing
+        adapters to finish asynchronous release acknowledgments after loads.
+        The default adapter has no background cleanup.
+
+        Returns:
+            None after available cleanup work has been polled.
+        """
+        return None
+
+    def has_pending_background_tasks(self) -> bool:
+        """Return whether background cleanup must finish before adapter detach.
+
+        Returns:
+            False for adapters without asynchronous cleanup.
+        """
+        return False
+
+    def get_load_allocation_purpose(self) -> L1AllocationPurpose:
+        """Return the L1 allocation budget used for loads from this adapter.
+
+        Returns:
+            Ordinary engine capacity unless the adapter explicitly requests
+            the peer receive budget.
+        """
+        return L1AllocationPurpose.ENGINE_STORE
 
     @abstractmethod
     def get_store_event_fd(self) -> int:

@@ -7,12 +7,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
 import threading
+import time
 import weakref
 
 # First Party
 from lmcache.lmcache_native import TTLLock
 from lmcache.logging import init_logger
 from lmcache.v1.distributed.api import (
+    L1AllocationPurpose,
     L1BackendType,
     MemoryLayoutDesc,
     MemoryTags,
@@ -21,6 +23,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.config import L1ManagerConfig, get_configured_capacity_bytes
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import (
+    L1IOPin,
     L1ManagerInterface,
     L1ManagerListener,
     L1MemoryDesc,
@@ -93,6 +96,9 @@ class L1ObjectState:
 
     is_temporary: bool
     """ Whether the object is temporary (need to be deleted after read). """
+
+    read_generation: int = 0
+    """Read epoch; acquiring an unlocked/expired lock starts a new generation."""
 
     staging_charge: int = 0
     """ Bytes added to the staging counter while the object is staged.
@@ -207,10 +213,22 @@ class BaseL1Manager(L1ManagerInterface):
             config: Lifetime and reporting settings for this L1.
             memory_manager: Allocator facade for the medium; this manager owns
                 it from now on and closes it in :meth:`close`.
+
+        Allocation pins outlive expiring access locks. Retired pinned objects
+        remain charged to the physical pool and block key reuse until release.
         """
         self._config = config
         self._l1_manager_id = next_l1_manager_id()
         self._lock = threading.Lock()
+        self._io_pins: dict[
+            int, tuple[ObjectKey, MemoryObj, int | None, float | None]
+        ] = {}
+        self._io_pin_ids = count()
+        self._allocation_pin_counts: dict[int, int] = {}
+        self._pinned_allocation_keys: dict[int, ObjectKey] = {}
+        self._retired_key_counts: dict[ObjectKey, int] = {}
+        self._retired_allocations: dict[int, MemoryObj] = {}
+        self._closing = False
 
         # Resident objects: readable, never write-locked.
         self._objects: dict[ObjectKey, L1ObjectState] = {}
@@ -331,6 +349,8 @@ class BaseL1Manager(L1ManagerInterface):
             # TODO(perf): support a count argument in
             # TTLLock.lock() to avoid Python for-loop
             # overhead (TTLLock is C++ std::atomic).
+            if not entry.read_lock.is_locked():
+                entry.read_generation += 1
             for _ in range(total):
                 entry.read_lock.lock()
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
@@ -382,6 +402,7 @@ class BaseL1Manager(L1ManagerInterface):
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
+        read_deadline: float | None = None,
     ) -> dict[ObjectKey, L1Error]:
         """Finish read access for the given keys.
 
@@ -396,6 +417,8 @@ class BaseL1Manager(L1ManagerInterface):
                 default); the reservation owner releasing the
                 whole reservation passes the ``reserve_read``
                 total.
+            read_deadline: Original lookup's monotonic deadline. Expired
+                lookups skip lock mutation even if a newer reader holds the key.
 
         Returns:
             A dictionary mapping each object key to an
@@ -406,69 +429,168 @@ class BaseL1Manager(L1ManagerInterface):
             KEY_IN_WRONG_STATE: The key is not read-locked, which
                 means the reader may read inconsistent data.
         """
-        total = validate_read_locks(read_locks)
-        need_to_free: list[MemoryObj] = []
-        need_to_free_keys: list[ObjectKey] = []
-        ret: dict[ObjectKey, L1Error] = {}
-        successful_keys: list[ObjectKey] = []
+        validate_read_locks(read_locks)
+        if read_deadline is not None and time.monotonic() >= read_deadline:
+            return dict.fromkeys(keys, L1Error.KEY_IN_WRONG_STATE)
+        return self._finish_read_locked(keys, read_locks)
 
-        for key in keys:
-            entry = self._objects.get(key, None)
-            if entry is None:
-                logger.warning(
-                    "L1Manager: finish read on non-existing key %s, "
-                    "potential inconsistent data might be read",
-                    key,
-                )
-                ret[key] = L1Error.KEY_NOT_EXIST
-                continue
+    @l1_mgr_synchronized
+    def acquire_io_pin(
+        self,
+        key: ObjectKey,
+        tag: str | None = None,
+        memory_obj: MemoryObj | None = None,
+    ) -> L1IOPin | None:
+        """Hold physical storage independently of expiring read/write locks.
 
-            if not entry.read_lock.is_locked():
-                logger.warning(
-                    "L1Manager: finish read on non-read-locked key %s, "
-                    "potential inconsistent data might be read",
-                    key,
-                )
-                ret[key] = L1Error.KEY_IN_WRONG_STATE
-                continue
+        Args:
+            key: Resident or staging identity to pin.
+            tag: Writer identity for staging; None selects the resident object.
+            memory_obj: If supplied, reject a different allocation generation.
 
-            # TODO(perf): support a count argument in
-            # TTLLock.unlock() to avoid Python for-loop
-            # overhead (TTLLock is C++ std::atomic).
-            for _ in range(total):
-                entry.read_lock.unlock()
-            if entry.is_temporary and not entry.read_lock.is_locked():
-                need_to_free.append(entry.memory_obj)
-                need_to_free_keys.append(key)
-                del self._objects[key]
+        Returns:
+            An opaque token, or None if the allocation is absent or closing.
+        """
+        return self._acquire_io_pin_locked(key, tag, memory_obj)
 
-            ret[key] = L1Error.SUCCESS
-            successful_keys.append(key)
+    @l1_mgr_synchronized
+    def acquire_read_io_pin(
+        self,
+        key: ObjectKey,
+        memory_obj: MemoryObj,
+        read_deadline: float | None = None,
+    ) -> L1IOPin | None:
+        """Pin a matching resident allocation only while its read lock is live.
 
-        freed_meta = [self._object_meta(obj) for obj in need_to_free]
-        self._memory_manager.free(need_to_free)
+        Args:
+            key: Resident object identity.
+            memory_obj: Exact allocation selected for the read.
+            read_deadline: Original lookup's conservative monotonic deadline.
 
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_read_finished(successful_keys)
-            listener.on_l1_keys_deleted_by_manager(need_to_free_keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_READ_FINISHED,
-                metadata={"l1_tag": self._config.tag, "keys": successful_keys},
-            )
-        )
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_KEYS_EVICTED,
-                metadata={
-                    "l1_tag": self._config.tag,
-                    "keys": need_to_free_keys,
-                    "meta": freed_meta,
-                },
-            )
-        )
+        Returns:
+            A read-epoch token, or None for expired, absent or replaced data.
+        """
+        if read_deadline is not None and time.monotonic() >= read_deadline:
+            return None
+        entry = self._objects.get(key)
+        if entry is None or not entry.read_lock.is_locked():
+            return None
+        return self._acquire_io_pin_locked(key, None, memory_obj, read_deadline)
 
-        return ret
+    @l1_mgr_synchronized
+    def finish_read_with_io_pin(self, pin: L1IOPin, read_locks: int = 1) -> L1Error:
+        """Complete only the live read epoch captured by a resident I/O pin.
+
+        Args:
+            pin: Active resident allocation token, captured before submitting I/O.
+            read_locks: Number of read locks this completion consumes.
+
+        Returns:
+            SUCCESS when the matching live epoch completed; KEY_NOT_EXIST for
+            a retired/replaced allocation; KEY_IN_WRONG_STATE for a newer read
+            acquisition or expired lock. Skipped temporary residents remain
+            eligible for ordinary eviction after their access locks expire.
+
+        Raises:
+            ValueError: The token belongs to another owner or pinned staging.
+        """
+        validate_read_locks(read_locks)
+        if pin.owner_id != self.l1_manager_id:
+            raise ValueError("I/O pin belongs to another manager")
+        allocation = self._io_pins.get(pin.token_id)
+        if allocation is None:
+            return L1Error.KEY_NOT_EXIST
+        key, obj, generation, deadline = allocation
+        if generation is None:
+            raise ValueError("A staging pin does not identify a read epoch")
+        entry = self._objects.get(key)
+        if entry is None or entry.memory_obj is not obj:
+            return L1Error.KEY_NOT_EXIST
+        if (
+            (deadline is not None and time.monotonic() >= deadline)
+            or entry.read_generation != generation
+            or not entry.read_lock.is_locked()
+        ):
+            return L1Error.KEY_IN_WRONG_STATE
+        return self._finish_read_locked([key], read_locks)[key]
+
+    @l1_mgr_synchronized
+    def release_io_pin(self, pin: L1IOPin) -> None:
+        """Release a token once, freeing retired storage after its final pin.
+
+        Args:
+            pin: Token returned by this manager's acquire_io_pin.
+
+        Raises:
+            ValueError: The token belongs to a different manager.
+        """
+        if pin.owner_id != self.l1_manager_id:
+            raise ValueError("I/O pin belongs to another manager")
+        allocation = self._io_pins.pop(pin.token_id, None)
+        if allocation is None:
+            return
+        _, obj, _, _ = allocation
+        allocation_id = id(obj)
+        count = self._allocation_pin_counts[allocation_id] - 1
+        if count:
+            self._allocation_pin_counts[allocation_id] = count
+        else:
+            del self._allocation_pin_counts[allocation_id]
+            key = self._pinned_allocation_keys.pop(allocation_id)
+            if allocation_id in self._retired_allocations:
+                del self._retired_allocations[allocation_id]
+                retired_count = self._retired_key_counts[key] - 1
+                if retired_count:
+                    self._retired_key_counts[key] = retired_count
+                else:
+                    del self._retired_key_counts[key]
+                self._memory_manager.free([obj])
+
+    @l1_mgr_synchronized
+    def is_write_temporary(self, key: ObjectKey, tag: str = "") -> bool:
+        """Return the tagged staging allocation's retention decision.
+
+        Args:
+            key: Staging identity.
+            tag: Writer identity used for reservation.
+
+        Returns:
+            True when completion must keep the allocation temporary.
+
+        Raises:
+            KeyError: No staging allocation exists for key and tag.
+        """
+        entry = self._get_staging(key, tag)
+        if entry is None:
+            raise KeyError((key, tag))
+        return entry.is_temporary
+
+    @l1_mgr_synchronized
+    def begin_close(self) -> None:
+        """Prevent new pins before closing medium resources.
+
+        Raises:
+            RuntimeError: In-flight I/O still holds allocation pins; retry later.
+        """
+        if self._io_pins:
+            raise RuntimeError("Cannot close L1 while I/O allocation pins are active")
+        self._closing = True
+
+    @l1_mgr_synchronized
+    def contains_keys(self, keys: list[ObjectKey]) -> set[ObjectKey]:
+        """Return keys with resident or staging objects, including live writes.
+
+        Args:
+            keys: Object identities to inspect.
+
+        Returns:
+            The identities currently allocated in this manager.
+        """
+        return {
+            k
+            for k in keys
+            if k in self._objects or k in self._staging or k in self._retired_key_counts
+        }
 
     @l1_mgr_synchronized
     def reserve_write(
@@ -479,6 +601,7 @@ class BaseL1Manager(L1ManagerInterface):
         tag: str = "",
         *,
         allow_resident: bool = False,
+        purpose: L1AllocationPurpose = L1AllocationPurpose.ENGINE_STORE,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Reserve a staging object for each of the given keys.
 
@@ -488,6 +611,9 @@ class BaseL1Manager(L1ManagerInterface):
                 temporary.
             layout_desc: The memory layout description for the objects to be
                 allocated.
+            purpose: Allocation budget; ordinary stores and migrations leave
+                the configured peer receive reserve free. Physical allocator
+                usage, including alignment, is checked under the manager lock.
             tag: The writer's identity; the same tag must be passed to the
                 ``finish_write`` variant that completes the write.
             allow_resident: Stage a key even when it is already resident.
@@ -524,14 +650,29 @@ class BaseL1Manager(L1ManagerInterface):
         successful_keys: list[ObjectKey] = []
 
         for key, is_temp in zip(keys, is_temporary, strict=True):
+            if self._closing or key in self._retired_key_counts:
+                ret[key] = (L1Error.KEY_NOT_WRITABLE, None)
+                continue
             if key in self._objects and not allow_resident:
                 ret[key] = (L1Error.KEY_NOT_WRITABLE, None)
                 continue
 
             staged = self._get_staging(key, tag)
             if staged is not None:
-                if staged.write_lock.is_locked():
+                if (
+                    staged.write_lock.is_locked()
+                    or id(staged.memory_obj) in self._allocation_pin_counts
+                ):
                     ret[key] = (L1Error.KEY_NOT_WRITABLE, None)
+                    continue
+                if (
+                    purpose != L1AllocationPurpose.PEER_RECEIVE
+                    and self._config.peer_receive_reserve_bytes
+                    and self._memory_manager.get_memory_usage()[0]
+                    > self.get_capacity_bytes()
+                    - self._config.peer_receive_reserve_bytes
+                ):
+                    ret[key] = (L1Error.OUT_OF_MEMORY, None)
                     continue
                 # The previous reservation expired: hand the buffer over.
                 logger.warning(
@@ -541,7 +682,14 @@ class BaseL1Manager(L1ManagerInterface):
                     tag,
                 )
                 staged.write_lock.lock()
-                staged.is_temporary = is_temp
+                staged.is_temporary = (
+                    self._memory_manager.get_memory_usage()[0]
+                    > self.get_capacity_bytes()
+                    - self._config.peer_receive_reserve_bytes
+                    if purpose == L1AllocationPurpose.PEER_RECEIVE
+                    and self._config.peer_receive_reserve_bytes
+                    else is_temp
+                )
                 ret[key] = (L1Error.SUCCESS, staged.memory_obj)
                 successful_keys.append(key)
                 continue
@@ -556,13 +704,22 @@ class BaseL1Manager(L1ManagerInterface):
             layout_desc, len(need_to_allocate)
         )
 
+        if (
+            err == L1Error.SUCCESS
+            and purpose != L1AllocationPurpose.PEER_RECEIVE
+            and self._config.peer_receive_reserve_bytes
+            and self._memory_manager.get_memory_usage()[0]
+            > self.get_capacity_bytes() - self._config.peer_receive_reserve_bytes
+        ):
+            err = L1Error.OUT_OF_MEMORY
+
         if err != L1Error.SUCCESS:
             for key, _ in need_to_allocate:
                 ret[key] = (L1Error.OUT_OF_MEMORY, None)
 
             # Free the memory if partial allocation succeeded
             if allocated_objs:
-                self._memory_manager.free(allocated_objs)
+                self._free_allocations(allocated_objs)
 
         else:
             for (key, is_temp), mem_obj in zip(
@@ -573,7 +730,14 @@ class BaseL1Manager(L1ManagerInterface):
                     memory_obj=mem_obj,
                     write_lock=TTLLock(self._write_ttl_seconds),
                     read_lock=TTLLock(self._read_ttl_seconds),
-                    is_temporary=is_temp,
+                    is_temporary=(
+                        self._memory_manager.get_memory_usage()[0]
+                        > self.get_capacity_bytes()
+                        - self._config.peer_receive_reserve_bytes
+                        if purpose == L1AllocationPurpose.PEER_RECEIVE
+                        and self._config.peer_receive_reserve_bytes
+                        else is_temp
+                    ),
                 )
                 entry.write_lock.lock()
                 self._put_staging(key, tag, entry)
@@ -618,9 +782,10 @@ class BaseL1Manager(L1ManagerInterface):
 
         Errors:
             KEY_NOT_EXIST: ``tag`` stages nothing for the key.
-            KEY_IN_WRONG_STATE: The staging object is not write-locked (its
-                reservation expired), which means the writer may have
-                caused inconsistent data.
+            KEY_IN_WRONG_STATE: The staging object is neither write-locked
+                nor protected by an allocation pin.
+            KEY_NOT_WRITABLE: An older retired pinned generation blocks
+                admission; the caller's staging object is discarded.
 
         Note:
             If the key became resident before admission, the staging object
@@ -651,7 +816,7 @@ class BaseL1Manager(L1ManagerInterface):
                 notification_keys.append(key)
                 notification_keys_meta.append(self._object_meta(entry.memory_obj))
 
-        self._memory_manager.free(discarded)
+        self._free_allocations(discarded)
 
         if notification_keys:
             for listener in self._registered_listeners:
@@ -696,8 +861,10 @@ class BaseL1Manager(L1ManagerInterface):
 
         Errors:
             KEY_NOT_EXIST: ``tag`` stages nothing for the key.
-            KEY_IN_WRONG_STATE: The staging object is not write-locked (its
-                reservation expired).
+            KEY_IN_WRONG_STATE: The staging object is neither write-locked
+                nor protected by an allocation pin.
+            KEY_NOT_WRITABLE: An older retired pinned generation blocks
+                admission; the caller's staging object is discarded.
 
         Note:
             Admission follows :meth:`finish_write`. If the key became
@@ -732,11 +899,13 @@ class BaseL1Manager(L1ManagerInterface):
                 discarded.append(entry.memory_obj)
                 resident_keys.append(key)
                 entry = resident
+            if not entry.read_lock.is_locked():
+                entry.read_generation += 1
             for _ in range(total):
                 entry.read_lock.lock()
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
 
-        self._memory_manager.free(discarded)
+        self._free_allocations(discarded)
         if resident_keys:
             self._report_read_reserved(resident_keys)
 
@@ -860,7 +1029,7 @@ class BaseL1Manager(L1ManagerInterface):
             if key not in self._objects and key not in self._staging:
                 gone_keys.append(key)
 
-        self._memory_manager.free(discarded)
+        self._free_allocations(discarded)
         self._report_staging_gone(gone_keys)
         return ret
 
@@ -904,7 +1073,7 @@ class BaseL1Manager(L1ManagerInterface):
             all_keys = list(self._objects.keys())
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             all_meta = [self._object_meta(obj) for obj in all_memory_objs]
-            self._memory_manager.free(all_memory_objs)
+            self._free_allocations(all_memory_objs)
             self._objects.clear()
             for listener in self._registered_listeners:
                 listener.on_l1_keys_deleted_by_manager(all_keys)
@@ -1043,12 +1212,17 @@ class BaseL1Manager(L1ManagerInterface):
         return self._config
 
     def close(self) -> None:
-        """Free every object, close the memory manager and drop the gauge target."""
+        """Free every object, close the allocator and drop the gauge target.
+
+        Raises:
+            RuntimeError: Allocation pins remain active; release them and retry.
+        """
+        self.begin_close()
         with self._lock:
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             for per_tag in self._staging.values():
                 all_memory_objs.extend(staged.memory_obj for staged in per_tag.values())
-            self._memory_manager.free(all_memory_objs)
+            self._free_allocations(all_memory_objs)
             self._objects.clear()
             self._staging.clear()
             self._staging_bytes = 0
@@ -1094,6 +1268,11 @@ class BaseL1Manager(L1ManagerInterface):
             "temporary_count": temporary,
             "staging_object_count": staging,
             "staging_bytes": self._staging_bytes,
+            "io_pin_count": len(self._io_pins),
+            "retired_allocation_count": len(self._retired_allocations),
+            "retired_bytes": sum(
+                obj.get_physical_size() for obj in self._retired_allocations.values()
+            ),
             "memory_used_bytes": used,
             "memory_total_bytes": total,
             "memory_configured_bytes": self.get_capacity_bytes(),
@@ -1141,6 +1320,121 @@ class BaseL1Manager(L1ManagerInterface):
 
     # Private helpers
 
+    def _finish_read_locked(
+        self,
+        keys: list[ObjectKey],
+        read_locks: int,
+    ) -> dict[ObjectKey, L1Error]:
+        """Release keyed read locks; caller holds the manager lock."""
+        total = validate_read_locks(read_locks)
+        need_to_free: list[MemoryObj] = []
+        need_to_free_keys: list[ObjectKey] = []
+        ret: dict[ObjectKey, L1Error] = {}
+        successful_keys: list[ObjectKey] = []
+
+        for key in keys:
+            entry = self._objects.get(key, None)
+            if entry is None:
+                logger.warning(
+                    "L1Manager: finish read on non-existing key %s, "
+                    "potential inconsistent data might be read",
+                    key,
+                )
+                ret[key] = L1Error.KEY_NOT_EXIST
+                continue
+
+            if not entry.read_lock.is_locked():
+                logger.warning(
+                    "L1Manager: finish read on non-read-locked key %s, "
+                    "potential inconsistent data might be read",
+                    key,
+                )
+                ret[key] = L1Error.KEY_IN_WRONG_STATE
+                continue
+
+            # TODO(perf): support a count argument in
+            # TTLLock.unlock() to avoid Python for-loop
+            # overhead (TTLLock is C++ std::atomic).
+            for _ in range(total):
+                entry.read_lock.unlock()
+            if entry.is_temporary and not entry.read_lock.is_locked():
+                need_to_free.append(entry.memory_obj)
+                need_to_free_keys.append(key)
+                del self._objects[key]
+
+            ret[key] = L1Error.SUCCESS
+            successful_keys.append(key)
+
+        freed_meta = [self._object_meta(obj) for obj in need_to_free]
+        self._free_allocations(need_to_free)
+
+        for listener in self._registered_listeners:
+            listener.on_l1_keys_read_finished(successful_keys)
+            listener.on_l1_keys_deleted_by_manager(need_to_free_keys)
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.L1_READ_FINISHED,
+                metadata={"l1_tag": self._config.tag, "keys": successful_keys},
+            )
+        )
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.L1_KEYS_EVICTED,
+                metadata={
+                    "l1_tag": self._config.tag,
+                    "keys": need_to_free_keys,
+                    "meta": freed_meta,
+                },
+            )
+        )
+
+        return ret
+
+    def _acquire_io_pin_locked(
+        self,
+        key: ObjectKey,
+        tag: str | None,
+        memory_obj: MemoryObj | None,
+        read_deadline: float | None = None,
+    ) -> L1IOPin | None:
+        """Capture an allocation generation while holding the manager lock."""
+        if self._closing:
+            return None
+        entry = self._objects.get(key) if tag is None else self._get_staging(key, tag)
+        if entry is None or (
+            memory_obj is not None and entry.memory_obj is not memory_obj
+        ):
+            return None
+        token_id = next(self._io_pin_ids)
+        self._io_pins[token_id] = (
+            key,
+            entry.memory_obj,
+            entry.read_generation if tag is None else None,
+            read_deadline,
+        )
+        allocation_id = id(entry.memory_obj)
+        self._pinned_allocation_keys[allocation_id] = key
+        self._allocation_pin_counts[allocation_id] = (
+            self._allocation_pin_counts.get(allocation_id, 0) + 1
+        )
+        return L1IOPin(self.l1_manager_id, token_id)
+
+    def _free_allocations(self, objects: list[MemoryObj]) -> None:
+        """Retire pinned allocations; free others while holding the manager lock."""
+        available: list[MemoryObj] = []
+        for obj in objects:
+            if id(obj) in self._allocation_pin_counts:
+                allocation_id = id(obj)
+                if allocation_id not in self._retired_allocations:
+                    self._retired_allocations[allocation_id] = obj
+                    key = self._pinned_allocation_keys[allocation_id]
+                    self._retired_key_counts[key] = (
+                        self._retired_key_counts.get(key, 0) + 1
+                    )
+            else:
+                available.append(obj)
+        self._memory_manager.free(available)
+
     def _get_staging(self, key: ObjectKey, tag: str) -> L1ObjectState | None:
         """Return ``tag``'s staging object for ``key``, or None."""
         per_tag = self._staging.get(key, None)
@@ -1183,14 +1477,27 @@ class BaseL1Manager(L1ManagerInterface):
         Returns:
             (SUCCESS, entry) with the entry removed from the staging table;
             (KEY_NOT_EXIST, None) when ``tag`` stages nothing for ``key``;
-            (KEY_IN_WRONG_STATE, None) when the reservation's write lock
-            expired (the object stays staged for eviction to reclaim).
+            (KEY_IN_WRONG_STATE, None) when the write lock expired without an
+            allocation pin (the object stays staged for eviction to reclaim);
+            (KEY_NOT_WRITABLE, None) when a retired pinned generation blocks
+            admission (only the caller's staging allocation is discarded).
         """
         staged = self._get_staging(key, tag)
         if staged is None:
             return L1Error.KEY_NOT_EXIST, None
 
-        if not staged.write_lock.is_locked():
+        if key in self._retired_key_counts and op != "finish_write_and_delete":
+            discarded = self._pop_staging(key, tag)
+            self._free_allocations([discarded.memory_obj])
+            if key not in self._objects and key not in self._staging:
+                self._report_staging_gone([key])
+            return L1Error.KEY_NOT_WRITABLE, None
+
+        write_locked = staged.write_lock.is_locked()
+        if (
+            not write_locked
+            and id(staged.memory_obj) not in self._allocation_pin_counts
+        ):
             logger.warning(
                 "L1Manager: %s on key %s (tag %r) whose write reservation "
                 "expired, potential inconsistent data might be written",
@@ -1200,7 +1507,8 @@ class BaseL1Manager(L1ManagerInterface):
             )
             return L1Error.KEY_IN_WRONG_STATE, None
 
-        staged.write_lock.unlock()
+        if write_locked:
+            staged.write_lock.unlock()
         return L1Error.SUCCESS, self._pop_staging(key, tag)
 
     def _reclaim_staging(self, key: ObjectKey, force: bool) -> int:
@@ -1234,7 +1542,7 @@ class BaseL1Manager(L1ManagerInterface):
                     tag,
                 )
             freed.append(self._pop_staging(key, tag).memory_obj)
-        self._memory_manager.free(freed)
+        self._free_allocations(freed)
         return len(freed)
 
     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
@@ -1267,7 +1575,7 @@ class BaseL1Manager(L1ManagerInterface):
         """Free ``objs`` and report ``keys`` as deleted to listeners and
         the event bus."""
         freed_meta = [self._object_meta(obj) for obj in objs]
-        self._memory_manager.free(objs)
+        self._free_allocations(objs)
 
         for listener in self._registered_listeners:
             listener.on_l1_keys_deleted_by_manager(keys)

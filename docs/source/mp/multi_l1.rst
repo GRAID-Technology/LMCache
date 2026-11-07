@@ -1,3 +1,5 @@
+.. _mp-local-hierarchy:
+
 Multiple L1 Managers
 ====================
 
@@ -113,15 +115,94 @@ Python callers can use ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
 ``GDSL1ManagerConfig`` and ``ShadowL1ManagerConfig``; their ``from_dict``
 methods implement the JSON schema.
 
+Opt-in RAM → GDS → P2P hierarchy (phase one)
+----------------------------------------------------------------
+
+The ordinary multi-L1 configuration above uses a write policy to choose one
+manager. Add ``--local-hierarchy`` to enable RAM-first placement with GDS
+fallback and local-first peer retrieval. Phase one requires **exactly two**
+``--l1-manager`` entries, **DRAM first and GDS second**, whose tags match the
+hierarchy JSON. Set ``--supported-transfer-mode lmcache_driven`` explicitly;
+``engine_driven`` and ``auto`` are rejected for this mode because their
+engine-driven transfer path cannot access GDS objects.
+
+Use the default engine (``--engine-type default``). CacheBlend, non-peer L2
+adapters, and serialization wrappers are not supported by this initial
+hierarchy implementation and fail explicitly at startup or adapter addition.
+
+For example, on each node, replace ``<NODE_IP>`` with its routable address:
+
+.. code-block:: bash
+
+   lmcache server --host 0.0.0.0 --port 5555 --http-port 8080 \
+       --supported-transfer-mode lmcache_driven --eviction-policy LRU \
+       --l1-manager '{"type":"DRAM","tag":"ram","size_gb":16,"use_lazy":false,"align_bytes":65536}' \
+       --l1-manager '{"type":"GDS","tag":"gds","size_gb":128,"path":"/mnt/nvme/lmcache","backend":"auto"}' \
+       --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":2,"demotion":false}' \
+       --coordinator-url http://10.0.0.1:9300 \
+       --coordinator-advertise-ip <NODE_IP> \
+       --p2p-advertise-url <NODE_IP>:8500
+
+Start the coordinator with ``lmcache coordinator --host 0.0.0.0 --port 9300``.
+See :doc:`p2p` for peer networking and engine connector setup. The coordinator
+and P2P flags can be omitted for a local RAM/GDS hierarchy without peers.
+
+``"backend":"auto"`` selects the platform's GDS backend. For uGDS, replace
+only the GDS manager entry with a raw device entry, for example:
+
+.. code-block:: bash
+
+   --l1-manager '{"type":"GDS","tag":"gds","size_gb":128,"path":"/dev/ugds_drv0","backend":"ugds"}'
+
+The uGDS device must be dedicated to this slab and at least as large as
+``size_gb``; it is not a filesystem directory. Backend libraries and driver
+requirements still apply; see :doc:`configuration` under *GDS L1 Tier*.
+
+The hierarchy JSON requires ``ram_tag``, ``gds_tag``, and
+``p2p_receive_reserve_gb``; ``demotion`` defaults to ``false``. The reserve is
+in GiB, is part of the configured RAM capacity, and must be smaller than that
+capacity. P2P requires a positive reserve; a hierarchy without P2P may use
+zero. In the example, ordinary writes can use 14 GiB of the 16 GiB RAM pool,
+leaving 2 GiB for peer receives. Physical allocations, including alignment,
+consume this budget.
+
+Writes try ordinary RAM first and then GDS when RAM cannot admit them. The
+placement transaction prevents simultaneous RAM/GDS copies of the same key.
+Retrieval selects local RAM, then local GDS, and asks peers only about keys
+missing locally. Peer reads serve and receive through registered RAM only:
+remote GDS objects are misses, and peers never recursively fetch from another
+peer to answer a lookup.
+
+Peer loads remain cached when ordinary RAM capacity is available. Loads that
+need the reserved capacity are temporary until their consumers finish; the
+reserve bounds all retained receive buffers, not merely one transfer batch.
+
+GDS operations validate completed byte counts before admitting stored data or
+reporting a successful read. Their request worker waits for the stream-terminal
+validation callback; this does not synchronize the entire GPU, but reduces
+enqueue pipelining for GDS operations. RAM-only response timing is unchanged.
+A failed terminal-event or callback enqueue quarantines the affected cache
+context and blocks further transfers or replacement until server recovery.
+
+A request that cannot fit can return a partial prefix or a miss instead of
+waiting for its whole batch to fit. A concurrent local arrival is used in
+place of an unnecessary peer copy when it is already readable.
+
+Phase one does **not** move existing RAM objects to GDS. RAM-to-GDS demotion
+is phase-two work; ``"demotion":true`` is rejected. GDS receives new writes
+that cannot be placed in ordinary RAM, while normal per-tier eviction still
+applies.
+
 Placement, affinity, and reads
 ------------------------------
 
 A write policy (``StorageManagerConfig.write_policy``, default ``default``;
 there is no CLI flag yet) picks one manager per key before any allocation.
-The default policy sends every key to the first manager in argument order. An ``OUT_OF_MEMORY`` from
-the selected manager is the key's result; nothing is retried on another
-manager. Allocation remains atomic within each batch. This does not add
-cross-L1 deduplication or migration.
+Without ``--local-hierarchy``, the default policy sends every key to the
+first manager in argument order. An ``OUT_OF_MEMORY`` from the selected
+manager is the key's result; nothing is retried on another manager. Allocation
+remains atomic within each batch. This ordinary mode does not add cross-L1
+deduplication or migration.
 
 Each L2 adapter stores from and reloads into one L1, chosen at startup:
 the first ``DRAM`` manager in argument order, or the first ``DEVDAX`` manager
@@ -176,11 +257,21 @@ A successful cuFile compatibility-mode transfer does not establish native
 GPUDirect DMA support; check the deployment's driver and filesystem.
 
 L1 topology is fixed at startup. The legacy single-region descriptor,
-shared-memory transfer channel, P2P registration, and Device-DAX hotplug API
-require a single compatible L1. Multi-L1 GPU serving uses the existing
-LMCache-driven IPC transfer path. Hybrid models additionally require their
+shared-memory transfer channel, and Device-DAX hotplug API require a single
+compatible L1. P2P instead requires exactly one registerable local DRAM L1;
+it can coexist with a local GDS manager. Multi-L1 GPU serving uses the
+existing LMCache-driven IPC transfer path. The opt-in hierarchy requires
+``--supported-transfer-mode lmcache_driven``. Hybrid models additionally require their
 engine's supported recurrent-state connector and matching block/chunk
 geometry; see :doc:`hybrid_models`.
+
+Direct Python consumers of a hierarchy prefetch must retain both
+``PrefetchResult.l1_owners`` and ``PrefetchResult.read_deadline``. Pass the
+deadline to ``read_prefetched_results`` / ``acquire_io_pins`` and
+``finish_read_prefetched``. It ties read access and cleanup to the original
+lookup lifetime; a delayed completion must not release another request's
+newer lease after the old TTL expires. Ordinary engine callers have this
+provenance recorded in their server-local session automatically.
 
 Storage profiles alone do not qualify an engine/model/TP combination. Validate
 external-cache hits after clearing engine-local prefix state, token outputs,

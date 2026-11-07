@@ -2,6 +2,7 @@
 """Mooncake Transfer Engine implementation of the transfer channel abstraction."""
 
 # Standard
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Union
 import os
 import threading
@@ -16,6 +17,7 @@ from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.transfer_channel.api import (
     TransferChannelAddress,
     TransferChannelTransferResult,
+    TransferChannelUncertainError,
 )
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.transfer_channel.abstract import (
@@ -89,6 +91,15 @@ HandshakeMsg = Union[InitReq, InitResp]
 ############################################################
 # Client
 ############################################################
+@dataclass
+class _MooncakeReadTask:
+    """One SDK batch per object, retained until every object's safe completion."""
+
+    batch_ids: list[int] = field(default_factory=list)
+    completed: list[bool] = field(default_factory=list)
+    uncertainty: str = ""
+
+
 class MooncakeTeTransferChannelClient(TransferChannelClient):
     def __init__(
         self,
@@ -101,8 +112,8 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         self._remote_buffer_ptr = remote_buffer_ptr
 
         self._task_counter = 0
-        # task_id -> (xfer_handle, remote_addresses)
-        self._tasks: dict[int, tuple] = {}
+        self._tasks: dict[int, _MooncakeReadTask] = {}
+        self._closing = False
         self._lock = threading.Lock()
 
     def submit_read(
@@ -141,67 +152,6 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         """
         return self._submit_transfer("WRITE", local_addresses, remote_addresses)
 
-    def query_status(self, task_id: int) -> TransferChannelTransferResult:
-        """Query the status of a previously submitted read or write.
-
-        Args:
-            task_id: The ID of the transfer task to query.
-
-        Returns:
-            A TransferChannelTransferResult indicating whether the transfer is
-            finished and which objects succeeded (if finished).
-
-        Raises:
-            KeyError: ``task_id`` is unknown or was already reported finished.
-            RuntimeError: The engine reported an unknown status code.
-        """
-        with self._lock:
-            if task_id not in self._tasks:
-                raise KeyError(f"Unknown transfer task id: {task_id}")
-            batch_id, remote_addresses = self._tasks[task_id]
-
-        status = self._ctx.mooncake_te_engine.transfer_check_status(batch_id)
-        if status == 0:
-            return TransferChannelTransferResult(finished=False, succeeded_mask=[])
-
-        with self._lock:
-            self._tasks.pop(task_id, None)
-        if status == 1:
-            return TransferChannelTransferResult(
-                finished=True, succeeded_mask=[True] * len(remote_addresses)
-            )
-        elif status == -1:
-            logger.error(
-                "Transfer failed %s batch_id %s",
-                self._remote_session_id,
-                batch_id,
-            )
-            return TransferChannelTransferResult(
-                finished=True, succeeded_mask=[False] * len(remote_addresses)
-            )
-        elif status == -2:
-            logger.error(
-                "Transfer timed out %s batch_id %s",
-                self._remote_session_id,
-                batch_id,
-            )
-            return TransferChannelTransferResult(
-                finished=True, succeeded_mask=[False] * len(remote_addresses)
-            )
-
-        raise RuntimeError(f"unexpected mooncake transfer engine status: {status}")
-
-    def close(self) -> None:
-        """
-        Close the transfer channel, releasing any pending tasks and the remote handle.
-
-        Note:
-            Mooncake Transfer Engine does not need anything when we close the client
-            because transfers do not create a remote handle that needs to be
-            released.
-        """
-        pass
-
     def _submit_transfer(
         self,
         operation: str,
@@ -230,39 +180,111 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         remote_ptrs = []
         data_lengths = []
         for a in zip(local_addresses, remote_addresses, strict=True):
+            if (
+                not a[0].is_valid()
+                or not a[1].is_valid()
+                or a[0].offset + a[0].size > self._ctx.l1_memory_desc.size
+            ):
+                raise ValueError(
+                    "Read addresses must fit valid registered memory ranges"
+                )
             local_ptrs.append(a[0].offset + self._ctx.l1_memory_desc.ptr)
             remote_ptrs.append(a[1].offset + self._remote_buffer_ptr)
             if a[0].size != a[1].size:
                 raise ValueError("local and remote sizes must match")
             data_lengths.append(a[0].size)
-        engine = self._ctx.mooncake_te_engine
-        submit = (
-            engine.batch_transfer_async_write
-            if operation == "WRITE"
-            else engine.batch_transfer_async_read
-        )
-        batch_id = submit(
-            self._remote_session_id,
-            local_ptrs,
-            remote_ptrs,
-            data_lengths,
-        )
-
-        if batch_id == 0 or batch_id == INVALID_BATCH_ID:
-            raise RuntimeError(
-                f"Failed to submit async {operation.lower()}. "
-                f"Peer {self._remote_session_id} is probably not running, "
-                "not reachable, or the remote metadata is invalid."
-            )
-
-        if batch_id < 0 or batch_id >= (1 << 63):
-            raise RuntimeError(f"Invalid batch ID returned: {batch_id}")
-
         with self._lock:
+            if self._closing:
+                raise RuntimeError("Transfer client is closing")
             task_id = self._task_counter
             self._task_counter += 1
-            self._tasks[task_id] = (batch_id, list(remote_addresses))
+            task = _MooncakeReadTask()
+            self._tasks[task_id] = task
+            # Mooncake 0.3.14 transfer_check_status checks only task zero.
+            # Separate SDK batches make each success apply to exactly one object.
+            for local_ptr, remote_ptr, length in zip(
+                local_ptrs, remote_ptrs, data_lengths, strict=True
+            ):
+                task.uncertainty = (
+                    "Mooncake submission did not establish a valid transfer"
+                )
+                try:
+                    engine = self._ctx.mooncake_te_engine
+                    submit = (
+                        engine.batch_transfer_async_write
+                        if operation == "WRITE"
+                        else engine.batch_transfer_async_read
+                    )
+                    batch_id = submit(
+                        self._remote_session_id, [local_ptr], [remote_ptr], [length]
+                    )
+                except (RuntimeError, OSError, ValueError) as error:
+                    raise TransferChannelUncertainError(task.uncertainty) from error
+                if batch_id <= 0 or batch_id >= (1 << 63):
+                    raise TransferChannelUncertainError(task.uncertainty)
+                task.batch_ids.append(batch_id)
+                task.completed.append(False)
+                task.uncertainty = ""
         return task_id
+
+    def query_status(self, task_id: int) -> TransferChannelTransferResult:
+        """Report completion only after every object's SDK batch succeeds.
+
+        Args:
+            task_id: Identifier returned by submit_read.
+
+        Returns:
+            Unfinished while an object is pending, otherwise all-success flags.
+
+        Raises:
+            KeyError: The task is unknown or already consumed.
+            TransferChannelUncertainError: SDK error/timeout cannot prove that
+                the physical buffers are no longer referenced. State is retained.
+        """
+        with self._lock:
+            task = self._tasks[task_id]
+            if task.uncertainty:
+                raise TransferChannelUncertainError(task.uncertainty)
+            for index, batch_id in enumerate(task.batch_ids):
+                if task.completed[index]:
+                    continue
+                task.uncertainty = (
+                    f"Mooncake batch {batch_id} has unknown physical completion"
+                )
+                try:
+                    status = self._ctx.mooncake_te_engine.transfer_check_status(
+                        batch_id
+                    )
+                except (RuntimeError, OSError, ValueError) as error:
+                    raise TransferChannelUncertainError(task.uncertainty) from error
+                if status == 0:
+                    task.uncertainty = ""
+                    continue
+                if status != 1:
+                    task.uncertainty = (
+                        f"Mooncake batch {batch_id} status {status} "
+                        "does not prove physical quiescence"
+                    )
+                    raise TransferChannelUncertainError(task.uncertainty)
+                task.completed[index] = True
+                task.uncertainty = ""
+            if not all(task.completed):
+                return TransferChannelTransferResult(finished=False)
+            self._tasks.pop(task_id)
+            return TransferChannelTransferResult(True, [True] * len(task.batch_ids))
+
+    def close(self) -> None:
+        """Refuse teardown while pending or uncertain reads may access buffers.
+
+        Raises:
+            TransferChannelUncertainError: Reads remain physically unresolved.
+        """
+        with self._lock:
+            self._closing = True
+            if self._tasks:
+                raise TransferChannelUncertainError(
+                    "Cannot close Mooncake client with pending or uncertain reads"
+                )
 
 
 ############################################################
@@ -420,6 +442,8 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         # (we dialed the peer) or reactively (the peer connected to our server).
         self._clients: dict[str, MooncakeTeTransferChannelClient] = {}
         self._lock = threading.Lock()
+        self._closing = False
+        self._closed = False
 
         # Exactly one server per context, bound eagerly at construction.
         self._server = MooncakeTeTransferChannelServer(
@@ -475,7 +499,7 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         size = self._l1_memory_desc.size
         out = []
         for offset, obj_size in lmcache_addresses:
-            if offset < 0 or offset + obj_size > size:
+            if offset < 0 or obj_size <= 0 or offset + obj_size > size:
                 raise ValueError(
                     f"Object [{offset:#x}, {offset + obj_size:#x}) is outside the "
                     f"registered L1 region [0x0, {size:#x})"
@@ -494,6 +518,8 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         peer_advertise_url: str,
     ) -> MooncakeTeTransferChannelClient:
         with self._lock:
+            if self._closing:
+                raise RuntimeError("Transfer context is closing")
             client = self._clients.get(peer_advertise_url)
             if client is not None:
                 logger.error("found client")
@@ -526,6 +552,9 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
             present, otherwise ``client``.
         """
         with self._lock:
+            if self._closing:
+                client.close()
+                raise RuntimeError("Transfer context is closing")
             existing = self._clients.get(key)
             if existing is None:
                 self._clients[key] = client
@@ -534,12 +563,7 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
                 return client
 
         logger.debug("Reusing existing transfer channel client for %s", key)
-        try:
-            client.close()
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "Error closing duplicate transfer channel client for %s", key
-            )
+        client.close()
         return existing
 
     def remove_transfer_channel_client(self, peer_advertise_url: str) -> None:
@@ -557,35 +581,41 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
                 ``get_transfer_channel_client``.
         """
         with self._lock:
-            client = self._clients.pop(peer_advertise_url, None)
-        if client is None:
-            return
-        try:
+            client = self._clients.get(peer_advertise_url)
+            if client is None:
+                return
             client.close()
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            logger.exception(
-                "Error closing transfer channel client for %s", peer_advertise_url
-            )
+            self._clients.pop(peer_advertise_url)
 
     ############################################################
     # Cleanup
     ############################################################
     def close(self) -> None:
+        """Close idle clients before deregistering the shared memory region.
+
+        Failed client teardown leaves the client registry and buffer registration
+        owned, allowing known-complete reads to drain and close to be retried.
+        New peer registrations are refused after teardown starts.
+
+        Raises:
+            TransferChannelUncertainError: A client may still access the buffer.
+            RuntimeError: Registered transport resources cannot be released.
+        """
         with self._lock:
+            if self._closed:
+                return
+            self._closing = True
+            for client in self._clients.values():
+                client.close()
             server = self._server
-            clients = list(self._clients.values())
-            self._clients.clear()
 
-        if server is not None:
-            server.close()
-        for client in clients:
-            client.close()
-
+        server.close()
         ret = self._mooncake_te_engine.unregister_memory(self._l1_memory_desc.ptr)
         if ret != 0:
-            logger.warning("Failed to unregister the Mooncake memory buffer")
-        else:
-            logger.info("Unregistered memory buffer.")
+            raise RuntimeError("Failed to unregister the Mooncake memory buffer")
+        with self._lock:
+            self._clients.clear()
+            self._closed = True
 
     ############################################################
     # Helper functions

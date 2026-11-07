@@ -13,6 +13,7 @@ from lmcache.v1.gpu_connector.gpu_ops import (
     lmcache_memcpy_async_h2d,
 )
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -24,7 +25,7 @@ class GpuDmaEngine:
         memory_objs: Sequence[MemoryObj],
         buffers: Sequence[torch.Tensor],
         direction: "lmcache_native.TransferDirection",
-    ) -> None:
+    ) -> list[TransferCompletion]:
         """Queue one host/GPU copy per object on the current stream.
 
         Args:
@@ -41,3 +42,4 @@ class GpuDmaEngine:
                 lmcache_memcpy_async_h2d(memory_obj, buffer)
             else:
                 lmcache_memcpy_async_d2h(buffer, memory_obj)
+        return []

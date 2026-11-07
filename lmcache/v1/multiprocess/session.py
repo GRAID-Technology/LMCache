@@ -50,6 +50,7 @@ class Session:
     lookup_ipc_key: Optional[IPCCacheServerKey] = None
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
+    _prefetch_read_deadline: float | None = field(default=None, repr=False)
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -208,9 +209,25 @@ class Session:
         hit_chunks: int,
         locked_gids: tuple[int, ...],
         l1_owners: dict[ObjectKey, int] | None = None,
+        read_deadline: float | None = None,
     ) -> None:
-        """Record the lock set acquired by the current lookup."""
+        """Record the lock set acquired by the current lookup.
+
+        Args:
+            hit_chunks: Absolute prefix length returned by this lookup.
+            locked_gids: Object groups whose read locks were retained.
+            l1_owners: Exact owner per key, or None for the legacy single L1.
+            read_deadline: Conservative monotonic expiration, computed from
+                prefetch submission time before any read acquisition. The
+                earliest deadline is retained across repeated request lookups.
+        """
         with self._lock:
+            if read_deadline is not None:
+                self._prefetch_read_deadline = (
+                    min(self._prefetch_read_deadline, read_deadline)
+                    if self._prefetch_read_deadline is not None
+                    else read_deadline
+                )
             self.prefetch_hit_chunks = hit_chunks
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
@@ -219,6 +236,16 @@ class Session:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()
+
+    def get_prefetch_read_deadline(self) -> float | None:
+        """Return the earliest original lookup deadline for this request.
+
+        The monotonic deadline is server-local and never crosses the wire.
+        It survives repeated lookups so cleanup cannot consume a newer lease
+        when abandoned lookup ranges remain on the request.
+        """
+        with self._lock:
+            return self._prefetch_read_deadline
 
 
 class SessionManager:

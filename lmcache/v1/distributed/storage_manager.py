@@ -7,6 +7,7 @@ Distributed multi-tier storage manager for MP mode
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from typing import Any, Iterator, Optional, cast
 import threading
 import time
@@ -38,17 +39,20 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError, strerror
 from lmcache.v1.distributed.internal_api import (
+    L1IOPin,
     L1ManagerInterface,
     L1OperationResult,
     L2AdapterListener,
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
+from lmcache.v1.distributed.l1_manager.placement import L1PlacementCoordinator
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     get_type_name_for_config,
 )
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import PeerL2AdapterConfigBase
 from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2DeviceOwner,
     L2ReconfigurableAdapter,
@@ -76,6 +80,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     resolve_l1_affinity,
 )
 from lmcache.v1.distributed.storage_controllers.write_policy import (
+    LocalHierarchyWritePolicy,
     create_write_policy,
 )
 from lmcache.v1.memory_allocators.devdax_memory_allocator import (
@@ -128,6 +133,39 @@ def _validate_write_targets(
         raise ValueError("The write policy must place every key exactly once")
 
 
+def _reserve_with_capacity_split(
+    manager: L1ManagerInterface,
+    keys: list[ObjectKey],
+    layout_desc: MemoryLayoutDesc,
+    is_temporary: bool = False,
+) -> dict[ObjectKey, L1OperationResult]:
+    """Reserve a batch, splitting only capacity failures to use remaining space.
+
+    Args:
+        manager: Target allocation owner.
+        keys: Distinct identities assigned to this tier.
+        layout_desc: Uniform object layout.
+        is_temporary: Release admitted objects after their final reader.
+
+    Returns:
+        Per-key outcomes; conflicts are never retried or moved.
+    """
+    outcomes = manager.reserve_write(
+        keys=keys,
+        is_temporary=[is_temporary] * len(keys),
+        layout_desc=layout_desc,
+        tag=_L1_WRITE_TAG,
+    )
+    failed = [key for key in keys if outcomes[key][0] == L1Error.OUT_OF_MEMORY]
+    if len(failed) > 1:
+        middle = len(failed) // 2
+        for group in (failed[:middle], failed[middle:]):
+            outcomes.update(
+                _reserve_with_capacity_split(manager, group, layout_desc, is_temporary)
+            )
+    return outcomes
+
+
 class StorageManager:
     def __init__(self, config: StorageManagerConfig) -> None:
         """Create the configured L1 managers and their affinity-bound L2 controllers.
@@ -154,7 +192,13 @@ class StorageManager:
             self._l1_managers_by_id = {m.l1_manager_id: m for m in self._l1_managers}
             self._l1_by_tag = {m.config.tag: m for m in self._l1_managers}
 
-            self._write_policy = create_write_policy(config.write_policy)
+            self._local_hierarchy = config.local_hierarchy
+            self._placement_coordinator = L1PlacementCoordinator(self._l1_managers)
+            self._write_policy = (
+                LocalHierarchyWritePolicy()
+                if config.local_hierarchy is not None
+                else create_write_policy(config.write_policy)
+            )
 
             # L1 Eviction:
             self._eviction_controllers = [
@@ -266,6 +310,9 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                placement_coordinator=(
+                    self._placement_coordinator if self.hierarchy_enabled else None
+                ),
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
@@ -312,16 +359,59 @@ class StorageManager:
         """
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
         _validate_write_targets(keys, targets, self._l1_managers_by_id)
+        fallbacks = self._write_policy.select_write_fallbacks(self._l1_managers)
+        for primary, alternatives in fallbacks.items():
+            if primary not in self._l1_managers_by_id or any(
+                owner not in self._l1_managers_by_id or owner == primary
+                for owner in alternatives
+            ):
+                raise ValueError("Write policy selected an invalid fallback owner")
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
-        for owner, group in targets.items():
-            reserve_result.update(
-                self._l1_managers_by_id[owner].reserve_write(
-                    keys=group,
-                    is_temporary=[is_temporary] * len(group),
-                    layout_desc=layout_desc,
-                    tag=_L1_WRITE_TAG,
+        with (
+            self._placement_coordinator.reservation_scope()
+            if self._local_hierarchy is not None
+            else nullcontext()
+        ):
+            existing = set[ObjectKey]()
+            if self._local_hierarchy is not None:
+                existing = self._placement_coordinator.contains_keys(keys)
+            for owner, group in targets.items():
+                if self._local_hierarchy is None and owner not in fallbacks:
+                    reserve_result.update(
+                        self._l1_managers_by_id[owner].reserve_write(
+                            keys=group,
+                            is_temporary=[is_temporary] * len(group),
+                            layout_desc=layout_desc,
+                            tag=_L1_WRITE_TAG,
+                        )
+                    )
+                    continue
+                pending = list(
+                    dict.fromkeys(key for key in group if key not in existing)
                 )
-            )
+                for key in group:
+                    if key in existing:
+                        reserve_result[key] = (L1Error.KEY_NOT_WRITABLE, None)
+                for candidate in [owner, *fallbacks.get(owner, [])]:
+                    if not pending:
+                        break
+                    outcomes = _reserve_with_capacity_split(
+                        self._l1_managers_by_id[candidate],
+                        pending,
+                        layout_desc,
+                        is_temporary,
+                    )
+                    reserve_result.update(outcomes)
+                    existing.update(
+                        key
+                        for key, outcome in outcomes.items()
+                        if outcome[0] == L1Error.SUCCESS
+                    )
+                    pending = [
+                        key
+                        for key in pending
+                        if outcomes[key][0] == L1Error.OUT_OF_MEMORY
+                    ]
 
         # Report in request order, whatever grouping the policy chose.
         result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
@@ -389,35 +479,12 @@ class StorageManager:
 
         # TODO: global key states update
 
-    def abort_write(
-        self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int]
-    ) -> None:
-        """Discard reserved objects whose store failed, once their copies drained.
-
-        Schedule it on the copies' stream so every device write into the
-        buffers has finished. A private L1 frees them before write-TTL expiry;
-        a shared Device-DAX L1 aborts its grants, which would otherwise block
-        every later writer of the keys.
-
-        Args:
-            keys: Keys reserved by :meth:`reserve_write`.
-            l1_owners: The L1 manager each key was reserved in, from
-                :func:`l1_owners_of`.
-
-        Raises:
-            ValueError: ``l1_owners`` omits a key or names an unregistered L1
-                manager.
-        """
-        for owner, group in self._group_by_owner(keys, l1_owners).items():
-            self._l1_managers_by_id[owner].finish_write_and_delete(
-                group, tag=_L1_WRITE_TAG
-            )
-
     @contextmanager
     def read_prefetched_results(
         self,
         keys: list[ObjectKey],
         l1_owners: dict[ObjectKey, int] | None = None,
+        read_deadline: float | None = None,
     ) -> Iterator[list[MemoryObj] | None]:
         """
         Read the memory objects from L1 storage that has been prefetched beforehand.
@@ -426,6 +493,11 @@ class StorageManager:
 
         Args:
             keys (list[ObjectKey]): List of object keys to reserve for reading.
+            l1_owners: Original owners returned by the prefetch result.
+            read_deadline: PrefetchResult.read_deadline, required for hierarchy.
+
+        Raises:
+            ValueError: Hierarchy reads omit their returned lookup deadline.
 
         Returns:
             Iterator[list[MemoryObj] | None]: An iterator yielding an optional list of
@@ -438,7 +510,15 @@ class StorageManager:
 
             If the caller raised exception during the processing of the yielded memory
             objects, this function will ensure that the read locks will be decreased.
+            Hierarchy reads hold physical allocation pins until context exit.
+            Callers must quiesce any asynchronous use before leaving the context.
         """
+        if self.hierarchy_enabled:
+            if read_deadline is None:
+                raise ValueError("Hierarchy reads require PrefetchResult.read_deadline")
+            if time.monotonic() >= read_deadline:
+                yield None
+                return
         # Manual TRACE_CALL emission for the context manager.  The
         # ``@enable_tracing`` decorator cannot wrap a ``@contextmanager``
         # generator function (it would publish the call to the wrapper
@@ -504,6 +584,17 @@ class StorageManager:
 
         successfully_yielded = False
 
+        context_pins: list[L1IOPin] = []
+        if self.hierarchy_enabled and all_good:
+            try:
+                context_pins = self.acquire_io_pins(
+                    dict(zip(good_keys, good_objs, strict=True)),
+                    read_deadline,
+                )
+            except RuntimeError:
+                # Missing generation ownership forbids keyed cleanup as well.
+                all_good = False
+                good_keys = []
         try:
             yield good_objs if all_good else None
             successfully_yielded = True
@@ -516,7 +607,7 @@ class StorageManager:
             # Decrease the read lock for all successfully read memory objects
             # if None is yielded or exception occurs during caller's processing
             if not all_good or not successfully_yielded:
-                self._finish_read_objects(good_keys, 1, l1_owners)
+                self._finish_read_objects(good_keys, 1, l1_owners, read_deadline)
                 self._event_bus.publish(
                     Event(
                         event_type=EventType.SM_READ_PREFETCHED_FINISHED,
@@ -526,6 +617,7 @@ class StorageManager:
                         },
                     )
                 )
+            self.release_io_pins(context_pins)
             if is_tracing_enabled():
                 publish_call_event(
                     "lmcache.v1.distributed.storage_manager."
@@ -539,6 +631,7 @@ class StorageManager:
         keys: list[ObjectKey],
         read_locks: int = 1,
         l1_owners: dict[ObjectKey, int] | None = None,
+        read_deadline: float | None = None,
     ) -> None:
         """Finish reading prefetched objects.
 
@@ -546,8 +639,18 @@ class StorageManager:
             keys: Object keys that have been read.
             read_locks: Read locks to release per key (the whole
                 reservation when releasing a lookup's locks).
+            l1_owners: Original owner per key, if several L1 managers exist.
+            read_deadline: PrefetchResult.read_deadline; required in hierarchy
+                mode. Expired original lookups skip mutation under manager locks.
+
+        Raises:
+            ValueError: Hierarchy cleanup omits the returned read_deadline.
         """
-        finish_result = self._finish_read_objects(keys, read_locks, l1_owners)
+        if self.hierarchy_enabled and read_deadline is None:
+            raise ValueError("Hierarchy cleanup requires PrefetchResult.read_deadline")
+        finish_result = self._finish_read_objects(
+            keys, read_locks, l1_owners, read_deadline
+        )
         successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
         failed_keys = [k for k, e in finish_result.items() if e != L1Error.SUCCESS]
         self._event_bus.publish(
@@ -580,6 +683,7 @@ class StorageManager:
             ``allowed_l2_memory_tags``) is served from L1 only, and its result
             is available as soon as this returns.
         """
+        submit_time = time.monotonic()
         prefetch_request_id = self._prefetch_controller.submit_prefetch_request(spec)
         logger.debug(
             "Prefetch request submitted: %d keys in %d groups "
@@ -596,7 +700,7 @@ class StorageManager:
             prefetch_request_id=prefetch_request_id,
             external_request_id=external_request_id,
             total_requested_keys=len(spec.key_groups) * spec.group_size,
-            submit_time=time.monotonic(),
+            submit_time=submit_time,
             sliding_windows=tuple(row.sliding_window_size for row in spec.key_groups),
         )
 
@@ -637,6 +741,17 @@ class StorageManager:
                 handle.external_request_id,
                 handle.prefetch_request_id,
             )
+        if self.hierarchy_enabled:
+            owners = set(result.l1_owners.values())
+            ttl = min(
+                (
+                    manager.config.read_ttl_seconds
+                    for manager in self._l1_managers
+                    if manager.l1_manager_id in owners
+                ),
+                default=0,
+            )
+            result = replace(result, read_deadline=handle.submit_time + ttl)
         return result
 
     def wait_prefetch_status(
@@ -743,6 +858,131 @@ class StorageManager:
             A new list of the L1 managers, first placement target first.
         """
         return list(self._l1_managers)
+
+    def acquire_io_pins(
+        self,
+        objects: Mapping[ObjectKey, MemoryObj],
+        read_deadline: float | None = None,
+    ) -> list[L1IOPin]:
+        """Pin an entire resident read batch before submitting physical I/O.
+
+        Args:
+            objects: Key/allocation pairs selected by the read operation.
+            read_deadline: Original lookup's monotonic deadline; required for
+                hierarchy reads to avoid attaching to a newer lookup lease.
+
+        Returns:
+            Allocation tokens to release only after physical I/O completion.
+
+        Raises:
+            RuntimeError: An allocation was removed or replaced; acquired pins
+                are rolled back and no I/O should be submitted.
+        """
+        if self.hierarchy_enabled and read_deadline is None:
+            raise RuntimeError(
+                "Hierarchy GPU reads require the original lookup deadline"
+            )
+        return self._acquire_io_pins(objects, None, read_deadline)
+
+    def acquire_write_io_pins(
+        self,
+        objects: Mapping[ObjectKey, MemoryObj],
+    ) -> list[L1IOPin]:
+        """Pin engine-store staging allocations before submitting physical I/O.
+
+        Args:
+            objects: Key/allocation pairs returned by reserve_write.
+
+        Returns:
+            Allocation tokens to release after completion or quiesced abort.
+
+        Raises:
+            RuntimeError: Any allocation no longer matches its reservation.
+        """
+        return self._acquire_io_pins(objects, _L1_WRITE_TAG)
+
+    def finish_read_with_io_pins(self, pins: list[L1IOPin]) -> None:
+        """Complete each matching resident read epoch before releasing its pin.
+
+        Args:
+            pins: Resident read tokens captured before GPU submission. Newer
+                read acquisitions are never decremented by older completions.
+        """
+        for pin in pins:
+            self._l1_managers_by_id[pin.owner_id].finish_read_with_io_pin(pin)
+
+    def release_io_pins(self, pins: list[L1IOPin]) -> None:
+        """Release physical I/O tokens through their original manager owners.
+
+        Args:
+            pins: Tokens from acquire_io_pins or acquire_write_io_pins.
+        """
+        for pin in pins:
+            self._l1_managers_by_id[pin.owner_id].release_io_pin(pin)
+
+    def abort_write(
+        self,
+        objects: Mapping[ObjectKey, MemoryObj] | list[ObjectKey],
+        l1_owners: dict[ObjectKey, int] | None = None,
+    ) -> None:
+        """Discard matching engine-store generations that have no pending I/O.
+
+        Args:
+            objects: Original reservations, each verified before discard, or
+                keys paired with explicit owners for the legacy completion API.
+            l1_owners: Owners for a list of keys. The caller must ensure physical
+                copies have drained before discarding these reservations.
+
+        Raises:
+            ValueError: A key list omits owners or a reservation mapping supplies
+                owners; an owner is invalid.
+        """
+        if isinstance(objects, list):
+            if l1_owners is None:
+                raise ValueError("Key-based abort_write requires original L1 owners")
+            for owner_id, keys in self._group_by_owner(objects, l1_owners).items():
+                self._l1_managers_by_id[owner_id].finish_write_and_delete(
+                    keys, tag=_L1_WRITE_TAG
+                )
+            return
+        if l1_owners is not None:
+            raise ValueError("Object-based abort_write does not accept L1 owners")
+        for key, obj in objects.items():
+            owner = obj.get_l1_manager()
+            if owner is None or owner not in self._l1_managers_by_id:
+                continue
+            manager = self._l1_managers_by_id[owner]
+            pin = manager.acquire_io_pin(key, tag=_L1_WRITE_TAG, memory_obj=obj)
+            if pin is not None:
+                try:
+                    manager.finish_write_and_delete([key], tag=_L1_WRITE_TAG)
+                finally:
+                    manager.release_io_pin(pin)
+
+    def abort_write_by_owner(self, l1_owners: Mapping[ObjectKey, int]) -> None:
+        """Discard pinned engine-store allocations after physical I/O drains.
+
+        The caller must still hold allocation pins for every key, preventing
+        generation replacement through completion.
+
+        Args:
+            l1_owners: Original owner per reserved key, never re-routed.
+        """
+        for owner, keys in self._group_by_owner(list(l1_owners), l1_owners).items():
+            self._l1_managers_by_id[owner].finish_write_and_delete(
+                keys,
+                tag=_L1_WRITE_TAG,
+            )
+
+    @property
+    def placement_coordinator(self) -> L1PlacementCoordinator:
+        """Return the local tiers' short placement transaction coordinator."""
+        return self._placement_coordinator
+
+    @property
+    def hierarchy_enabled(self) -> bool:
+        """Return whether RAM-first/GDS-second local placement is enabled."""
+        return self._local_hierarchy is not None
 
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
         """Return the one L1 manager with the given memory tags.
@@ -1426,7 +1666,9 @@ class StorageManager:
             completion: Groups produced by prepare_read_completion.
 
         Raises:
-            ValueError: An owner is not registered.
+            ValueError: An owner is not registered, or hierarchy mode requires
+                deadline/token-aware completion. Hierarchy GPU callers use
+                finish_read_with_io_pins instead of this legacy owner/key API.
         """
         if any(owner not in self._l1_managers_by_id for owner, _ in completion):
             raise ValueError("Read completion requires a registered L1 owner")
@@ -1436,6 +1678,33 @@ class StorageManager:
             return
         for owner, keys in completion:
             self.finish_read_prefetched(keys, l1_owners=dict.fromkeys(keys, owner))
+
+    def _acquire_io_pins(
+        self,
+        objects: Mapping[ObjectKey, MemoryObj],
+        tag: str | None,
+        read_deadline: float | None = None,
+    ) -> list[L1IOPin]:
+        """Pin matching generations, rolling back the batch on any failure."""
+        pins: list[L1IOPin] = []
+        try:
+            for key, obj in objects.items():
+                owner = obj.get_l1_manager()
+                if owner is None or owner not in self._l1_managers_by_id:
+                    raise RuntimeError("I/O allocation has no registered L1 owner")
+                manager = self._l1_managers_by_id[owner]
+                pin = (
+                    manager.acquire_read_io_pin(key, obj, read_deadline)
+                    if tag is None
+                    else manager.acquire_io_pin(key, tag=tag, memory_obj=obj)
+                )
+                if pin is None:
+                    raise RuntimeError("I/O allocation was removed or replaced")
+                pins.append(pin)
+        except RuntimeError:
+            self.release_io_pins(pins)
+            raise
+        return pins
 
     def _group_by_owner(
         self, keys: list[ObjectKey], owners: Mapping[ObjectKey, int]
@@ -1528,14 +1797,26 @@ class StorageManager:
         return results
 
     def _finish_read_objects(
-        self, keys: list[ObjectKey], count: int, owners: dict[ObjectKey, int] | None
+        self,
+        keys: list[ObjectKey],
+        count: int,
+        owners: dict[ObjectKey, int] | None,
+        read_deadline: float | None = None,
     ) -> dict[ObjectKey, L1Error]:
         """Release ``count`` read locks per key on the L1 that holds it."""
         results: dict[ObjectKey, L1Error] = {key: L1Error.KEY_NOT_EXIST for key in keys}
         for owner, group in self._read_groups(keys, owners).items():
-            results.update(
-                self._l1_managers_by_id[owner].finish_read(group, read_locks=count)
-            )
+            manager = self._l1_managers_by_id[owner]
+            if read_deadline is None:
+                results.update(manager.finish_read(group, read_locks=count))
+            else:
+                results.update(
+                    manager.finish_read(
+                        group,
+                        read_locks=count,
+                        read_deadline=read_deadline,
+                    )
+                )
         return results
 
     def _devdax_l1(self) -> DevDaxL1Manager:
@@ -1600,6 +1881,25 @@ class StorageManager:
         Raises:
             ValueError: If no L1 has the memory tags the adapter wants.
         """
+        if self._local_hierarchy is not None:
+            if not isinstance(config, PeerL2AdapterConfigBase):
+                raise ValueError(
+                    "Local hierarchy supports only peer L2 adapters in phase one"
+                )
+            if config.serde_config is not None:
+                raise ValueError(
+                    "Local hierarchy peer transfers do not support serialization"
+                )
+            if self._local_hierarchy.p2p_receive_reserve_gb <= 0:
+                raise ValueError(
+                    "Local hierarchy peer transfers require a positive receive reserve"
+                )
+            if (
+                resolve_l1_affinity(config, self._l1_by_tag)
+                != self._local_hierarchy.ram_tag
+            ):
+                raise ValueError("Local hierarchy peer transfers must target RAM")
+            config.use_io_pins = True
         manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1

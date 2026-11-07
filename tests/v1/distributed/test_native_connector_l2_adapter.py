@@ -1227,7 +1227,7 @@ class TestFSNativeL2AdapterConfig:
                 os.close(self.write_fd)
 
         fake_module = ModuleType("lmcache.lmcache_fs")
-        fake_module.LMCacheFSClient = _FakeFSClient
+        fake_module.__dict__["LMCacheFSClient"] = _FakeFSClient
         monkeypatch.setitem(sys.modules, "lmcache.lmcache_fs", fake_module)
 
         config = FSNativeL2AdapterConfig.from_dict(

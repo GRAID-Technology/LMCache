@@ -83,3 +83,22 @@ class TestMisc:
 
     def test_close_does_not_raise(self):
         GDSL1MemoryManager(_config(1 << 20)).close()
+
+
+def test_multicomponent_layout_keeps_logical_bytes_separate_from_padding() -> None:
+    """Slab alignment must not alter the bytes transferred or shape metadata."""
+    layout = MemoryLayoutDesc(
+        shapes=[torch.Size([3, 5]), torch.Size([7])],
+        dtypes=[torch.float32, torch.int16],
+    )
+    manager = GDSL1MemoryManager(_config(8192))
+    err, objects = manager.allocate(layout, 1)
+    assert err == L1Error.SUCCESS
+    obj = objects[0]
+    assert obj.get_shapes() == layout.shapes
+    assert obj.get_dtypes() == layout.dtypes
+    assert obj.get_size() == 74
+    assert obj.get_physical_size() == 4096
+    assert manager.get_memory_usage() == (4096, 8192)
+    manager.free(objects)
+    assert manager.get_memory_usage() == (0, 8192)

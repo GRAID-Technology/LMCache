@@ -19,8 +19,9 @@ peer is not involved in completing a transfer. Who may write where is decided
 above this layer (a P2P store first obtains a write reservation for the remote
 region from the peer's cache server).
 
-The abstraction is transport-agnostic; the only implementation today is
-[`nixl`](#nixl-implementation) (RDMA/UCX via the NIXL bindings).
+The abstraction is transport-agnostic. Implementations include
+[`nixl`](#nixl-implementation) (RDMA/UCX via NIXL) and `mooncake_te`
+(Mooncake Transfer Engine, including TCP).
 
 ## Architecture Overview
 
@@ -63,7 +64,7 @@ which is the normal entry point for application code.
 All names below are exported from
 `lmcache.v1.distributed.transfer_channel` (`__init__.py`).
 
-### Data types (`api.py`)
+### Data types (`lmcache.v1.common.transfer_channel.api`)
 
 | Type | Fields | Notes |
 |---|---|---|
@@ -138,6 +139,39 @@ Without `region`, calls use L1. One read targets one region, and a
 region's size must be a multiple of the L1 alignment. Only `nixl` supports
 extra regions, and only for reads: `submit_write` always sends from L1.
 
+## Physical completion and uncertain failures
+
+Callers may release source and destination I/O pins only after every physical
+read or write is known to have finished. `TransferChannelUncertainError` retains the
+client's task records and SDK handles. Prefetch treats this as an uncertain
+transfer and quarantines its source lease and destination allocation. Closing
+or removing such a client raises before deregistering memory or discarding the
+client registry. Failed context close keeps the context available for a retry;
+it refuses new peer registrations once teardown starts.
+
+Mooncake submits one SDK batch per object and aggregates their success flags.
+Its 0.3.14 Python `transfer_check_status` implementation queries task zero only,
+so one multi-object SDK batch cannot prove completion of all objects. Completed
+object batches are not polled again because that SDK call frees their handles.
+An SDK error, timeout, or submission exception leaves the whole transfer uncertain,
+including any earlier objects submitted before an exception.
+
+The official [Mooncake 0.3.14 binding](https://github.com/kvcache-ai/Mooncake/blob/e1ea5d31bb5e46ff2df9f90e7c2fbaf52fcdee8c/mooncake-integration/transfer_engine/transfer_engine_py.cpp#L1374-L1391)
+returns timeout after a status query and ignores the return from freeing the
+batch. Its [transport implementation](https://github.com/kvcache-ai/Mooncake/blob/e1ea5d31bb5e46ff2df9f90e7c2fbaf52fcdee8c/mooncake-transfer-engine/src/multi_transport.cpp#L125-L195)
+can defer cleanup while transport work still owns buffers; a wall-clock slice
+timeout does not cancel that work. Thus `-1` and `-2` are not accepted as a
+physical completion barrier.
+
+NIXL releases handles only after `DONE`. `ERR`, unexpected status, and SDK
+exceptions preserve ownership and raise uncertainty. The supported
+[NIXL 1.3.0 UCX backend](https://github.com/ai-dynamo/nixl/blob/5949ccf9f55ad60f6d7f79c28200bde152cbb203/src/plugins/ucx/ucx_backend.cpp#L115-L173)
+and [1.5.2 backend](https://github.com/ai-dynamo/nixl/blob/e72c52c78478d2e1ca9e9c57b872114e113ad767/src/plugins/ucx/ucx_backend.cpp#L126-L186)
+can report an error while other requests remain pending. Handle release calls
+cancellation and request-free operations without establishing a general buffer
+quiescence barrier. Error-path availability is deliberately sacrificed until a
+backend-specific drain is proven; process recovery may be required.
+
 ## How a read flows
 
 1. **Register.** Each peer builds a context, which registers its whole L1 buffer
@@ -155,7 +189,8 @@ extra regions, and only for reads: `submit_write` always sends from L1.
 4. **Submit + poll.** `submit_read(local, remote)` returns a task id; the caller
    polls `query_status(task_id)` until `is_finished()`. The result's
    `succeeded_mask` holds a per-object success flag aligned with the submitted
-   addresses (all `True` on success, all `False` on error).
+   addresses. A finished result proves that physical buffer access has stopped;
+   an SDK error alone does not establish that condition.
 
 > **Alignment contract.** Object offsets must be aligned to the registered
 > `align_bytes`, and the reader and the peer must use the **same** `align_bytes`,

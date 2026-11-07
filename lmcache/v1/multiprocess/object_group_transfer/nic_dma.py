@@ -14,6 +14,7 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -25,7 +26,7 @@ class NicDmaEngine:
         memory_objs: Sequence[MemoryObj],
         buffers: Sequence[torch.Tensor],
         direction: "lmcache_native.TransferDirection",
-    ) -> None:
+    ) -> list[TransferCompletion]:
         """Reject the transfer: objects a peer owns cannot be staged yet.
 
         Args:

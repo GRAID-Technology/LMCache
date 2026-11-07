@@ -25,6 +25,7 @@ from lmcache.v1.multiprocess.object_group_transfer.staged import (
     run_staged_loop,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -39,7 +40,7 @@ def transfer_kv_per_object_group(
     *,
     transfer_key: str,
     block_ids_host: Sequence[Sequence[int]] = (),
-) -> None:
+) -> list[TransferCompletion]:
     """Transfer one object group's chunks, each by the engine its L1 object
     selects. Runs are issued in chunk order on the context's stream.
 
@@ -66,6 +67,7 @@ def transfer_kv_per_object_group(
         ValueError: If a None entry is found on retrieve.
         NotImplementedError: If an object is owned by a peer.
     """
+    receipts: list[TransferCompletion] = []
     for engine, start, end in split_into_runs(memory_objs):
         chunk_range = (start, end)
         is_host_memory = engine is TransferEngine.GPU_DMA
@@ -98,14 +100,17 @@ def transfer_kv_per_object_group(
                 chunk_range=chunk_range,
             )
         else:
-            run_staged_loop(
-                cache_context,
-                block_ids_gpu,
-                memory_objs,
-                object_group_id,
-                batch_size,
-                skip_first_n_tokens,
-                direction,
-                engine=engine,
-                chunk_range=chunk_range,
+            receipts.extend(
+                run_staged_loop(
+                    cache_context,
+                    block_ids_gpu,
+                    memory_objs,
+                    object_group_id,
+                    batch_size,
+                    skip_first_n_tokens,
+                    direction,
+                    engine=engine,
+                    chunk_range=chunk_range,
+                )
             )
+    return receipts

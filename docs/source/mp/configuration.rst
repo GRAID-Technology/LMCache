@@ -146,6 +146,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
        so workers of either device type can connect without manual
        configuration.
        Choices: ``lmcache_driven``, ``engine_driven``, ``auto``.
+       The opt-in ``--local-hierarchy`` requires ``lmcache_driven``;
+       ``engine_driven`` and ``auto`` are rejected in phase one.
    * - ``--isolated-ipc`` / ``--no-isolated-ipc``
      - ``false``
      - Assume engine workers and this server run in containers that share
@@ -343,7 +345,10 @@ These flags configure peer-to-peer KV cache sharing between MP servers
 (see :doc:`p2p`). They are registered by ``add_p2p_args()`` on the
 ``lmcache server`` parser. P2P is enabled when ``--p2p-advertise-url``
 is set, which additionally requires a coordinator URL via
-``--coordinator-url`` (or ``LMCACHE_COORDINATOR_URL``).
+``--coordinator-url`` (or ``LMCACHE_COORDINATOR_URL``). Exactly one
+registerable local DRAM L1 is required; RAM+GDS can coexist, while pure
+GDS cannot serve peer reads. See :doc:`multi_l1` for the opt-in hierarchy
+and :doc:`p2p` for pinned-peer compatibility and transfer lifetime.
 
 .. list-table::
    :header-rows: 1
@@ -371,7 +376,8 @@ is set, which additionally requires a coordinator URL via
      - Seconds before a peer lookup result counts as a miss.
    * - ``--p2p-load-timeout``
      - ``30.0``
-     - Seconds before a peer load counts as a failure.
+     - Peer load deadline. Failure is returned after the physical read
+       drains; timeout alone cannot prove DMA is terminal or free its buffers.
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.
@@ -402,6 +408,24 @@ GDS managers. See :doc:`multi_l1` for the schema, placement order,
 automatic L2 affinity, and per-manager reporting. The flags below remain the legacy
 single-L1 interface. For placing L1 on CXL-attached memory see
 *Device-DAX / CXL L1* below.
+
+
+``--local-hierarchy '<JSON>'`` enables phase-one RAM-first allocation with
+GDS fallback. It requires exactly two ``--l1-manager`` entries in DRAM then
+GDS order and ``--supported-transfer-mode lmcache_driven``. For example:
+
+.. code-block:: bash
+
+   --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":2,"demotion":false}'
+
+The named tags must match those managers. The receive reserve is measured
+in GiB within the RAM capacity, must be smaller than that capacity, and must
+be positive when P2P is enabled. Ordinary writes preserve this capacity;
+peer loads use ordinary RAM for retained objects or reserved RAM for
+temporary objects held until their consumers finish. Requests can return a
+partial prefix or a miss when receive capacity is exhausted. Demotion is
+phase-two work: ``"demotion":true`` is rejected. See :doc:`multi_l1` for a
+complete server command and uGDS device example.
 
 .. list-table::
    :header-rows: 1
@@ -561,7 +585,9 @@ Opt-in. Setting ``--gds-l1-path`` switches the L1 medium from pinned DRAM to
 an NVMe slab file accessed via GPUDirect Storage DMA. The CPU pinned-DRAM tier
 is then disabled, and ``--l1-size-gb`` sizes the slab. Disable byte-array L2
 adapters when this is on (the GDS tier exposes no L1 memory buffer for them to
-register).
+register). To keep RAM alongside GDS, use separate ``DRAM`` and ``GDS``
+``--l1-manager`` entries instead of the legacy switch;
+:doc:`multi_l1` documents the opt-in RAM → GDS → P2P hierarchy.
 
 The DMA path is selected automatically by platform: **cuFile**
 (``libcufile.so``) on NVIDIA and **hipFile** (``libhipfile.so``,

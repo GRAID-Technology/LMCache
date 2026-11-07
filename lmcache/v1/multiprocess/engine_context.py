@@ -60,6 +60,8 @@ def finish_lookup_read(
     key: IPCCacheServerKey,
     obj_keys: list[ObjectKey],
     l1_owners: dict[ObjectKey, int] | None = None,
+    *,
+    read_deadline: float | None = None,
 ) -> None:
     """Release a lookup's read locks on ``obj_keys``, each object group the
     count its prefetch reserved (:meth:`ShardReplicationDesc.num_kv_readers`).
@@ -69,6 +71,7 @@ def finish_lookup_read(
         key: The lookup's IPC key, naming the registration.
         obj_keys: The object keys to release.
         l1_owners: The L1 manager that holds each key, when known.
+        read_deadline: Original lookup deadline for hierarchy reads.
     """
     desc = ctx.layout_desc_registry.find_shard_replication_desc(
         key.model_name, key.world_size
@@ -79,9 +82,17 @@ def finish_lookup_read(
             desc.num_kv_readers(obj_key.object_group_id), []
         ).append(obj_key)
     for read_locks, group_keys in by_read_locks.items():
-        ctx.storage_manager.finish_read_prefetched(
-            group_keys, read_locks=read_locks, l1_owners=l1_owners
-        )
+        if read_deadline is None:
+            ctx.storage_manager.finish_read_prefetched(
+                group_keys, read_locks=read_locks, l1_owners=l1_owners
+            )
+        else:
+            ctx.storage_manager.finish_read_prefetched(
+                group_keys,
+                read_locks=read_locks,
+                l1_owners=l1_owners,
+                read_deadline=read_deadline,
+            )
 
 
 class LayoutDescRegistry:
@@ -554,6 +565,18 @@ class MPCacheServerContext:
         if session is None:
             raise ValueError("Multi-L1 retrieve requires a live prefetch session")
         return session.get_prefetch_owners()
+
+    def get_read_deadline(self, request_id: str) -> float | None:
+        """Return the request's original server-local lookup deadline.
+
+        Args:
+            request_id: Request whose lookup acquired read access.
+
+        Returns:
+            A conservative monotonic deadline, or None without a lookup result.
+        """
+        session = self._session_manager.get(request_id)
+        return session.get_prefetch_read_deadline() if session is not None else None
 
     @property
     def token_hasher(self) -> TokenHasher:

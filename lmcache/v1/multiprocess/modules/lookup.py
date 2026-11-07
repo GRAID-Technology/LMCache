@@ -603,8 +603,17 @@ class LookupModule(DiscoverableModule):
         if not obj_keys:
             return
 
+        deadline = session.get_prefetch_read_deadline()
+        if self._ctx.storage_manager.hierarchy_enabled is True and (
+            deadline is None or time.monotonic() >= deadline
+        ):
+            return
         finish_lookup_read(
-            self._ctx, key, obj_keys, self._ctx.get_read_owners(key.request_id)
+            self._ctx,
+            key,
+            obj_keys,
+            self._ctx.get_read_owners(key.request_id),
+            read_deadline=deadline,
         )
 
     @request_handler(HandlerType.BLOCKING)
@@ -790,18 +799,36 @@ class LookupModule(DiscoverableModule):
         # The unfull chunk's owners join the full chunks', so a retrieve and
         # free_lookup_locks release it on the L1 that holds its locks.
         session = self._ctx.session_manager.get_or_create(job.request_id)
-        unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
+        (
+            unfull_chunk_boundary,
+            unfull_chunk_probes,
+            unfull_chunk_owners,
+            tail_deadline,
+        ) = (
             self._lock_unfull_chunk(
                 job.unfull_chunk_lookup_key, found_count, job.attn_desc, session
             )
             if job.unfull_chunk_lookup_key is not None
-            else (0, 0, {})
+            else (0, 0, {}, None)
         )
-        session.record_prefetch_result(
-            found_count,
-            tuple(range(job.attn_desc.num_object_groups)),
-            {**result.l1_owners, **unfull_chunk_owners},
+        l1_owners = {**result.l1_owners, **unfull_chunk_owners}
+        read_deadline = min(
+            (d for d in (result.read_deadline, tail_deadline) if d is not None),
+            default=None,
         )
+        if read_deadline is None:
+            session.record_prefetch_result(
+                found_count,
+                tuple(range(job.attn_desc.num_object_groups)),
+                l1_owners,
+            )
+        else:
+            session.record_prefetch_result(
+                found_count,
+                tuple(range(job.attn_desc.num_object_groups)),
+                l1_owners,
+                read_deadline=read_deadline,
+            )
 
         chunk_size = job.chunk_size
         covered_tokens = job.engine_covered_chunks * chunk_size
@@ -849,7 +876,7 @@ class LookupModule(DiscoverableModule):
         hit_chunks: int,
         attn_desc: AttnWindowDesc,
         session: Session,
-    ) -> tuple[int, int, dict[ObjectKey, int]]:
+    ) -> tuple[int, int, dict[ObjectKey, int], float | None]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
         This is the lookup's second stage: it runs once the full-chunk hit is
@@ -868,7 +895,7 @@ class LookupModule(DiscoverableModule):
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
             locked), the number of boundaries checked, and the L1 owner of
-            each locked key.
+            each locked key, followed by the retained read deadline.
 
         Note:
             Each candidate is tried with its own L1-only prefetch, longest
@@ -896,7 +923,7 @@ class LookupModule(DiscoverableModule):
         # A connector that does not load unfull chunks sends an aligned end
         # and no grid, so it has no candidate.
         if not candidate_boundaries:
-            return 0, 0, {}
+            return 0, 0, {}, None
         group_layout_descs = (
             self._ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs(
                 key.model_name, key.world_size
@@ -904,7 +931,7 @@ class LookupModule(DiscoverableModule):
         )
         # The model may have unregistered since the lookup was submitted.
         if not group_layout_descs:
-            return 0, 0, {}
+            return 0, 0, {}, None
         object_group_ids = list(range(attn_desc.num_object_groups))
         shard_replication_desc = (
             self._ctx.layout_desc_registry.find_shard_replication_desc(
@@ -935,8 +962,8 @@ class LookupModule(DiscoverableModule):
                 result.hit_cells, [row.sliding_window_size for row in key_groups]
             )
             if hit:
-                return boundary, num_checked, result.l1_owners
-        return 0, len(candidate_boundaries), {}
+                return boundary, num_checked, result.l1_owners, result.read_deadline
+        return 0, len(candidate_boundaries), {}, None
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""

@@ -21,6 +21,7 @@ from lmcache.v1.memory_management import (
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -64,7 +65,7 @@ class DMAEngine(Protocol):
         memory_objs: Sequence[MemoryObj],
         buffers: Sequence[torch.Tensor],
         direction: "lmcache_native.TransferDirection",
-    ) -> None:
+    ) -> list[TransferCompletion]:
         """Move objects to or from their staging regions.
 
         Args:
@@ -87,7 +88,7 @@ def stage(
     memory_objs: Sequence[MemoryObj],
     buffers: Sequence[torch.Tensor],
     direction: "lmcache_native.TransferDirection",
-) -> None:
+) -> list[TransferCompletion]:
     """Move objects to or from their staging regions with ``engine``.
 
     On return the copies are queued on the stream ahead of anything queued
@@ -103,7 +104,7 @@ def stage(
         ValueError: If a host-memory object and its region differ in size.
         NotImplementedError: If an object is owned by a peer.
     """
-    _ENGINES[engine].stage(memory_objs, buffers, direction)
+    return _ENGINES[engine].stage(memory_objs, buffers, direction)
 
 
 def split_into_runs(

@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+import errno
 import os
 import tempfile
 
@@ -23,14 +24,20 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.distributed.api import MemoryLayoutDesc
-from lmcache.v1.distributed.config import GdsL1Config
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.config import (
+    GdsL1Config,
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+)
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l1_manager import DramL1Manager, GdsL1Manager
 from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
-from lmcache.v1.gpu_connector import gds_context
+from lmcache.v1.gpu_connector import gds_context, gpu_ops
 from lmcache.v1.gpu_connector._gds_backends import create_backend
-from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend
+from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, Submission
 from lmcache.v1.gpu_connector.gds_context import (
+    GDSCompletion,
     GDSContext,
     SlabDirection,
     get_gds_context,
@@ -389,16 +396,60 @@ def test_ugds_context_roundtrip():
         expected = (torch.arange(chunk_bytes, dtype=torch.int64) % 251).to(torch.uint8)
         buffer.copy_(expected.cuda())
         torch_dev.synchronize()
-        ctx.transfer_async(objects[0], buffer, SlabDirection.WRITE)
+        write_completion = ctx.transfer_async(objects[0], buffer, SlabDirection.WRITE)
         torch_dev.synchronize()
+        write_completion.validate()
 
         buffer.zero_()
         torch_dev.synchronize()
-        ctx.transfer_async(objects[0], buffer, SlabDirection.READ)
+        read_completion = ctx.transfer_async(objects[0], buffer, SlabDirection.READ)
         torch_dev.synchronize()
+        read_completion.validate()
 
         assert torch.equal(buffer.cpu(), expected)
         ctx.deregister_gpu_buffer(buffer)
+    finally:
+        ctx.close()
+
+
+@requires_ugds
+def test_ugds_rejects_unaligned_logical_length_in_completion() -> None:
+    """Surface uGDS's namespace-block alignment error after stream completion.
+
+    uGDS requires file offsets and transfer lengths to be multiples of the
+    namespace logical block size. Registered GPU buffer offsets must be
+    controller-page aligned. The allocation's physical extent is page-rounded,
+    while this test intentionally issues a one-byte logical transfer.
+    """
+    cfg = GdsL1Config(
+        file_location=_ugds_device(),
+        size_in_bytes=64 << 20,
+        backend="ugds",
+    )
+    ctx = GDSContext()
+    ctx.initialize(cfg)
+    try:
+        buffer = torch.empty(64 << 10, dtype=torch.uint8, device="cuda")
+        ctx.register_gpu_buffer(buffer)
+        manager = GDSL1MemoryManager(cfg)
+        error, objects = manager.allocate(
+            MemoryLayoutDesc(
+                shapes=[torch.Size([1])],
+                dtypes=[torch.uint8],
+            ),
+            1,
+        )
+        assert error == L1Error.SUCCESS
+        assert objects[0].get_size() == 1
+        assert isinstance(objects[0], GDSMemoryObject)
+
+        completion = ctx.transfer_async(objects[0], buffer, SlabDirection.WRITE)
+        torch_dev.synchronize()
+        with pytest.raises(
+            OSError,
+            match=rf"completed -{errno.EINVAL} bytes; expected 1",
+        ):
+            completion.validate()
     finally:
         ctx.close()
 
@@ -567,3 +618,78 @@ def test_l1_context_routes_by_owner_and_limits_process_slabs(monkeypatch, backen
         gds_context.get_l1_gds_context(owner)
     gds_context.initialize_l1_gds_context(owner + 1, config)
     gds_context.close_l1_gds_context(owner + 1)
+
+
+@requires_ugds
+def test_mixed_ram_ugds_gpu_dispatch_roundtrip() -> None:
+    """Alternate RAM and uGDS objects through shared GPU-copy dispatch."""
+    layout = MemoryLayoutDesc(
+        shapes=[torch.Size([1024]), torch.Size([2048])],
+        dtypes=[torch.float32, torch.int16],
+    )
+    ram = DramL1Manager(
+        L1ManagerConfig(
+            L1MemoryManagerConfig(32768, False, shm_name=""),
+            tag="ram",
+        )
+    )
+    disk = GdsL1Manager(
+        L1ManagerConfig(
+            L1MemoryManagerConfig(0, False),
+            tag="disk",
+            gds_l1_config=GdsL1Config(_ugds_device(), 64 << 20, backend="ugds"),
+        )
+    )
+    gpu = torch.empty(8192, dtype=torch.uint8, device=torch_device_type)
+    context = gds_context.get_l1_gds_context(disk.l1_manager_id)
+    context.register_gpu_buffer(gpu)
+    try:
+        for index, manager in enumerate([ram, disk, ram, disk]):
+            key = ObjectKey(ObjectKey.IntHash2Bytes(index), "mixed-gpu", 0)
+            error, obj = manager.reserve_write([key], [False], layout)[key]
+            assert error == L1Error.SUCCESS
+            assert obj is not None
+            assert obj.get_shapes() == layout.shapes
+            assert obj.get_dtypes() == layout.dtypes
+            pin = manager.acquire_io_pin(key, tag="", memory_obj=obj)
+            assert pin is not None
+            try:
+                gpu.fill_(index + 1)
+                write_completion = gpu_ops.lmcache_memcpy_async_d2h(gpu, obj)
+                torch_dev.synchronize()
+                if manager is disk:
+                    assert write_completion is not None
+                    write_completion.validate()
+                else:
+                    assert write_completion is None
+                assert manager.finish_write([key])[key] == L1Error.SUCCESS
+                gpu.zero_()
+                read_completion = gpu_ops.lmcache_memcpy_async_h2d(obj, gpu)
+                torch_dev.synchronize()
+                if manager is disk:
+                    assert read_completion is not None
+                    read_completion.validate()
+                else:
+                    assert read_completion is None
+                assert bool(torch.all(gpu == index + 1))
+            finally:
+                torch_dev.synchronize()
+                manager.release_io_pin(pin)
+    finally:
+        context.deregister_gpu_buffer(gpu)
+        disk.close()
+        ram.close()
+
+
+@pytest.mark.parametrize("actual", [-5, 0, 4095])
+def test_completion_rejects_error_or_short_region(actual: int) -> None:
+    """Every region must report its exact requested byte count."""
+    first = Submission(4096, 0, 0)
+    second = Submission(4096, 4096, 4096)
+    first.result.value = 4096
+    second.result.value = actual
+    receipt = GDSCompletion(((first, 4096), (second, 4096)))
+    with pytest.raises(OSError, match=f"completed {actual} bytes; expected 4096"):
+        receipt.validate()
+    second.result.value = 4096
+    receipt.validate()

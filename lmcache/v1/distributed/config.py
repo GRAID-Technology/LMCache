@@ -435,6 +435,9 @@ class L1ManagerConfig:
     tag: str = "_default"
     """Unique L1 name used for reporting."""
 
+    peer_receive_reserve_bytes: int = 0
+    """Bytes within the RAM pool withheld from ordinary allocations."""
+
     eviction: "EvictionConfig | None" = None
     """Per-L1 eviction settings; None inherits StorageManagerConfig defaults."""
 
@@ -738,6 +741,63 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
 
 
 @dataclass
+class LocalHierarchyConfig:
+    """Opt-in RAM-first placement referencing exactly two existing L1 tags."""
+
+    ram_tag: str
+    gds_tag: str
+    p2p_receive_reserve_gb: float
+    demotion: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.ram_tag, str)
+            or not self.ram_tag.strip()
+            or not isinstance(self.gds_tag, str)
+            or not self.gds_tag.strip()
+            or self.ram_tag == self.gds_tag
+        ):
+            raise ValueError("Hierarchy RAM/GDS tags must be nonempty distinct strings")
+        reserve = self.p2p_receive_reserve_gb
+        if (
+            isinstance(reserve, bool)
+            or not isinstance(reserve, (int, float))
+            or not math.isfinite(reserve)
+            or reserve < 0
+        ):
+            raise ValueError("Peer receive reserve must be a finite nonnegative number")
+        if not isinstance(self.demotion, bool):
+            raise ValueError("Hierarchy demotion must be a boolean")
+        if self.demotion:
+            raise ValueError("Local hierarchy demotion is not supported in phase one")
+
+    @classmethod
+    def from_dict(cls, values: object) -> "LocalHierarchyConfig":
+        """Validate the local hierarchy JSON object.
+
+        Args:
+            values: Decoded JSON with RAM/GDS tags, receive reserve and demotion.
+
+        Returns:
+            Validated phase-one hierarchy settings.
+
+        Raises:
+            ValueError: Fields are missing, unknown or have invalid types/values.
+        """
+        required = {"ram_tag", "gds_tag", "p2p_receive_reserve_gb"}
+        if not isinstance(values, dict):
+            raise ValueError("--local-hierarchy requires a JSON object")
+        if not required <= values.keys() or values.keys() - required - {"demotion"}:
+            raise ValueError("--local-hierarchy has missing or unknown fields")
+        return cls(
+            ram_tag=values["ram_tag"],
+            gds_tag=values["gds_tag"],
+            p2p_receive_reserve_gb=values["p2p_receive_reserve_gb"],
+            demotion=values.get("demotion", False),
+        )
+
+
+@dataclass
 class StorageManagerConfig:
     """
     The configuration for the distributed storage manager.
@@ -759,6 +819,9 @@ class StorageManagerConfig:
 
     prefetch_policy: str = "default"
     """ The L2 prefetch policy name. """
+
+    local_hierarchy: LocalHierarchyConfig | None = None
+    """Optional RAM-first/GDS-second placement and receive reserve."""
 
     write_policy: str = "default"
     """ The L1 write-placement policy name. """
@@ -797,6 +860,28 @@ class StorageManagerConfig:
                 "prefetch_inflight_watermark must be in (0, 1], got "
                 f"{self.prefetch_inflight_watermark}"
             )
+        if self.local_hierarchy is not None:
+            hierarchy = self.local_hierarchy
+            if hierarchy.demotion is not False:
+                raise ValueError(
+                    "Local hierarchy demotion is not supported in phase one"
+                )
+            if len(self.l1_manager_configs) != 2:
+                raise ValueError(
+                    "Local hierarchy requires exactly one RAM and one GDS L1"
+                )
+            ram, gds = self.l1_manager_configs
+            if (
+                ram.tag != hierarchy.ram_tag
+                or gds.tag != hierarchy.gds_tag
+                or l1_medium_name(ram) != "dram"
+                or l1_medium_name(gds) != "gds"
+            ):
+                raise ValueError("Local hierarchy must reference RAM then GDS L1 tags")
+            reserve_gb = hierarchy.p2p_receive_reserve_gb
+            if not 0 <= reserve_gb < get_configured_capacity_bytes(ram) / 1024**3:
+                raise ValueError("Peer receive reserve must fit within the RAM pool")
+            ram.peer_receive_reserve_bytes = int(reserve_gb * 1024**3)
         validate_storage_manager_config(self)
         if self.prefetch_policy == "retain":
             logger.warning(
@@ -936,6 +1021,11 @@ def add_storage_manager_args(
             "fields. Owned L1s require size_gb; SHADOW requires segment and "
             "must follow an owned L1. Repeat for multiple L1s."
         ),
+    )
+    parser.add_argument(
+        "--local-hierarchy",
+        metavar="JSON",
+        help="RAM/GDS tags, p2p_receive_reserve_gb and demotion=false",
     )
     # L1 Memory Manager Config
     memory_group = parser.add_argument_group(
@@ -1243,12 +1333,19 @@ def parse_args_to_config(
             l1_manager_config=l1_configs[0],
             eviction_config=eviction,
             l1_manager_configs=l1_configs,
+            local_hierarchy=(
+                LocalHierarchyConfig.from_dict(json.loads(args.local_hierarchy))
+                if getattr(args, "local_hierarchy", None)
+                else None
+            ),
             l2_adapter_config=parse_args_to_l2_adapters_config(args),
             store_policy=args.l2_store_policy,
             prefetch_policy=args.l2_prefetch_policy,
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         )
+    if getattr(args, "local_hierarchy", None):
+        raise ValueError("--local-hierarchy requires --l1-manager tags")
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
             "Legacy L1 configuration requires --l1-size-gb and --eviction-policy"

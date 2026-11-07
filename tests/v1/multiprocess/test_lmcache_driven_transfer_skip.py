@@ -12,12 +12,20 @@
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, call
+import threading
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.utils import EngineType
+from lmcache.v1.distributed.api import L1BackendType, MemoryLayoutDesc
+from lmcache.v1.gpu_connector.gds_backends.base import Submission
+from lmcache.v1.gpu_connector.gds_context import GDSCompletion
 from lmcache.v1.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObjMetadata
+from lmcache.v1.mp_observability.event import Event as ObservedEvent
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
@@ -130,13 +138,37 @@ def _staging_context(
 # ------------------------------------------------------------------ #
 
 
+def _register_test_context(
+    monkeypatch: pytest.MonkeyPatch,
+    module: LMCacheDrivenTransferModule,
+    cache_context: object,
+    backend: object,
+) -> mod.ContextEntry:
+    """Register a fake platform through the public registration/lifecycle API."""
+    monkeypatch.setattr(
+        mod, "create_cache_context", lambda *args, **kwargs: cache_context
+    )
+    monkeypatch.setattr(mod, "get_event_ipc_backend", lambda device: backend)
+    monkeypatch.setattr(
+        mod,
+        "get_layout_desc",
+        lambda *args, **kwargs: MemoryLayoutDesc(
+            shapes=[torch.Size([1])],
+            dtypes=[torch.float32],
+        ),
+    )
+    monkeypatch.setattr(mod, "get_unfull_chunk_layout_desc", mod.get_layout_desc)
+    module.register_kv_cache(1, [], "m", 1, EngineType.MOCK, {}, [])
+    entry = module.get_and_touch_context_entry(1)
+    assert entry is not None
+    return entry
+
+
 def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     """Build an LMCacheDrivenTransferModule with its collaborators mocked, and
     return (module, read_calls, transfer_calls) capturing what retrieve reads
     and transfers per object group."""
     num_object_groups = len(num_chunks_in_sw)
-
-    module = LMCacheDrivenTransferModule.__new__(LMCacheDrivenTransferModule)
 
     kvlgm = SimpleNamespace(
         num_object_groups=num_object_groups,
@@ -152,16 +184,12 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     cache_context.max_batch_size = 8
 
     event_backend = MagicMock()
-    entry = SimpleNamespace(
-        cache_context=cache_context, model_name="m", event_backend=event_backend
-    )
-    module.get_and_touch_context_entry = MagicMock(return_value=entry)
-
     # Object keys: one distinct key per (group, chunk).
     obj_keys = [
         [f"g{g}c{c}" for c in range(num_chunks)] for g in range(num_object_groups)
     ]
     ctx = MagicMock()
+    ctx.storage_manager.hierarchy_enabled = False
     ctx.get_read_owners.return_value = None
     ctx.chunk_size = 256
     ctx.null_block_id = 0
@@ -176,7 +204,10 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
         ]
 
     ctx.storage_manager.unsafe_read = MagicMock(side_effect=fake_read)
-    module._ctx = ctx
+    dispatcher = MagicMock()
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", lambda: dispatcher)
+    module = LMCacheDrivenTransferModule(ctx)
+    _register_test_context(monkeypatch, module, cache_context, event_backend)
 
     transfer_calls: list[tuple[int, list]] = []
 
@@ -192,6 +223,7 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
         block_ids_host=(),
     ):
         transfer_calls.append((object_group_id, list(memory_objs)))
+        return []
 
     cache_context.transfer_object_group.side_effect = fake_transfer
     monkeypatch.setattr(mod, "downsample_and_stage_block_ids", lambda cc, b: b)
@@ -623,3 +655,500 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
 def _no_unfull(chunk_size: int) -> bool:
     """``has_unfull_chunk`` of a key double that addresses full chunks only."""
     return False
+
+
+def test_hierarchy_partial_gpu_copy_holds_pins_until_terminal_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A submission failure does not release allocations before stream drain."""
+    fixture_module, reads, _ = _make_module(monkeypatch, 1, [-1])
+    storage = fixture_module.context.storage_manager
+    storage.hierarchy_enabled = True
+    storage.acquire_io_pins.return_value = [mod.L1IOPin(10, 1)]
+    completion = [(10, ["g0c0"])]
+    storage.prepare_read_completion.return_value = completion
+    handlers = {}
+    dispatcher = MagicMock()
+    dispatcher.register.side_effect = lambda name, handler, **kw: handlers.update(
+        {name: handler}
+    )
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", lambda: dispatcher)
+    module = LMCacheDrivenTransferModule(fixture_module.context)
+    fixture_entry = fixture_module.get_and_touch_context_entry(1)
+    assert fixture_entry is not None and fixture_entry.event_backend is not None
+    _register_test_context(
+        monkeypatch,
+        module,
+        fixture_entry.cache_context,
+        fixture_entry.event_backend,
+    )
+    entry = module.get_and_touch_context_entry(1)
+    assert entry is not None
+    cache_context = entry.cache_context
+    failing_transfer = MagicMock(side_effect=RuntimeError("partially submitted"))
+    monkeypatch.setattr(cache_context, "transfer_object_group", failing_transfer)
+    pending = []
+    monkeypatch.setattr(
+        mod,
+        "submit_callback_to_stream",
+        lambda stream, kind, payload: pending.append((kind, payload)),
+    )
+    _, ok = module.retrieve(
+        SimpleNamespace(
+            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+        ),
+        1,
+        [[1, 2]],
+        b"producer",
+    )
+    assert not ok
+    assert reads == [["g0c0"]]
+    storage.acquire_io_pins.assert_called_once()
+    storage.release_io_pins.assert_not_called()
+    storage.finish_read_by_owner.assert_not_called()
+    for kind, payload in pending:
+        if kind == "finish_pinned_read":
+            handlers[kind](payload)
+    storage.finish_read_with_io_pins.assert_called_once_with([mod.L1IOPin(10, 1)])
+    storage.release_io_pins.assert_called_once_with([mod.L1IOPin(10, 1)])
+
+
+@pytest.mark.parametrize("hierarchy", [True, False], ids=["hierarchy", "pure-gds"])
+@pytest.mark.parametrize("method", ["store", "retrieve"])
+@pytest.mark.parametrize("bytes_done", [-5, 7, 8])
+def test_deferred_gds_result_controls_rpc_commit_and_end_event(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    bytes_done: int,
+    hierarchy: bool,
+) -> None:
+    """The RPC waits for completed byte counts; short/error I/O never succeeds."""
+    if method == "store":
+        fixture_module, cache_context, _, _ = _make_checkpoint_module(monkeypatch)
+        key = SimpleNamespace(
+            request_id="req", worker_id=1, has_unfull_chunk=_no_unfull
+        )
+        block_ids = [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]]
+    else:
+        fixture_module, _, _ = _make_module(monkeypatch, 1, [-1])
+        entry = fixture_module.get_and_touch_context_entry(1)
+        assert entry is not None
+        cache_context = entry.cache_context
+        key = SimpleNamespace(
+            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+        )
+        block_ids = [[1, 2]]
+    storage = cast(MagicMock, fixture_module.context.storage_manager)
+    storage.hierarchy_enabled = hierarchy
+    if not hierarchy:
+        storage.l1_managers.return_value = [
+            SimpleNamespace(backend_type=L1BackendType.GDS)
+        ]
+
+        def gds_object() -> GDSMemoryObject:
+            obj = GDSMemoryObject(
+                MemoryObjMetadata(
+                    shape=torch.Size([8]),
+                    dtype=torch.uint8,
+                    address=0,
+                    phy_size=4096,
+                    ref_count=0,
+                )
+            )
+            obj.set_l1_manager(10)
+            return obj
+
+        storage.reserve_write.side_effect = lambda keys, layout: {
+            key: gds_object() for key in keys
+        }
+        storage.unsafe_read.side_effect = lambda keys, **kwargs: (
+            keys,
+            [gds_object() for key in keys],
+        )
+    storage.acquire_io_pins.return_value = [mod.L1IOPin(10, 1)]
+    storage.acquire_write_io_pins.return_value = [mod.L1IOPin(10, 1)]
+    submission = Submission(8, 0, 0)
+    receipt = GDSCompletion(((submission, 8),))
+    monkeypatch.setattr(
+        cache_context,
+        "transfer_object_group",
+        MagicMock(return_value=[receipt]),
+    )
+    handlers = {}
+    dispatcher = MagicMock()
+    dispatcher.register.side_effect = lambda name, handler, **kw: handlers.update(
+        {name: handler}
+    )
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", lambda: dispatcher)
+    monkeypatch.setattr(mod, "Event", ObservedEvent)
+    module = LMCacheDrivenTransferModule(fixture_module.context)
+    fixture_entry = fixture_module.get_and_touch_context_entry(1)
+    assert fixture_entry is not None and fixture_entry.event_backend is not None
+    _register_test_context(
+        monkeypatch,
+        module,
+        fixture_entry.cache_context,
+        fixture_entry.event_backend,
+    )
+    ready = threading.Event()
+    pending = []
+
+    def enqueue(stream: object, kind: str, payload: object) -> None:
+        if kind in ("finish_pinned_store", "finish_pinned_read"):
+            pending.append((kind, payload))
+            ready.set()
+
+    monkeypatch.setattr(mod, "submit_callback_to_stream", enqueue)
+    results = []
+    failures = []
+
+    def invoke() -> None:
+        try:
+            results.append(getattr(module, method)(key, 1, block_ids, b"producer"))
+        except Exception as exc:
+            failures.append(exc)
+
+    thread = threading.Thread(target=invoke, daemon=True)
+    thread.start()
+    assert ready.wait(2)
+    assert thread.is_alive()
+    assert results == []
+    with pytest.raises(RuntimeError, match="Pending GPU I/O completions"):
+        module.close()
+    dispatcher.stop.assert_not_called()
+    storage.finish_write.assert_not_called()
+    storage.release_io_pins.assert_not_called()
+    submission.result.value = bytes_done
+    for kind, payload in pending:
+        handlers[kind](payload)
+    thread.join(2)
+    assert not thread.is_alive()
+    assert failures == []
+    assert results[0][1] == (bytes_done == 8)
+    if method == "store":
+        assert storage.finish_write.call_count == int(bytes_done == 8)
+        assert storage.abort_write_by_owner.call_count == int(bytes_done != 8)
+    event = cast(MagicMock, module.context.event_bus.publish).call_args.args[0]
+    assert event.metadata["io_succeeded"] == (bytes_done == 8)
+    if bytes_done != 8:
+        assert event.metadata["num_tokens"] == 0
+        assert event.metadata["total_bytes"] == 0
+    storage.release_io_pins.assert_called_once()
+    module.close()
+    dispatcher.stop.assert_called_once()
+
+
+@pytest.mark.parametrize("failure_stage", ["callback", "event"])
+@pytest.mark.parametrize("method", ["store", "retrieve"])
+def test_callback_enqueue_failure_quarantines_context_before_more_pins(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    failure_stage: str,
+) -> None:
+    """Repeated RPCs cannot grow quarantined receipts or physical pin counts."""
+    if method == "store":
+        module, cache_context, _, _ = _make_checkpoint_module(monkeypatch)
+        key = SimpleNamespace(
+            request_id="req", worker_id=1, has_unfull_chunk=_no_unfull
+        )
+        block_ids = [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]]
+    else:
+        module, _, _ = _make_module(monkeypatch, 1, [-1])
+        context_entry = module.get_and_touch_context_entry(1)
+        assert context_entry is not None
+        cache_context = context_entry.cache_context
+        key = SimpleNamespace(
+            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+        )
+        block_ids = [[1, 2]]
+    storage = cast(MagicMock, module.context.storage_manager)
+    storage.hierarchy_enabled = True
+    storage.acquire_io_pins.return_value = [mod.L1IOPin(10, 1)]
+    storage.acquire_write_io_pins.return_value = [mod.L1IOPin(10, 1)]
+    receipt = GDSCompletion(((Submission(8, 0, 0), 8),))
+    monkeypatch.setattr(
+        cache_context,
+        "transfer_object_group",
+        MagicMock(return_value=[receipt]),
+    )
+
+    def reject_terminal(stream: object, kind: str, payload: object) -> None:
+        if kind in ("finish_pinned_store", "finish_pinned_read"):
+            raise RuntimeError("callback enqueue rejected")
+
+    monkeypatch.setattr(mod, "submit_callback_to_stream", reject_terminal)
+    if failure_stage == "event":
+        context_entry = module.get_and_touch_context_entry(1)
+        assert context_entry is not None and context_entry.event_backend is not None
+        monkeypatch.setattr(
+            context_entry.event_backend,
+            "record_event",
+            MagicMock(
+                side_effect=RuntimeError("terminal event rejected"),
+            ),
+        )
+    with pytest.raises(RuntimeError, match="rejected"):
+        getattr(module, method)(key, 1, block_ids, b"producer")
+    before = (
+        storage.acquire_io_pins.call_count + storage.acquire_write_io_pins.call_count
+    )
+    assert before > 0
+    for _ in range(2):
+        assert getattr(module, method)(key, 1, block_ids, b"producer") == (b"", False)
+    after = (
+        storage.acquire_io_pins.call_count + storage.acquire_write_io_pins.call_count
+    )
+    assert after == before
+    storage.release_io_pins.assert_not_called()
+    assert module.report_status()["pending_io_completions"] == int(
+        failure_stage == "callback"
+    )
+    context_entry = module.get_and_touch_context_entry(1)
+    assert context_entry is not None
+    assert context_entry.io_quarantine_reason
+
+
+def test_ram_pinned_callback_keeps_dispatcher_alive_until_close_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RAM RPC replies keep their timing while shutdown awaits physical release."""
+    fixture_module, _, _ = _make_module(monkeypatch, 1, [-1])
+    storage = cast(MagicMock, fixture_module.context.storage_manager)
+    storage.hierarchy_enabled = True
+    storage.acquire_io_pins.return_value = [mod.L1IOPin(10, 1)]
+    handlers = {}
+    dispatcher = MagicMock()
+    dispatcher.register.side_effect = lambda name, handler, **kw: handlers.update(
+        {name: handler}
+    )
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", lambda: dispatcher)
+    module = LMCacheDrivenTransferModule(fixture_module.context)
+    fixture_entry = fixture_module.get_and_touch_context_entry(1)
+    assert fixture_entry is not None and fixture_entry.event_backend is not None
+    _register_test_context(
+        monkeypatch,
+        module,
+        fixture_entry.cache_context,
+        fixture_entry.event_backend,
+    )
+    pending = []
+    monkeypatch.setattr(
+        mod,
+        "submit_callback_to_stream",
+        lambda stream, kind, payload: pending.append((kind, payload)),
+    )
+    _, ok = module.retrieve(
+        SimpleNamespace(
+            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+        ),
+        1,
+        [[1, 2]],
+        b"producer",
+    )
+    assert ok
+    assert module.report_status()["pending_io_completions"] == 1
+    with pytest.raises(RuntimeError, match="Pending GPU I/O completions"):
+        module.close()
+    dispatcher.stop.assert_not_called()
+    storage.release_io_pins.assert_not_called()
+    for kind, payload in pending:
+        if kind == "finish_pinned_read":
+            handlers[kind](payload)
+    assert module.report_status()["pending_io_completions"] == 0
+    module.close()
+    dispatcher.stop.assert_called_once()
+    storage.release_io_pins.assert_called_once()
+
+
+@pytest.mark.parametrize("method", ["store", "retrieve"])
+def test_nonhierarchy_ram_first_group_and_gds_later_group_keep_all_owners(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+) -> None:
+    """Topology selects pins before RAM work, so later GDS cannot omit owners."""
+    fixture_module, cache_context, _, _ = _make_checkpoint_module(monkeypatch)
+    storage = cast(MagicMock, fixture_module.context.storage_manager)
+    storage.hierarchy_enabled = False
+    storage.l1_managers.return_value = [
+        SimpleNamespace(backend_type=L1BackendType.DRAM),
+        SimpleNamespace(backend_type=L1BackendType.GDS),
+    ]
+    owners = {"g0c0": 10, "g0c1": 10, "g1c1": 20}
+    storage.reserve_write.side_effect = lambda keys, layout: {
+        key: MagicMock(
+            get_size=MagicMock(return_value=8),
+            get_l1_manager=MagicMock(return_value=owners[key]),
+        )
+        for key in keys
+    }
+    storage.unsafe_read.side_effect = lambda keys, **kwargs: (
+        keys,
+        [
+            MagicMock(
+                get_size=MagicMock(return_value=8),
+                get_l1_manager=MagicMock(return_value=owners[key]),
+            )
+            for key in keys
+        ],
+    )
+    storage.acquire_write_io_pins.side_effect = lambda objects: [
+        mod.L1IOPin(owners[key], index) for index, key in enumerate(objects)
+    ]
+    storage.acquire_io_pins.side_effect = lambda objects, **kwargs: [
+        mod.L1IOPin(owners[key], index) for index, key in enumerate(objects)
+    ]
+    submission = Submission(8, 0, 0)
+    submission.result.value = 8
+    receipt = GDSCompletion(((submission, 8),))
+
+    def copy_group(*args: object, **kwargs: object) -> list[mod.TransferCompletion]:
+        group = kwargs["object_group_id"]
+        if method == "store":
+            assert storage.acquire_write_io_pins.call_count == group + 1
+        else:
+            storage.acquire_io_pins.assert_called_once()
+            assert set(storage.acquire_io_pins.call_args.args[0]) == set(owners)
+        return [] if group == 0 else [receipt]
+
+    monkeypatch.setattr(cache_context, "transfer_object_group", copy_group)
+    handlers = {}
+    dispatcher = MagicMock()
+    dispatcher.register.side_effect = lambda name, handler, **kw: handlers.update(
+        {name: handler}
+    )
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", lambda: dispatcher)
+    monkeypatch.setattr(mod, "Event", ObservedEvent)
+    module = LMCacheDrivenTransferModule(fixture_module.context)
+    fixture_entry = fixture_module.get_and_touch_context_entry(1)
+    assert fixture_entry is not None
+    _register_test_context(
+        monkeypatch, module, cache_context, fixture_entry.event_backend
+    )
+    ready = threading.Event()
+    pending = []
+
+    def enqueue(stream: object, kind: str, payload: object) -> None:
+        if kind in ("finish_pinned_store", "finish_pinned_read"):
+            pending.append((kind, payload))
+            ready.set()
+
+    monkeypatch.setattr(mod, "submit_callback_to_stream", enqueue)
+    results = []
+    thread = threading.Thread(
+        target=lambda: results.append(
+            getattr(module, method)(
+                SimpleNamespace(
+                    request_id="req",
+                    worker_id=1,
+                    cache_salt="salt",
+                    has_unfull_chunk=_no_unfull,
+                ),
+                1,
+                [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+                b"producer",
+            )
+        ),
+        daemon=True,
+    )
+    thread.start()
+    assert ready.wait(2)
+    for kind, payload in pending:
+        handlers[kind](payload)
+    thread.join(2)
+    assert not thread.is_alive()
+    assert results[0][1]
+    if method == "store":
+        assert storage.finish_write.call_args.args[1] == owners
+    else:
+        pins = storage.finish_read_with_io_pins.call_args.args[0]
+        assert [pin.owner_id for pin in pins] == [10, 10, 20]
+    module.close()
+
+
+def test_context_lifecycle_is_borrowed_before_enqueue_and_through_terminal_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lifecycle operations cannot remove active or terminal-cleanup contexts."""
+    module, _, _ = _make_module(monkeypatch, 1, [-1])
+    storage = cast(MagicMock, module.context.storage_manager)
+    storage.hierarchy_enabled = True
+    storage.acquire_io_pins.return_value = [mod.L1IOPin(10, 1)]
+    entry = module.get_and_touch_context_entry(1)
+    assert entry is not None
+    entered = threading.Event()
+    release_submission = threading.Event()
+
+    def copy_group(*args: object, **kwargs: object) -> list[mod.TransferCompletion]:
+        entered.set()
+        assert release_submission.wait(2)
+        return []
+
+    monkeypatch.setattr(entry.cache_context, "transfer_object_group", copy_group)
+    pending = []
+    monkeypatch.setattr(
+        mod,
+        "submit_callback_to_stream",
+        lambda stream, kind, payload: pending.append((kind, payload)),
+    )
+    results = []
+    thread = threading.Thread(
+        target=lambda: results.append(
+            module.retrieve(
+                SimpleNamespace(
+                    request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+                ),
+                1,
+                [[1, 2]],
+                b"producer",
+            )
+        ),
+        daemon=True,
+    )
+    thread.start()
+    assert entered.wait(2)
+
+    def reject_lifecycle() -> None:
+        assert module.reap_stale_instances(-1, -1) == []
+        with pytest.raises(RuntimeError, match="must drain"):
+            module.unregister_kv_cache(1)
+        with pytest.raises(RuntimeError, match="must drain"):
+            module.register_kv_cache(1, [], "m", 1, EngineType.MOCK, {}, [])
+        with pytest.raises(RuntimeError, match="must drain"):
+            module.close()
+
+    status = module.report_status()["cache_context_meta"]["1"]
+    assert status["active_operations"] == 1 and status["pending_callbacks"] == 0
+    reject_lifecycle()
+    release_submission.set()
+    thread.join(2)
+    assert not thread.is_alive() and results[0][1]
+    status = module.report_status()["cache_context_meta"]["1"]
+    assert status["active_operations"] == 0 and status["pending_callbacks"] == 1
+    reject_lifecycle()
+    cleanup_started = threading.Event()
+    finish_cleanup = threading.Event()
+
+    def cleanup(pins: object) -> None:
+        cleanup_started.set()
+        assert finish_cleanup.wait(2)
+
+    storage.finish_read_with_io_pins.side_effect = cleanup
+    dispatcher = cast(MagicMock, mod.DeviceHostFuncDispatcher())
+    handlers = {
+        call.args[0]: call.args[1] for call in dispatcher.register.call_args_list
+    }
+    callbacks = [item for item in pending if item[0] == "finish_pinned_read"]
+    callback_thread = threading.Thread(
+        target=lambda: handlers[callbacks[0][0]](callbacks[0][1]), daemon=True
+    )
+    callback_thread.start()
+    assert cleanup_started.wait(2)
+    assert module.report_status()["pending_io_completions"] == 0
+    assert module.report_status()["cache_context_meta"]["1"]["pending_callbacks"] == 1
+    reject_lifecycle()
+    finish_cleanup.set()
+    callback_thread.join(2)
+    assert not callback_thread.is_alive()
+    module.unregister_kv_cache(1)
+    assert module.tracked_instance_count() == 0
+    module.close()

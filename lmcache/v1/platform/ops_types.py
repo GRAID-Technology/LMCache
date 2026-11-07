@@ -13,12 +13,21 @@ from __future__ import annotations
 
 # Standard
 from enum import IntEnum
+from typing import Protocol
 
 # First Party
 import lmcache.lmcache_native as _native
 
 PageBufferShapeDesc = _native.PageBufferShapeDesc
 KernelGroupSpec = _native.KernelGroupSpec
+
+
+class TransferCompletion(Protocol):
+    """Deferred transfer result, inspected only after the issuing stream drains."""
+
+    def validate(self) -> None:
+        """Raise OSError for failed or incomplete I/O after stream completion."""
+        ...
 
 
 class TransferPhase(IntEnum):

@@ -21,6 +21,9 @@ interface).
 See the Confluence design *LMCache MP P2P design → P2P L2 adapter design* for
 the full system context.
 
+For proposed coexistence with local GDS storage, see
+[RAM and GDS L1 with P2P fallback](../ram-gds-p2p-hierarchy.md).
+
 ## What it talks to
 
 | Dependency | Used for |

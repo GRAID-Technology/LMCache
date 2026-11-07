@@ -7,9 +7,10 @@ import torch
 
 # First Party
 from lmcache import device_ops
+from lmcache.v1.gpu_connector.gds_context import SlabDirection, get_l1_gds_context
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.platform.ops_types import StagingCopy
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
+from lmcache.v1.platform.ops_types import StagingCopy, TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -17,25 +18,31 @@ import lmcache.lmcache_native as lmcache_native
 def lmcache_memcpy_async_h2d(
     memory_obj: MemoryObj,
     gpu_buffer: torch.Tensor,
-):
+) -> TransferCompletion | None:
     """Helper function to copy memory object allocated by different
     allocators to GPU buffer.
 
     This function is non-blocking and won't do stream synchronization.
+    A returned receipt must be validated after stream completion; RAM copies
+    return None and use the platform stream's ordinary error reporting.
 
     :param MemoryObj memory_obj: The memory object to be copied.
     :param torch.Tensor gpu_buffer: The GPU buffer to copy the data to.
     """
-    src_tensor = memory_obj.raw_tensor
-    if src_tensor is None:
-        raise ValueError(
-            "memory_obj.raw_tensor is None; ensure the MemoryObj has been allocated."
-        )
     mem_obj_size = memory_obj.get_size()
     if mem_obj_size != gpu_buffer.nbytes:
         raise ValueError(
             f"Size mismatch: memory_obj nbytes={mem_obj_size}, "
             f"gpu_buffer nbytes={gpu_buffer.nbytes}"
+        )
+    if isinstance(memory_obj, GDSMemoryObject):
+        return get_l1_gds_context(memory_obj.get_l1_manager()).transfer_async(
+            memory_obj, gpu_buffer, SlabDirection.READ
+        )
+    src_tensor = memory_obj.raw_tensor
+    if src_tensor is None:
+        raise ValueError(
+            "memory_obj.raw_tensor is None; ensure the MemoryObj has been allocated."
         )
     if isinstance(memory_obj.parent(), LazyMemoryAllocator):
         device_ops.lmcache_memcpy_async(
@@ -50,30 +57,37 @@ def lmcache_memcpy_async_h2d(
         gpu_buffer.view(torch.uint8).copy_(
             src_tensor.view(torch.uint8)[:mem_obj_size], non_blocking=True
         )
+    return None
 
 
 def lmcache_memcpy_async_d2h(
     gpu_buffer: torch.Tensor,
     memory_obj: MemoryObj,
-):
+) -> TransferCompletion | None:
     """Helper function to copy memory object allocated by different
     allocators from GPU buffer.
 
     This function is non-blocking and won't do stream synchronization.
+    A returned receipt must be validated after stream completion; RAM copies
+    return None and use the platform stream's ordinary error reporting.
 
     :param torch.Tensor gpu_buffer: The GPU buffer to copy the data from.
     :param MemoryObj memory_obj: The memory object to be copied to.
     """
-    dst_tensor = memory_obj.raw_tensor
-    if dst_tensor is None:
-        raise ValueError(
-            "memory_obj.raw_tensor is None; ensure the MemoryObj has been allocated."
-        )
     mem_obj_size = memory_obj.get_size()
     if mem_obj_size != gpu_buffer.nbytes:
         raise ValueError(
             f"Size mismatch: memory_obj nbytes={mem_obj_size}, "
             f"gpu_buffer nbytes={gpu_buffer.nbytes}"
+        )
+    if isinstance(memory_obj, GDSMemoryObject):
+        return get_l1_gds_context(memory_obj.get_l1_manager()).transfer_async(
+            memory_obj, gpu_buffer, SlabDirection.WRITE
+        )
+    dst_tensor = memory_obj.raw_tensor
+    if dst_tensor is None:
+        raise ValueError(
+            "memory_obj.raw_tensor is None; ensure the MemoryObj has been allocated."
         )
     if isinstance(memory_obj.parent(), LazyMemoryAllocator):
         device_ops.lmcache_memcpy_async(
@@ -88,6 +102,7 @@ def lmcache_memcpy_async_d2h(
         dst_tensor.view(torch.uint8)[:mem_obj_size].copy_(
             gpu_buffer.view(torch.uint8), non_blocking=True
         )
+    return None
 
 
 def build_staging_copies(

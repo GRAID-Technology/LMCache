@@ -115,6 +115,12 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
             task_id: The task id returned by ``submit_read`` or
                 ``submit_write``. Both share one id space per client.
 
+        Returns:
+            A finished result only when physical buffer access has stopped.
+
+        Raises:
+            RuntimeError: Physical completion is uncertain; retain allocations.
+
         Note:
             A task is reported finished **at most once**. A later query for
             the same id is an error.
@@ -123,7 +129,12 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
 
     @abc.abstractmethod
     def close(self) -> None:
-        """Terminate in-flight requests, deregister from the server, free resources."""
+        """Free idle resources while preserving unresolved transfer ownership.
+
+        Raises:
+            RuntimeError: Transfers may still access registered buffers; callers
+                must keep this client and the memory registration alive.
+        """
         raise NotImplementedError
 
 

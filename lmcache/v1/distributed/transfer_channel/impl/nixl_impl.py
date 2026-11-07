@@ -2,6 +2,9 @@
 """Nixl-backed implementation of the transfer channel abstraction."""
 
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 import importlib
 import itertools
@@ -19,6 +22,7 @@ from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.transfer_channel.api import (
     TransferChannelAddress,
     TransferChannelTransferResult,
+    TransferChannelUncertainError,
 )
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.transfer_channel.abstract import (
@@ -32,7 +36,12 @@ from lmcache.v1.distributed.transfer_channel.factory import (
 
 if TYPE_CHECKING:
     # Third Party
-    from nixl._api import nixl_agent, nixl_agent_config, nixl_prepped_dlist_handle
+    from nixl._api import (
+        nixl_agent,
+        nixl_agent_config,
+        nixl_prepped_dlist_handle,
+        nixl_xfer_handle,
+    )
     from nixl._bindings import nixlRegDList
 
 logger = init_logger(__name__)
@@ -102,6 +111,15 @@ HandshakeMsg = Union[InitReq, InitResp, MemRegReq, MemRegResp]
 ############################################################
 # Client
 ############################################################
+@dataclass
+class _NixlReadTask:
+    """Retain the SDK handle if error or cancellation cannot establish quiescence."""
+
+    handle: "nixl_xfer_handle"
+    count: int
+    uncertainty: str = ""
+
+
 class NixlTransferChannelClient(TransferChannelClient):
     def __init__(
         self,
@@ -114,8 +132,8 @@ class NixlTransferChannelClient(TransferChannelClient):
         self._remote_handle = remote_dlist_handle
 
         self._task_counter = 0
-        # task_id -> (xfer_handle, remote_addresses)
-        self._tasks: dict[int, tuple] = {}
+        self._tasks: dict[int, _NixlReadTask] = {}
+        self._closing = False
         self._lock = threading.Lock()
 
     def submit_read(
@@ -158,61 +176,67 @@ class NixlTransferChannelClient(TransferChannelClient):
         """Query the status of a previously submitted read or write.
 
         Args:
-            task_id: The ID of the transfer task to query.
+            task_id: Identifier returned by submit_read.
 
         Returns:
-            A TransferChannelTransferResult indicating whether the transfer is
-            finished and which objects succeeded (if finished).
+            Unfinished for PROC; all-success flags for DONE.
 
         Raises:
-            KeyError: ``task_id`` is unknown or was already reported finished.
+            KeyError: The task is unknown or already consumed.
+            TransferChannelUncertainError: ERR or SDK exceptions do not establish
+                buffer quiescence. The handle remains owned by this client.
         """
         with self._lock:
-            if task_id not in self._tasks:
-                raise KeyError(f"Unknown transfer task id: {task_id}")
-            handle, remote_addresses = self._tasks[task_id]
-
-        status = self._ctx.agent.check_xfer_state(handle)
-        if status == "PROC":
-            return TransferChannelTransferResult(finished=False, succeeded_mask=[])
-
-        # Terminal state (DONE or ERR): release the handle and report.
-        with self._lock:
-            self._tasks.pop(task_id, None)
-        self._ctx.agent.release_xfer_handle(handle)
-
-        if status == "DONE":
-            return TransferChannelTransferResult(
-                finished=True, succeeded_mask=[True] * len(remote_addresses)
-            )
-
-        # status == "ERR" (or any unexpected state): finished but nothing succeeded.
-        return TransferChannelTransferResult(
-            finished=True, succeeded_mask=[False] * len(remote_addresses)
-        )
+            task = self._tasks[task_id]
+            if task.uncertainty:
+                raise TransferChannelUncertainError(task.uncertainty)
+            task.uncertainty = "NIXL transfer physical completion is unknown"
+            try:
+                status = self._ctx.agent.check_xfer_state(task.handle)
+            except (RuntimeError, OSError, ValueError) as error:
+                raise TransferChannelUncertainError(task.uncertainty) from error
+            if status == "PROC":
+                task.uncertainty = ""
+                return TransferChannelTransferResult(finished=False)
+            if status != "DONE":
+                task.uncertainty = (
+                    f"NIXL status {status} does not prove physical quiescence"
+                )
+                raise TransferChannelUncertainError(task.uncertainty)
+            try:
+                self._ctx.agent.release_xfer_handle(task.handle)
+            except (RuntimeError, OSError, ValueError) as error:
+                raise TransferChannelUncertainError(task.uncertainty) from error
+            self._tasks.pop(task_id)
+            return TransferChannelTransferResult(True, [True] * task.count)
 
     def close(self) -> None:
-        """
-        Close the transfer channel, releasing any pending tasks and the remote handle.
+        """Release peer metadata only after every local read safely completes.
 
-        Note:
-            This function does not send any notifications to the server side. The
-            server-side teardown needs to be done by other ways (if needed).
+        Raises:
+            TransferChannelUncertainError: Pending or uncertain read handles remain.
         """
         with self._lock:
-            tasks = list(self._tasks.values())
-            self._tasks.clear()
-        for handle, _ in tasks:
-            try:
-                self._ctx.agent.release_xfer_handle(handle)
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
-        if self._remote_handle is not None:
-            try:
+            self._closing = True
+            if self._tasks:
+                raise TransferChannelUncertainError(
+                    "Cannot close NIXL client with pending or uncertain reads"
+                )
+            if self._remote_handle is not None:
                 self._ctx.agent.release_dlist_handle(self._remote_handle)
-            except Exception:  # noqa: BLE001
-                pass
-            self._remote_handle = None
+                self._remote_handle = None
+
+    def assert_idle(self) -> None:
+        """Refuse memory deregistration while any transfer may reference a region.
+
+        Raises:
+            TransferChannelUncertainError: A pending or uncertain task exists.
+        """
+        with self._lock:
+            if self._tasks:
+                raise TransferChannelUncertainError(
+                    "Cannot deregister a region with pending or uncertain transfers"
+                )
 
     def _submit_transfer(
         self,
@@ -239,26 +263,50 @@ class NixlTransferChannelClient(TransferChannelClient):
                 f"({len(local_addresses)} != {len(remote_addresses)})"
             )
 
-        if local_region is None:
-            local_region = self._ctx.default_region
-        local_idx = self._ctx.addresses_to_indices(local_addresses)
-        remote_idx = self._ctx.addresses_to_indices(remote_addresses)
-
-        agent = self._ctx.agent
-        handle = agent.make_prepped_xfer(
-            operation,
-            self._ctx.local_handles[local_region],
-            local_idx,
-            self._remote_handle,
-            remote_idx,
-        )
-        agent.transfer(handle)
-
-        with self._lock:
-            task_id = self._task_counter
-            self._task_counter += 1
-            self._tasks[task_id] = (handle, list(remote_addresses))
-        return task_id
+        with self._ctx.transfer_region_scope():
+            for local, remote in zip(local_addresses, remote_addresses, strict=True):
+                if (
+                    not local.is_valid()
+                    or not remote.is_valid()
+                    or local.size != remote.size
+                ):
+                    raise ValueError(
+                        "Transfer addresses must be valid equal-size ranges"
+                    )
+            self._ctx.get_transfer_channel_address(
+                [(a.offset, a.size) for a in local_addresses], region=local_region
+            )
+            if local_region is None:
+                local_region = self._ctx.default_region
+            local_idx = self._ctx.addresses_to_indices(local_addresses)
+            remote_idx = self._ctx.addresses_to_indices(remote_addresses)
+            with self._lock:
+                if self._closing:
+                    raise RuntimeError("Transfer client is closing")
+                agent = self._ctx.agent
+                handle = agent.make_prepped_xfer(
+                    operation,
+                    self._ctx.local_handles[local_region],
+                    local_idx,
+                    self._remote_handle,
+                    remote_idx,
+                )
+                task_id = self._task_counter
+                self._task_counter += 1
+                task = _NixlReadTask(
+                    handle,
+                    len(remote_addresses),
+                    "NIXL submission completion is unknown",
+                )
+                self._tasks[task_id] = task
+                try:
+                    status = agent.transfer(handle)
+                except (RuntimeError, OSError, ValueError) as error:
+                    raise TransferChannelUncertainError(task.uncertainty) from error
+                if status not in ("DONE", "PROC"):
+                    raise TransferChannelUncertainError(task.uncertainty)
+                task.uncertainty = ""
+            return task_id
 
 
 ############################################################
@@ -401,6 +449,8 @@ class NixlTransferChannelContext(TransferChannelContext):
         # (we dialed the peer) or reactively (the peer connected to our server).
         self._clients: dict[str, NixlTransferChannelClient] = {}
         self._lock = threading.Lock()
+        self._closing = False
+        self._closed = False
 
         # Exactly one server per context, bound eagerly at construction.
         self._server = NixlTransferChannelServer(
@@ -434,7 +484,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         size = self._region_sizes[self.default_region if region is None else region]
         out = []
         for offset, obj_size in lmcache_addresses:
-            if offset < 0 or offset + obj_size > size:
+            if offset < 0 or obj_size <= 0 or offset + obj_size > size:
                 raise ValueError(
                     f"Object [{offset:#x}, {offset + obj_size:#x}) is outside the "
                     f"registered L1 region [0x0, {size:#x})"
@@ -490,11 +540,31 @@ class NixlTransferChannelContext(TransferChannelContext):
         Raises:
             KeyError: If ``region`` is L1 or unknown.
         """
-        if region == self.default_region:
-            raise KeyError(region)
-        del self._region_sizes[region]
-        self.agent.release_dlist_handle(self.local_handles.pop(region))
-        self.agent.deregister_memory(self._reg_descs.pop(region))
+        with self._lock:
+            if region == self.default_region:
+                raise KeyError(region)
+            for client in self._clients.values():
+                client.assert_idle()
+            self.agent.release_dlist_handle(self.local_handles[region])
+            del self.local_handles[region]
+            self.agent.deregister_memory(self._reg_descs[region])
+            del self._reg_descs[region]
+            del self._region_sizes[region]
+
+    @contextmanager
+    def transfer_region_scope(self) -> Iterator[None]:
+        """Serialize region validation and submission against deregistration.
+
+        Yields:
+            A scope in which registered local descriptors remain available.
+
+        Raises:
+            RuntimeError: Context teardown has started.
+        """
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("Transfer context is closing")
+            yield
 
     def addresses_to_indices(
         self, addresses: list[TransferChannelAddress]
@@ -522,6 +592,8 @@ class NixlTransferChannelContext(TransferChannelContext):
         peer_advertise_url: str,
     ) -> NixlTransferChannelClient:
         with self._lock:
+            if self._closing:
+                raise RuntimeError("Transfer context is closing")
             client = self._clients.get(peer_advertise_url)
             if client is not None:
                 return client
@@ -553,6 +625,9 @@ class NixlTransferChannelContext(TransferChannelContext):
             present, otherwise ``client``.
         """
         with self._lock:
+            if self._closing:
+                client.close()
+                raise RuntimeError("Transfer context is closing")
             existing = self._clients.get(key)
             if existing is None:
                 self._clients[key] = client
@@ -561,12 +636,7 @@ class NixlTransferChannelContext(TransferChannelContext):
                 return client
 
         logger.debug("Reusing existing transfer channel client for %s", key)
-        try:
-            client.close()
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "Error closing duplicate transfer channel client for %s", key
-            )
+        client.close()
         return existing
 
     def remove_transfer_channel_client(self, peer_advertise_url: str) -> None:
@@ -584,39 +654,44 @@ class NixlTransferChannelContext(TransferChannelContext):
                 ``get_transfer_channel_client``.
         """
         with self._lock:
-            client = self._clients.pop(peer_advertise_url, None)
-        if client is None:
-            return
-        try:
+            client = self._clients.get(peer_advertise_url)
+            if client is None:
+                return
             client.close()
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            logger.exception(
-                "Error closing transfer channel client for %s", peer_advertise_url
-            )
+            self._clients.pop(peer_advertise_url)
 
     ############################################################
     # Cleanup
     ############################################################
     def close(self) -> None:
+        """Close idle clients before deregistering the shared memory region.
+
+        Failed client teardown leaves the client registry and buffer registration
+        owned, allowing known-complete reads to drain and close to be retried.
+        New peer registrations are refused after teardown starts.
+
+        Raises:
+            TransferChannelUncertainError: A client may still access the buffer.
+            RuntimeError: Registered transport resources cannot be released.
+        """
         with self._lock:
+            if self._closed:
+                return
+            self._closing = True
+            for client in self._clients.values():
+                client.close()
             server = self._server
-            clients = list(self._clients.values())
-            self._clients.clear()
 
-        if server is not None:
-            server.close()
-        for client in clients:
-            client.close()
-
+        server.close()
         for region in list(self.local_handles):
-            try:
-                self.agent.release_dlist_handle(self.local_handles.pop(region))
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self.agent.deregister_memory(self._reg_descs.pop(region))
-            except Exception:  # noqa: BLE001
-                pass
+            self.agent.release_dlist_handle(self.local_handles[region])
+            del self.local_handles[region]
+        for region in list(self._reg_descs):
+            self.agent.deregister_memory(self._reg_descs[region])
+            del self._reg_descs[region]
+        with self._lock:
+            self._clients.clear()
+            self._closed = True
 
     ############################################################
     # Helper functions

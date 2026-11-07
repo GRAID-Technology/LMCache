@@ -115,6 +115,14 @@ class Tier(str, enum.Enum):
     ALL = "all"
 
 
+class L1AllocationPurpose(str, enum.Enum):
+    """Reason for allocating L1 storage; peer receives may use reserved RAM."""
+
+    ENGINE_STORE = "engine_store"
+    PEER_RECEIVE = "peer_receive"
+    MIGRATION = "migration"
+
+
 class L1BackendType(str, enum.Enum):
     """The storage medium backing the L1 tier (a closed set, unlike L2
     backends, which are an open adapter-type registry).
@@ -826,6 +834,12 @@ class PrefetchResult:
     These process-local IDs match MemoryObj ownership and read/write completion;
     they are not persisted. Tags name configured L1s for affinity and reporting
     and are the appropriate identity at process boundaries.
+    """
+    read_deadline: float | None = None
+    """Original monotonic lookup deadline for local hierarchy read ownership.
+
+    Pass this to StorageManager.acquire_io_pins and finish_read_prefetched.
+    None preserves the legacy modes; the value is process-local, not wire data.
     """
     _l1_hit_count: int = field(init=False, repr=False, compare=False)
     _l2_hit_count: int = field(init=False, repr=False, compare=False)

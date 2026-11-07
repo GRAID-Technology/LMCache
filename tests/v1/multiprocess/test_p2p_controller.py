@@ -12,7 +12,6 @@ import pytest
 import torch
 
 # First Party
-from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
@@ -20,9 +19,9 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
     ObjectKey,
-    PrefetchResult,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import L1IOPin
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
@@ -35,15 +34,6 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
 )
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
-
-
-def _result(rows: list[Bitmap]) -> PrefetchResult:
-    """A finished prefetch whose hits all came from L1."""
-    return PrefetchResult(
-        hit_cells=rows,
-        l1_hit_cells=[row.copy() for row in rows],
-        l2_hit_cells=[Bitmap(len(row)) for row in rows],
-    )
 
 
 def _make_key(i: int, object_group_id: int = 0) -> ObjectKey:
@@ -81,6 +71,13 @@ def test_transfer_channel_address_validity():
 def _make_controller() -> tuple[P2PController, MagicMock]:
     """Build a P2P-disabled controller (no thread / transfer channel)."""
     ctx = MagicMock()
+    ctx.storage_manager.hierarchy_enabled = False
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    manager.reserve_read.side_effect = lambda keys: {
+        key: (L1Error.KEY_NOT_EXIST, None) for key in keys
+    }
+    manager.get_capacity_bytes.return_value = 4096
+    manager.get_l1_memory_desc.return_value.size = 4096
     controller = P2PController(
         ctx,
         P2PConfig(),
@@ -90,223 +87,77 @@ def _make_controller() -> tuple[P2PController, MagicMock]:
     return controller, ctx
 
 
-def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
-    """p2p_lookup_and_lock submits a "full" (gap-tolerant) prefetch that
-    allows only the local DRAM L1 and no L2 adapter, with all keys in one
-    object-group row, and returns a fresh id."""
-    controller, ctx = _make_controller()
-    handle = MagicMock(total_requested_keys=2)
-    ctx.storage_manager.submit_prefetch_task.return_value = handle
+def _object(offset: int, layout: MemoryLayoutDesc) -> MagicMock:
+    """Create a layout-compatible RAM allocation."""
+    obj = MagicMock(shm_offset=offset, shm_byte_length=64)
+    obj.get_shapes.return_value = layout.shapes
+    obj.get_dtypes.return_value = layout.dtypes
+    obj.get_physical_size.return_value = 64
+    return obj
 
-    keys = [_make_key(0), _make_key(1)]
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_flat_lookup_serves_sparse_unequal_groups_in_request_order(
+    pinned: bool,
+) -> None:
+    """Flat compact lookups serve only RAM, with no grouped or L2 prefetch."""
+    controller, ctx = _make_controller()
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    keys = [_make_key(0, 1), _make_key(1, 0), _make_key(2, 1)]
     layout = _make_layout_desc()
-    group_layout_descs = {0: layout}
-    task_id = controller.p2p_lookup_and_lock(keys, group_layout_descs)
-
-    assert task_id == 0
-    (spec,), _kwargs = ctx.storage_manager.submit_prefetch_task.call_args
-    assert [row.keys for row in spec.key_groups] == [keys]
-    assert [row.object_group_id for row in spec.key_groups] == [0]
-    assert spec.key_groups[0].layout_desc is layout
-    assert spec.allowed_l1_memory_tags == frozenset(
-        {MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)}
-    )
-    assert spec.allowed_l2_memory_tags == frozenset()
-    assert spec.fetching_policy == "full"
-    # A second call gets a distinct id.
-    assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
-
-
-def test_lookup_and_lock_groups_keys_per_object_group():
-    """Keys of several object groups become one row per group (first-seen
-    order, request order within a row), each with that group's layout."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
-
-    layouts = {0: _make_layout_desc(), 1: _make_layout_desc()}
-    keys = [
-        _make_key(0, object_group_id=1),
-        _make_key(1, object_group_id=0),
-        _make_key(2, object_group_id=1),
-        _make_key(3, object_group_id=0),
-    ]
-    controller.p2p_lookup_and_lock(keys, layouts)
-
-    (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
-    assert [row.object_group_id for row in spec.key_groups] == [1, 0]
-    assert spec.key_groups[0].keys == [keys[0], keys[2]]
-    assert spec.key_groups[1].keys == [keys[1], keys[3]]
-    assert spec.key_groups[0].layout_desc is layouts[1]
-    assert spec.key_groups[1].layout_desc is layouts[0]
-    assert spec.fetching_policy == "full"
-
-
-def test_lookup_and_lock_uneven_object_groups_report_misses():
-    """Object groups with different key counts cannot form a request: the
-    storage manager is never asked and every key resolves to a miss."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
-    layouts = {0: _make_layout_desc(), 1: _make_layout_desc()}
-    keys = [
-        _make_key(0, object_group_id=1),
-        _make_key(1, object_group_id=0),
-        _make_key(2, object_group_id=1),
-    ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
-    ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert controller.p2p_query_lookup_results(task_id) == [_INVALID] * 3
-
-
-def test_lookup_and_lock_key_without_layout_reports_miss():
-    """A key whose object group has no layout never reaches the storage
-    manager and resolves to a miss."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
-    task_id = controller.p2p_lookup_and_lock(
-        [_make_key(0, object_group_id=3)], {0: _make_layout_desc()}
-    )
-    ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert controller.p2p_query_lookup_results(task_id) == [_INVALID]
-
-
-def test_lookup_and_lock_empty_keys_completes_immediately():
-    """An empty key list never reaches the storage manager and resolves to an
-    empty address list."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
-
-    task_id = controller.p2p_lookup_and_lock([], {0: _make_layout_desc()})
-
-    ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert controller.p2p_query_lookup_results(task_id) == []
-
-
-def test_query_lookup_results_builds_addresses_for_prefix():
-    """A completed lookup returns one address per key: real offsets for the
-    found prefix, invalid offsets for the rest."""
-    controller, ctx = _make_controller()
-    handle = MagicMock(total_requested_keys=2)
-    ctx.storage_manager.submit_prefetch_task.return_value = handle
-
-    keys = [_make_key(0), _make_key(1), _make_key(2)]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
-
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(3, 2)])
-    obj0 = MagicMock(shm_offset=100, shm_byte_length=10)
-    obj1 = MagicMock(shm_offset=200, shm_byte_length=20)
-    ctx.storage_manager.unsafe_read.return_value = ([keys[0], keys[1]], [obj0, obj1])
-
-    addresses = controller.p2p_query_lookup_results(task_id)
-    assert addresses == [
-        TransferChannelAddress(offset=100, size=10),
-        TransferChannelAddress(offset=200, size=20),
-        TransferChannelAddress(offset=-1, size=0),
-    ]
-
-
-def test_query_lookup_results_builds_addresses_for_sparse_hits():
-    """A lookup with a mid-sequence L1 gap returns real offsets at the found
-    indices and an invalid offset at the gap."""
-    controller, ctx = _make_controller()
-    handle = MagicMock(total_requested_keys=2)
-    ctx.storage_manager.submit_prefetch_task.return_value = handle
-
-    keys = [_make_key(0), _make_key(1), _make_key(2)]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
-
-    found = Bitmap(3)
-    found.batched_set([0, 2])
-    ctx.storage_manager.query_prefetch_status.return_value = _result([found])
-    obj0 = MagicMock(shm_offset=100, shm_byte_length=10)
-    obj2 = MagicMock(shm_offset=300, shm_byte_length=30)
-    ctx.storage_manager.unsafe_read.return_value = ([keys[0], keys[2]], [obj0, obj2])
-
-    addresses = controller.p2p_query_lookup_results(task_id)
-    ctx.storage_manager.unsafe_read.assert_called_once_with([keys[0], keys[2]])
-    assert addresses == [
-        TransferChannelAddress(offset=100, size=10),
-        TransferChannelAddress(offset=-1, size=0),
-        TransferChannelAddress(offset=300, size=30),
-    ]
-
-
-def test_query_lookup_results_multi_group_addresses_in_request_order():
-    """With several object-group rows, the per-row found bitmaps are mapped
-    back to the request order of the flat key list."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
-    layouts = {0: _make_layout_desc(), 1: _make_layout_desc()}
-    keys = [
-        _make_key(0, object_group_id=1),  # row 0 (group 1), col 0
-        _make_key(1, object_group_id=0),  # row 1 (group 0), col 0
-        _make_key(2, object_group_id=1),  # row 0 (group 1), col 1
-        _make_key(3, object_group_id=0),  # row 1 (group 0), col 1
-    ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
-
-    row_g1 = Bitmap(2)
-    row_g1.set(1)  # keys[2] found
-    row_g0 = Bitmap(2, 1)  # keys[1] found
-    ctx.storage_manager.query_prefetch_status.return_value = _result([row_g1, row_g0])
-    obj1 = MagicMock(shm_offset=100, shm_byte_length=10)
-    obj2 = MagicMock(shm_offset=200, shm_byte_length=20)
-    ctx.storage_manager.unsafe_read.return_value = ([keys[2], keys[1]], [obj2, obj1])
-
-    addresses = controller.p2p_query_lookup_results(task_id)
-    ctx.storage_manager.unsafe_read.assert_called_once_with([keys[2], keys[1]])
-    assert addresses == [
-        TransferChannelAddress(offset=-1, size=0),
-        TransferChannelAddress(offset=100, size=10),
-        TransferChannelAddress(offset=200, size=20),
-        TransferChannelAddress(offset=-1, size=0),
-    ]
-
-
-def test_query_lookup_results_exactly_once():
-    """Re-querying a completed task returns None (the job is consumed)."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
-
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
-
+    objects = {keys[0]: _object(100, layout), keys[2]: _object(300, layout)}
+    manager.reserve_read.side_effect = lambda requested: {
+        key: (L1Error.SUCCESS, objects[key])
+        if key in objects
+        else (L1Error.KEY_NOT_EXIST, None)
+        for key in requested
+    }
+    manager.acquire_io_pin.side_effect = [L1IOPin(0, 1), L1IOPin(0, 2)]
+    submit = controller.p2p_lookup_and_pin if pinned else controller.p2p_lookup_and_lock
+    task_id = submit(keys, {0: layout, 1: layout})
     assert controller.p2p_query_lookup_results(task_id) == [
-        TransferChannelAddress(offset=-1, size=0)
+        TransferChannelAddress(100, 64),
+        _INVALID,
+        TransferChannelAddress(300, 64),
     ]
-    assert controller.p2p_query_lookup_results(task_id) is None
+    ctx.storage_manager.submit_prefetch_task.assert_not_called()
+    ctx.storage_manager.unsafe_read.assert_not_called()
+    ctx.storage_manager.get_l1_manager_by_tags.assert_called_with(
+        MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+    )
+    if pinned:
+        controller.p2p_release_pins(task_id, keys)
+    else:
+        controller.p2p_unlock_objects([keys[0], keys[2]])
+        manager.finish_read.assert_called_once_with([keys[0], keys[2]])
 
 
-def test_query_lookup_results_unknown_task():
-    """Querying an unknown task id returns None."""
-    controller, _ = _make_controller()
+@pytest.mark.parametrize("pinned", [False, True])
+def test_missing_layout_and_empty_lookup_return_misses(pinned: bool) -> None:
+    controller, ctx = _make_controller()
+    submit = controller.p2p_lookup_and_pin if pinned else controller.p2p_lookup_and_lock
+    task = submit([_make_key(0, 3)], {0: _make_layout_desc()})
+    assert controller.p2p_query_lookup_results(task) == [_INVALID]
+    task = submit([], {})
+    assert controller.p2p_query_lookup_results(task) == []
     assert controller.p2p_query_lookup_results(999) is None
 
 
-def test_query_lookup_results_in_progress():
-    """A lookup whose prefetch is not done yet returns None without consuming
-    the job."""
+@pytest.mark.parametrize("pinned", [False, True])
+def test_incompatible_layout_releases_ram_reservation(pinned: bool) -> None:
     controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
-
-    ctx.storage_manager.query_prefetch_status.return_value = None
-    assert controller.p2p_query_lookup_results(task_id) is None
-    # Job is still alive; status flips to done on the next poll.
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
-    assert controller.p2p_query_lookup_results(task_id) is not None
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    key = _make_key(0)
+    obj = _object(100, MemoryLayoutDesc([], []))
+    manager.reserve_read.side_effect = lambda keys: {key: (L1Error.SUCCESS, obj)}
+    submit = controller.p2p_lookup_and_pin if pinned else controller.p2p_lookup_and_lock
+    task = submit([key], {0: _make_layout_desc()})
+    assert controller.p2p_query_lookup_results(task) == [_INVALID]
+    manager.finish_read.assert_called_once_with([key])
+    manager.acquire_io_pin.assert_not_called()
 
 
 class _FakeClock:
-    """Stand-in for the ``time`` module with a settable monotonic clock."""
-
     def __init__(self) -> None:
         self.now = 1000.0
 
@@ -314,177 +165,82 @@ class _FakeClock:
         return self.now
 
 
-def test_abandoned_lookup_is_dropped_after_lookup_timeout(
+def test_queried_pin_lease_survives_timeout_and_idempotent_subset_release(
     monkeypatch: pytest.MonkeyPatch,
-):
-    """A lookup nobody queries is dropped once the lookup timeout passes,
-    its prefetch result is drained, and its read locks are left to the TTL."""
+) -> None:
+    """A lease retains physical pins past TTL, releasing only its own tokens."""
     clock = _FakeClock()
     monkeypatch.setattr(p2p_controller, "time", clock)
     controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
-    layouts = {0: _make_layout_desc()}
-    abandoned = controller.p2p_lookup_and_lock([_make_key(0)], layouts)
-
-    # Still within the timeout: a new lookup keeps the old job.
-    clock.now += P2PConfig().lookup_timeout - 1
-    controller.p2p_lookup_and_lock([_make_key(1)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 2
-    ctx.storage_manager.query_prefetch_status.assert_not_called()
-
-    # Past the timeout: the next lookup drops the abandoned job only.
-    clock.now += 2
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
-    controller.p2p_lookup_and_lock([_make_key(2)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 2
-    ctx.storage_manager.query_prefetch_status.assert_called_once()
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
-    assert controller.p2p_query_lookup_results(abandoned) is None
-
-
-def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch):
-    """An expired lookup whose prefetch has not finished stays until a later
-    scan finds it finished; scans run at most once per lookup timeout."""
-    clock = _FakeClock()
-    monkeypatch.setattr(p2p_controller, "time", clock)
-    controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
-    timeout = P2PConfig().lookup_timeout
-    layouts = {0: _make_layout_desc()}
-    controller.p2p_lookup_and_lock([_make_key(0)], layouts)
-
-    # First scan: the expired job is still running, so it is kept.
-    clock.now += timeout + 1
-    ctx.storage_manager.query_prefetch_status.return_value = None
-    controller.p2p_lookup_and_lock([_make_key(1)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 2
-
-    # Within one timeout of that scan, lookups do not scan again.
-    ctx.storage_manager.query_prefetch_status.reset_mock()
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
-    controller.p2p_lookup_and_lock([_make_key(2)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 3
-    ctx.storage_manager.query_prefetch_status.assert_not_called()
-
-    # The next scan finds it finished and drops only that job.
-    clock.now += timeout
-    controller.p2p_lookup_and_lock([_make_key(3)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 3
-    ctx.storage_manager.query_prefetch_status.assert_called_once()
-
-
-def test_unlock_objects_calls_finish_read_prefetched():
-    """p2p_unlock_objects forwards the keys to finish_read_prefetched."""
-    controller, ctx = _make_controller()
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
     keys = [_make_key(0), _make_key(1)]
-    controller.p2p_unlock_objects(keys)
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(keys)
-
-
-def test_unlock_objects_empty_is_noop():
-    """Unlocking an empty key list does nothing."""
-    controller, ctx = _make_controller()
-    controller.p2p_unlock_objects([])
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
-
-
-def _make_write_controller() -> tuple[P2PController, MagicMock, MagicMock]:
-    """Build a controller whose storage manager exposes a mock L1 to write."""
-    controller, ctx = _make_controller()
-    l1_manager = MagicMock()
-    ctx.storage_manager.get_l1_manager_by_tags.return_value = l1_manager
-    return controller, ctx, l1_manager
-
-
-def test_reserve_write_returns_one_address_per_key_in_request_order(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """Reserved keys get their buffer's address; keys the L1 could not reserve
-    get an invalid one, and only the out-of-memory ones are reported."""
-    controller, ctx, l1_manager = _make_write_controller()
-    event_bus = MagicMock()
-    monkeypatch.setattr(p2p_controller, "get_event_bus", lambda: event_bus)
-    keys = [_make_key(0), _make_key(1), _make_key(2)]
     layout = _make_layout_desc()
-    l1_manager.reserve_write.return_value = {
-        keys[0]: (L1Error.OUT_OF_MEMORY, None),
-        keys[1]: (
-            L1Error.SUCCESS,
-            MagicMock(shm_offset=8192, shm_byte_length=4096),
-        ),
-        keys[2]: (L1Error.KEY_NOT_WRITABLE, None),
+    manager.reserve_read.side_effect = lambda requested: {
+        key: (L1Error.SUCCESS, _object(100, layout)) for key in requested
     }
-
-    addresses = controller.p2p_reserve_write(keys, layout)
-
-    assert addresses == [
-        _INVALID,
-        TransferChannelAddress(offset=8192, size=4096),
-        _INVALID,
-    ]
-    # Peers write into the L1 registered with the transfer channel, and the
-    # objects are ordinary (non-temporary) cache entries.
-    ctx.storage_manager.get_l1_manager_by_tags.assert_called_once_with(
-        MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-    )
-    reserve_call = l1_manager.reserve_write.call_args
-    assert reserve_call.args[0] == keys
-    assert reserve_call.kwargs["is_temporary"] == [False, False, False]
-    assert reserve_call.kwargs["layout_desc"] == layout
-
-    (event,) = [call.args[0] for call in event_bus.publish.call_args_list]
-    assert event.event_type == EventType.L1_ALLOCATION_FAILED
-    assert event.metadata == {"during": "p2p_store", "keys": [keys[0]]}
+    manager.acquire_io_pin.side_effect = [L1IOPin(0, 1), L1IOPin(0, 2), L1IOPin(0, 3)]
+    lease = controller.p2p_lookup_and_pin(keys, {0: layout})
+    other = controller.p2p_lookup_and_pin([keys[0]], {0: layout})
+    controller.p2p_query_lookup_results(lease)
+    controller.p2p_query_lookup_results(other)
+    clock.now += 3 * P2PConfig().lookup_timeout
+    controller.p2p_lookup_and_pin([], {})
+    manager.release_io_pin.assert_not_called()
+    controller.p2p_release_pins(lease, [keys[0]])
+    controller.p2p_release_pins(lease, [keys[0]])
+    assert manager.release_io_pin.call_count == 1
+    manager.release_io_pin.assert_called_with(L1IOPin(0, 1))
+    controller.p2p_release_pins(lease, [keys[1]])
+    assert controller.report_status()["p2p_outstanding_pin_leases"] == 1
+    with pytest.raises(RuntimeError, match="outstanding source"):
+        controller.close()
+    controller.p2p_release_pins(other, [keys[0]])
+    assert controller.report_status()["p2p_outstanding_pin_leases"] == 0
+    controller.close()
 
 
-def test_finish_write_commits_written_keys_and_discards_the_rest():
-    """Each key gets one flag: True only when it was written and committed."""
-    controller, _ctx, l1_manager = _make_write_controller()
-    keys = [_make_key(0), _make_key(1), _make_key(2)]
-    l1_manager.reserve_write.return_value = {
-        key: (L1Error.SUCCESS, MagicMock(shm_offset=0, shm_byte_length=4096))
-        for key in keys
-    }
-    controller.p2p_reserve_write(keys, _make_layout_desc())
-    writer_tag = l1_manager.reserve_write.call_args.kwargs["tag"]
-    # keys[2] was written, but its reservation expired before the commit.
-    l1_manager.finish_write.return_value = {
-        keys[0]: L1Error.SUCCESS,
-        keys[2]: L1Error.KEY_NOT_EXIST,
-    }
-
-    committed = controller.p2p_finish_write(keys, [True, False, True])
-
-    assert committed == [True, False, False]
-    # Commit and discard address the reservations made by the same writer.
-    l1_manager.finish_write.assert_called_once_with([keys[0], keys[2]], tag=writer_tag)
-    l1_manager.finish_write_and_delete.assert_called_once_with(
-        [keys[1]], tag=writer_tag
-    )
-
-
-def test_finish_write_rejects_mismatched_lengths():
-    controller, _ctx, _l1_manager = _make_write_controller()
-    with pytest.raises(ValueError):
-        controller.p2p_finish_write([_make_key(0), _make_key(1)], [True])
-
-
-def test_report_status_counts_active_jobs():
-    """report_status reflects the number of in-flight lookup jobs."""
+def test_pin_budget_counts_duplicate_key_leases() -> None:
     controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 0
-    controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
-    status = controller.report_status()
-    assert status["active_p2p_lookup_jobs"] == 1
-    assert status["p2p_enabled"] is False
-    assert status["p2p_state"] == _P2PState.UNREGISTERED.value
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    key = _make_key(0)
+    layout = _make_layout_desc()
+    manager.reserve_read.side_effect = lambda requested: {
+        item: (L1Error.SUCCESS, _object(100, layout)) for item in requested
+    }
+    manager.get_capacity_bytes.return_value = 64
+    manager.acquire_io_pin.return_value = L1IOPin(0, 1)
+    lease = controller.p2p_lookup_and_pin([key], {0: layout})
+    controller.p2p_query_lookup_results(lease)
+    duplicate = controller.p2p_lookup_and_pin([key], {0: layout})
+    assert controller.p2p_query_lookup_results(duplicate) == [_INVALID]
+    assert manager.acquire_io_pin.call_count == 1
+    controller.p2p_release_pins(lease, [key])
+
+
+def test_unqueried_pin_lease_can_be_reclaimed_after_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(p2p_controller, "time", clock)
+    controller, ctx = _make_controller()
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    key = _make_key(0)
+    layout = _make_layout_desc()
+    manager.reserve_read.side_effect = lambda requested: {
+        item: (L1Error.SUCCESS, _object(100, layout)) for item in requested
+    }
+    manager.acquire_io_pin.return_value = L1IOPin(0, 1)
+    task = controller.p2p_lookup_and_pin([key], {0: layout})
+    clock.now += 2 * P2PConfig().lookup_timeout
+    controller.p2p_lookup_and_pin([], {})
+    manager.release_io_pin.assert_called_once_with(L1IOPin(0, 1))
+    assert controller.p2p_query_lookup_results(task) is None
+
+
+def test_pin_handshake_rejects_incompatible_version() -> None:
+    controller, _ctx = _make_controller()
+    assert controller.p2p_protocol_handshake(1) == (1, True)
+    assert controller.p2p_protocol_handshake(0) == (1, False)
 
 
 # ============================================================================
@@ -737,3 +493,232 @@ def test_poll_cycle_skips_peer_without_p2p_url():
 
     ctx.storage_manager.add_l2_adapter.assert_not_called()
     assert controller.report_status()["p2p_peers"] == []
+
+
+def test_partial_pin_release_reuses_physical_lease_budget() -> None:
+    controller, ctx = _make_controller()
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    layout = _make_layout_desc()
+    keys = [_make_key(0), _make_key(1)]
+    manager.reserve_read.side_effect = lambda requested: {
+        key: (L1Error.SUCCESS, _object(100, layout)) for key in requested
+    }
+    manager.get_capacity_bytes.return_value = 128
+    manager.acquire_io_pin.side_effect = [L1IOPin(0, i) for i in range(3)]
+    first = controller.p2p_lookup_and_pin(keys, {0: layout})
+    controller.p2p_query_lookup_results(first)
+    controller.p2p_release_pins(first, [keys[0]])
+    second = controller.p2p_lookup_and_pin([keys[0]], {0: layout})
+    assert controller.p2p_query_lookup_results(second) == [
+        TransferChannelAddress(100, 64)
+    ]
+    assert controller.report_status()["p2p_outstanding_pin_bytes"] == 128
+    controller.p2p_release_pins(first, [keys[1]])
+    controller.p2p_release_pins(second, [keys[0]])
+
+
+def test_nohit_lookup_records_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(p2p_controller, "_MAX_PINNED_LEASES", 2)
+    nonces = iter([10, 11, 12])
+    monkeypatch.setattr(p2p_controller.secrets, "randbits", lambda bits: next(nonces))
+    controller, _ctx = _make_controller()
+    assert controller.p2p_lookup_and_pin([], {}) == 10
+    assert controller.p2p_lookup_and_pin([], {}) == 11
+    assert controller.p2p_lookup_and_pin([], {}) == -1
+    assert controller.report_status()["active_p2p_lookup_jobs"] == 2
+    assert controller.p2p_query_lookup_results(10) == []
+    assert controller.p2p_lookup_and_pin([], {}) == 12
+
+
+def test_pin_lease_nonce_retries_zero_and_active_collisions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Random leases cannot collide with active random or legacy lookup IDs."""
+    controller, _ctx = _make_controller()
+    legacy = controller.p2p_lookup_and_lock([], {})
+    nonces = iter([0, 1, 1, 2])
+    widths: list[int] = []
+
+    def nonce(bits: int) -> int:
+        widths.append(bits)
+        return next(nonces)
+
+    monkeypatch.setattr(p2p_controller.secrets, "randbits", nonce)
+    first = controller.p2p_lookup_and_pin([], {})
+    second = controller.p2p_lookup_and_pin([], {})
+    assert legacy == 0
+    assert first == 1
+    assert second == 2
+    assert widths == [63, 63, 63, 63]
+    next_legacy = controller.p2p_lookup_and_lock([], {})
+    assert next_legacy == 3
+    assert controller.p2p_query_lookup_results(next_legacy) == []
+    assert controller.p2p_query_lookup_results(legacy) == []
+    assert controller.p2p_query_lookup_results(first) == []
+    assert controller.p2p_query_lookup_results(second) == []
+
+
+def test_stale_pin_release_cannot_alias_restarted_controller_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two server incarnations use distinct opaque lease IDs for the same key."""
+    nonces = iter([101, 202])
+    monkeypatch.setattr(p2p_controller.secrets, "randbits", lambda bits: next(nonces))
+    old, old_ctx = _make_controller()
+    restarted, restarted_ctx = _make_controller()
+    key = _make_key(0)
+    layout = _make_layout_desc()
+    for ctx in [old_ctx, restarted_ctx]:
+        manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+        manager.reserve_read.side_effect = lambda requested: {
+            key: (L1Error.SUCCESS, _object(100, layout)) for key in requested
+        }
+        manager.acquire_io_pin.return_value = L1IOPin(0, 1)
+    previous = old.p2p_lookup_and_pin([key], {0: layout})
+    current = restarted.p2p_lookup_and_pin([key], {0: layout})
+    assert previous == 101
+    assert current == 202
+    old.p2p_query_lookup_results(previous)
+    restarted.p2p_query_lookup_results(current)
+    restarted.p2p_release_pins(previous, [key])
+    manager = restarted_ctx.storage_manager.get_l1_manager_by_tags.return_value
+    manager.release_io_pin.assert_not_called()
+    assert restarted.report_status()["p2p_outstanding_pin_leases"] == 1
+    restarted.p2p_release_pins(current, [key])
+    manager.release_io_pin.assert_called_once_with(L1IOPin(0, 1))
+    old.p2p_release_pins(previous, [key])
+
+
+@pytest.mark.parametrize("operation", ["lookup", "unlock"])
+def test_hierarchy_source_rejects_legacy_protocol_before_lock_mutation(
+    operation: str,
+) -> None:
+    """A legacy requester cannot bypass scoped physical pins on a hierarchy."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.hierarchy_enabled = True
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    keys = [_make_key(0)]
+    with pytest.raises(ValueError, match="reservation-scoped"):
+        if operation == "lookup":
+            controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+        else:
+            controller.p2p_unlock_objects(keys)
+    manager.reserve_read.assert_not_called()
+    manager.finish_read.assert_not_called()
+    manager.release_io_pin.assert_not_called()
+    assert controller.report_status()["active_p2p_lookup_jobs"] == 0
+
+
+def test_hierarchy_source_accepts_scoped_pin_protocol() -> None:
+    """Compatible requesters retain address access until the scoped release."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.hierarchy_enabled = True
+    manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    key, layout = _make_key(0), _make_layout_desc()
+    manager.reserve_read.side_effect = lambda requested: {
+        item: (L1Error.SUCCESS, _object(100, layout)) for item in requested
+    }
+    manager.acquire_io_pin.return_value = L1IOPin(0, 1)
+    assert controller.p2p_protocol_handshake(1) == (1, True)
+    lease = controller.p2p_lookup_and_pin([key], {0: layout})
+    assert controller.p2p_query_lookup_results(lease) == [
+        TransferChannelAddress(100, 64)
+    ]
+    manager.release_io_pin.assert_not_called()
+    controller.p2p_release_pins(lease, [key])
+    manager.release_io_pin.assert_called_once_with(L1IOPin(0, 1))
+
+
+def _make_write_controller() -> tuple[P2PController, MagicMock, MagicMock]:
+    """Build a controller whose storage manager exposes a mock L1 to write."""
+    controller, ctx = _make_controller()
+    l1_manager = MagicMock()
+    ctx.storage_manager.get_l1_manager_by_tags.return_value = l1_manager
+    return controller, ctx, l1_manager
+
+
+def test_reserve_write_returns_one_address_per_key_in_request_order(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Reserved keys get their buffer's address; keys the L1 could not reserve
+    get an invalid one, and only the out-of-memory ones are reported."""
+    controller, ctx, l1_manager = _make_write_controller()
+    event_bus = MagicMock()
+    monkeypatch.setattr(p2p_controller, "get_event_bus", lambda: event_bus)
+    keys = [_make_key(0), _make_key(1), _make_key(2)]
+    layout = _make_layout_desc()
+    l1_manager.reserve_write.return_value = {
+        keys[0]: (L1Error.OUT_OF_MEMORY, None),
+        keys[1]: (
+            L1Error.SUCCESS,
+            MagicMock(shm_offset=8192, shm_byte_length=4096),
+        ),
+        keys[2]: (L1Error.KEY_NOT_WRITABLE, None),
+    }
+
+    addresses = controller.p2p_reserve_write(keys, layout)
+
+    assert addresses == [
+        _INVALID,
+        TransferChannelAddress(offset=8192, size=4096),
+        _INVALID,
+    ]
+    # Peers write into the L1 registered with the transfer channel, and the
+    # objects are ordinary (non-temporary) cache entries.
+    ctx.storage_manager.get_l1_manager_by_tags.assert_called_once_with(
+        MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+    )
+    reserve_call = l1_manager.reserve_write.call_args
+    assert reserve_call.args[0] == keys
+    assert reserve_call.kwargs["is_temporary"] == [False, False, False]
+    assert reserve_call.kwargs["layout_desc"] == layout
+
+    (event,) = [call.args[0] for call in event_bus.publish.call_args_list]
+    assert event.event_type == EventType.L1_ALLOCATION_FAILED
+    assert event.metadata == {"during": "p2p_store", "keys": [keys[0]]}
+
+
+def test_finish_write_commits_written_keys_and_discards_the_rest():
+    """Each key gets one flag: True only when it was written and committed."""
+    controller, _ctx, l1_manager = _make_write_controller()
+    keys = [_make_key(0), _make_key(1), _make_key(2)]
+    l1_manager.reserve_write.return_value = {
+        key: (L1Error.SUCCESS, MagicMock(shm_offset=0, shm_byte_length=4096))
+        for key in keys
+    }
+    controller.p2p_reserve_write(keys, _make_layout_desc())
+    writer_tag = l1_manager.reserve_write.call_args.kwargs["tag"]
+    # keys[2] was written, but its reservation expired before the commit.
+    l1_manager.finish_write.return_value = {
+        keys[0]: L1Error.SUCCESS,
+        keys[2]: L1Error.KEY_NOT_EXIST,
+    }
+
+    committed = controller.p2p_finish_write(keys, [True, False, True])
+
+    assert committed == [True, False, False]
+    # Commit and discard address the reservations made by the same writer.
+    l1_manager.finish_write.assert_called_once_with([keys[0], keys[2]], tag=writer_tag)
+    l1_manager.finish_write_and_delete.assert_called_once_with(
+        [keys[1]], tag=writer_tag
+    )
+
+
+def test_finish_write_rejects_mismatched_lengths():
+    controller, _ctx, _l1_manager = _make_write_controller()
+    with pytest.raises(ValueError):
+        controller.p2p_finish_write([_make_key(0), _make_key(1)], [True])
+
+
+@pytest.mark.parametrize("operation", ["reserve", "finish"])
+def test_hierarchy_rejects_inbound_peer_writes(operation: str) -> None:
+    """An old writer cannot expose hierarchy buffers without a scoped lease."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.hierarchy_enabled = True
+    key = _make_key(0)
+    with pytest.raises(ValueError, match="peer writes"):
+        if operation == "reserve":
+            controller.p2p_reserve_write([key], _make_layout_desc())
+        else:
+            controller.p2p_finish_write([key], [True])
+    ctx.storage_manager.get_l1_manager_by_tags.assert_not_called()

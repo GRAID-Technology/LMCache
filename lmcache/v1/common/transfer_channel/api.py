@@ -7,6 +7,10 @@ Data types exposed by the transfer channel abstraction.
 from dataclasses import dataclass, field
 
 
+class TransferChannelUncertainError(RuntimeError):
+    """Physical buffer access may continue; retain allocations and transfer state."""
+
+
 @dataclass(frozen=True)
 class TransferChannelAddress:
     """A transfer-channel-specific address, with starting position and size
@@ -36,12 +40,12 @@ class TransferChannelTransferResult:
     """Result of querying a submitted read or write task."""
 
     finished: bool
-    """ Whether the transfer has reached a terminal state (done or errored). """
+    """ Whether every physical transfer is known to have stopped using its buffers. """
 
     succeeded_mask: list[bool] = field(default_factory=list)
     """ Per-object success flags, aligned with the submitted addresses. Empty while
     the transfer is still in flight. """
 
     def is_finished(self) -> bool:
-        """Whether the transfer reached a terminal state (done or errored)."""
+        """Whether physical buffer access is known to have finished."""
         return self.finished

@@ -11,6 +11,7 @@ import enum
 
 # First Party
 from lmcache.v1.distributed.api import (
+    L1AllocationPurpose,
     L1BackendType,
     MemoryLayoutDesc,
     MemoryTags,
@@ -24,6 +25,14 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.config import L1ManagerConfig
 
 L1OperationResult = tuple[L1Error, "MemoryObj | None"]
+
+
+@dataclass(frozen=True)
+class L1IOPin:
+    """Opaque allocation identity holding physical storage until released."""
+
+    owner_id: int
+    token_id: int
 
 
 @dataclass(frozen=True)
@@ -291,9 +300,53 @@ class L1ManagerInterface(Protocol):
         ...
 
     def finish_read(
-        self, keys: list[ObjectKey], read_locks: int = 1
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        read_deadline: float | None = None,
     ) -> dict[ObjectKey, L1Error]:
         """Release ``read_locks`` read locks on each key."""
+        ...
+
+    def acquire_io_pin(
+        self,
+        key: ObjectKey,
+        tag: str | None = None,
+        memory_obj: MemoryObj | None = None,
+    ) -> L1IOPin | None:
+        """Pin resident or staging storage, optionally verifying allocation identity."""
+        ...
+
+    def acquire_read_io_pin(
+        self,
+        key: ObjectKey,
+        memory_obj: MemoryObj,
+        read_deadline: float | None = None,
+    ) -> L1IOPin | None:
+        """Pin a matching allocation only while its resident read lock is live."""
+        ...
+
+    def finish_read_with_io_pin(self, pin: L1IOPin, read_locks: int = 1) -> L1Error:
+        """Complete only the allocation/read epoch captured by an active pin."""
+        ...
+
+    def release_io_pin(self, pin: L1IOPin) -> None:
+        """Release an allocation pin; repeated releases are harmless."""
+        ...
+
+    def is_write_temporary(self, key: ObjectKey, tag: str = "") -> bool:
+        """Return whether the tagged staging allocation must be discarded after use."""
+        ...
+
+    def contains_keys(self, keys: list[ObjectKey]) -> set[ObjectKey]:
+        """Return keys with resident or staging objects, including live writes.
+
+        Args:
+            keys: Object identities to inspect.
+
+        Returns:
+            The identities currently allocated in this manager.
+        """
         ...
 
     def reserve_write(
@@ -304,6 +357,7 @@ class L1ManagerInterface(Protocol):
         tag: str = "",
         *,
         allow_resident: bool = False,
+        purpose: L1AllocationPurpose = L1AllocationPurpose.ENGINE_STORE,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Reserve a write buffer per key for the writer ``tag``; with
         ``allow_resident``, also for keys that are already resident."""

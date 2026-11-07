@@ -43,6 +43,20 @@ class WritePolicy(ABC):
             Every key appears exactly once across the mapping.
         """
 
+    def select_write_fallbacks(
+        self, l1_managers: list[L1ManagerInterface]
+    ) -> dict[int, list[int]]:
+        """Return ordered alternatives to try only after capacity failure.
+
+        Args:
+            l1_managers: Registered managers in placement order.
+
+        Returns:
+            Primary owner ids mapped to fallback owner ids. The default
+            preserves existing policies by providing no fallbacks.
+        """
+        return {}
+
 
 # -----------------------------------------------------------------------------
 # Registry: write policy name -> policy class
@@ -111,3 +125,13 @@ class DefaultWritePolicy(WritePolicy):
 
 
 register_write_policy("default", DefaultWritePolicy)
+
+
+class LocalHierarchyWritePolicy(DefaultWritePolicy):
+    """Place engine writes in RAM, spilling capacity failures to GDS."""
+
+    def select_write_fallbacks(
+        self, l1_managers: list[L1ManagerInterface]
+    ) -> dict[int, list[int]]:
+        """Return the configured RAM owner's GDS fallback."""
+        return {l1_managers[0].l1_manager_id: [l1_managers[1].l1_manager_id]}

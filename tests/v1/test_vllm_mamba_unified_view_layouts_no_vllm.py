@@ -32,11 +32,13 @@ if "vllm.v1.kv_cache_interface" not in sys.modules:
         MAMBA = "MAMBA"
         ENCODER_ONLY = "ENCODER_ONLY"
 
-    _iface.KVCacheConfig = object
-    _iface.KVCacheSpec = object
-    _iface.KVCacheSpecKind = _StubKind
-    _iface.get_kv_cache_spec_kind = lambda spec: getattr(
-        spec, "kind", _StubKind.ENCODER_ONLY
+    _iface.__dict__.update(
+        KVCacheConfig=object,
+        KVCacheSpec=object,
+        KVCacheSpecKind=_StubKind,
+        get_kv_cache_spec_kind=lambda spec: getattr(
+            spec, "kind", _StubKind.ENCODER_ONLY
+        ),
     )
     for _name in ("vllm", "vllm.v1"):
         sys.modules.setdefault(_name, ModuleType(_name))
@@ -44,7 +46,7 @@ if "vllm.v1.kv_cache_interface" not in sys.modules:
 
 # First Party
 from lmcache.integration.vllm.kv_cache_group_edits import _MambaUnifiedViewEdit
-from lmcache.v1.gpu_connector.utils import LayoutHints
+from lmcache.v1.common.utils import LayoutHints
 
 NUM_BLOCKS = 3
 BLOCK_SIZE = 16
