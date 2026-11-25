@@ -115,12 +115,12 @@ Python callers can use ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
 ``GDSL1ManagerConfig`` and ``ShadowL1ManagerConfig``; their ``from_dict``
 methods implement the JSON schema.
 
-Opt-in RAM → GDS → P2P hierarchy (phase one)
+Opt-in RAM → GDS → P2P hierarchy
 ----------------------------------------------------------------
 
 The ordinary multi-L1 configuration above uses a write policy to choose one
 manager. Add ``--local-hierarchy`` to enable RAM-first placement with GDS
-fallback and local-first peer retrieval. Phase one requires **exactly two**
+fallback and local-first peer retrieval. This mode requires **exactly two**
 ``--l1-manager`` entries, **DRAM first and GDS second**, whose tags match the
 hierarchy JSON. Set ``--supported-transfer-mode lmcache_driven`` explicitly;
 ``engine_driven`` and ``auto`` are rejected for this mode because their
@@ -188,10 +188,36 @@ A request that cannot fit can return a partial prefix or a miss instead of
 waiting for its whole batch to fit. A concurrent local arrival is used in
 place of an unnecessary peer copy when it is already readable.
 
-Phase one does **not** move existing RAM objects to GDS. RAM-to-GDS demotion
-is phase-two work; ``"demotion":true`` is rejected. GDS receives new writes
-that cannot be placed in ordinary RAM, while normal per-tier eviction still
-applies.
+With ``"demotion":false`` (the default), GDS receives new writes that cannot
+fit in ordinary RAM; RAM eviction discards existing objects. Set
+``"demotion":true`` to preserve eligible RAM victims in GDS instead:
+
+.. code-block:: bash
+
+   --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,"demotion":true}'
+
+This example needs no peer endpoints. Demotion uses the RAM manager's eviction
+policy and watermark, measured against RAM capacity excluding the receive
+reserve. ``noop`` and a zero eviction ratio are rejected for RAM. GDS retains
+its independent eviction policy; when a destination cannot fit, demotion tries
+one GDS eviction batch before backing off and retaining RAM.
+
+One background operation copies RAM through a 16 MiB GPU buffer into the
+selected GDS backend. The MP server uses visible accelerator index zero and
+a dedicated lowest-priority stream. Objects larger than the buffer are copied
+in chunks; each chunk's completion and byte count are checked before reuse.
+This bounds staging memory, but does not guarantee foreground latency because
+demand streams can share the same priority. Logical lengths must be multiples
+of 4096 bytes; unaligned objects remain in RAM.
+
+RAM remains readable during copying. Publication waits up to five seconds for
+logical read reservations to finish, then either publishes GDS and retires RAM
+or discards the unpublished destination and retries later. Existing physical
+I/O pins delay freeing retired RAM. Failed copies preserve RAM and retry no
+sooner than one second later. Unknown physical completion quarantines the
+operation and its allocations; server recovery is required before reclaiming
+them. Temporary receive objects are excluded from demotion. No GDS-to-RAM
+promotion or restart persistence is added.
 
 Placement, affinity, and reads
 ------------------------------
@@ -235,6 +261,11 @@ Status and Prometheus
   allocated bytes can be below configured capacity.
 - ``l1_capacity_bytes_by_backend``: configured/live capacity summed by
   ``dram``, ``devdax``, and ``gds``. Draining Device-DAX arenas are excluded.
+- ``demotion``: enabled state, in-flight bytes, success/failure counts,
+  retry backoff, quarantine reason, and cumulative retired RAM bytes.
+  ``copy_provider`` reports the GPU device, staging allocation/capacity, and
+  validated copy bytes. Current retired allocations still held by physical
+  pins are reported in the corresponding ``l1_managers`` entry.
 
 The legacy singular status fields remain available when there is one manager.
 ``GET /config`` includes every L1 configuration.

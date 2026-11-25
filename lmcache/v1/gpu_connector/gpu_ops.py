@@ -39,25 +39,51 @@ def lmcache_memcpy_async_h2d(
         return get_l1_gds_context(memory_obj.get_l1_manager()).transfer_async(
             memory_obj, gpu_buffer, SlabDirection.READ
         )
+    lmcache_memcpy_slice_async_h2d(memory_obj, gpu_buffer, 0)
+    return None
+
+
+def lmcache_memcpy_slice_async_h2d(
+    memory_obj: MemoryObj,
+    gpu_buffer: torch.Tensor,
+    source_offset: int,
+) -> None:
+    """Copy a RAM byte range to GPU while preserving lazy pinning semantics.
+
+    Args:
+        memory_obj: Read-reserved RAM allocation, retained until stream completion.
+        gpu_buffer: Contiguous destination for exactly this slice's bytes.
+        source_offset: Byte offset within the source's logical allocation.
+
+    Raises:
+        ValueError: Source is not RAM, the range is invalid, or no tensor exists.
+    """
+    size = gpu_buffer.nbytes
+    if not gpu_buffer.is_contiguous():
+        raise ValueError("GPU copy slice must be contiguous")
+    if isinstance(memory_obj, GDSMemoryObject):
+        raise ValueError("RAM slice copies cannot read a GDS slab offset")
+    if source_offset < 0 or source_offset + size > memory_obj.get_size():
+        raise ValueError("RAM copy slice is outside the logical object")
     src_tensor = memory_obj.raw_tensor
     if src_tensor is None:
-        raise ValueError(
-            "memory_obj.raw_tensor is None; ensure the MemoryObj has been allocated."
-        )
+        raise ValueError("RAM copy source has no tensor")
     if isinstance(memory_obj.parent(), LazyMemoryAllocator):
         device_ops.lmcache_memcpy_async(
             gpu_buffer.data_ptr(),
-            memory_obj.data_ptr,
-            mem_obj_size,
+            memory_obj.data_ptr + source_offset,
+            size,
             lmcache_native.TransferDirection.H2D,
-            memory_obj.meta.address,
+            memory_obj.meta.address + source_offset,
             LazyMemoryAllocator.PIN_CHUNK_SIZE,
         )
     else:
-        gpu_buffer.view(torch.uint8).copy_(
-            src_tensor.view(torch.uint8)[:mem_obj_size], non_blocking=True
+        gpu_buffer.view(torch.uint8).reshape(-1).copy_(
+            src_tensor.view(torch.uint8).reshape(-1)[
+                source_offset : source_offset + size
+            ],
+            non_blocking=True,
         )
-    return None
 
 
 def lmcache_memcpy_async_d2h(

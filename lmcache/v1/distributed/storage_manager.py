@@ -43,6 +43,7 @@ from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
     L1OperationResult,
     L2AdapterListener,
+    MigrationCopyProvider,
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
 from lmcache.v1.distributed.l1_manager.placement import L1PlacementCoordinator
@@ -67,6 +68,9 @@ from lmcache.v1.distributed.storage_controllers import (
     L2EvictionController,
     PrefetchController,
     StoreController,
+)
+from lmcache.v1.distributed.storage_controllers.demotion_controller import (
+    RamToGdsDemotionController,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     create_prefetch_policy,
@@ -167,18 +171,29 @@ def _reserve_with_capacity_split(
 
 
 class StorageManager:
-    def __init__(self, config: StorageManagerConfig) -> None:
+    def __init__(
+        self,
+        config: StorageManagerConfig,
+        migration_copy_provider: MigrationCopyProvider | None = None,
+    ) -> None:
         """Create the configured L1 managers and their affinity-bound L2 controllers.
 
         Args:
             config: L1 managers, L2 adapters, eviction, policy and notifier
                 settings.
+            migration_copy_provider: Required for demotion=true; owns bounded
+                staging and validates physical completion before publication.
 
         Raises:
             ValueError: An L1 configuration is invalid or maps a Device-DAX
                 range another L1 owns, no L1 has the memory tags an L2 adapter
-                wants, or a policy name is unknown.
+                wants, a policy name is unknown, or demotion has no copy provider.
         """
+        demotion_enabled = (
+            config.local_hierarchy is not None and config.local_hierarchy.demotion
+        )
+        if demotion_enabled and migration_copy_provider is None:
+            raise ValueError("Demotion requires a migration copy provider at startup")
         with ExitStack() as cleanup:
             self._event_bus = get_event_bus()
 
@@ -201,10 +216,32 @@ class StorageManager:
             )
 
             # L1 Eviction:
-            self._eviction_controllers = [
-                L1EvictionController(m, m.config.eviction or config.eviction_config)
-                for m in self._l1_managers
-            ]
+            self._demotion_controller: RamToGdsDemotionController | None = None
+            self._eviction_controllers: list[
+                L1EvictionController | RamToGdsDemotionController
+            ] = []
+            if demotion_enabled:
+                ram, gds = self._l1_managers
+                gds_eviction = L1EvictionController(
+                    gds,
+                    gds.config.eviction or config.eviction_config,
+                )
+                if migration_copy_provider is None:
+                    raise ValueError("Demotion requires a migration copy provider")
+                self._demotion_controller = RamToGdsDemotionController(
+                    ram,
+                    gds,
+                    self._placement_coordinator,
+                    ram.config.eviction or config.eviction_config,
+                    migration_copy_provider,
+                    gds_eviction,
+                )
+                self._eviction_controllers = [self._demotion_controller, gds_eviction]
+            else:
+                self._eviction_controllers = [
+                    L1EvictionController(m, m.config.eviction or config.eviction_config)
+                    for m in self._l1_managers
+                ]
             for eviction_controller in self._eviction_controllers:
                 eviction_controller.start()
                 cleanup.callback(eviction_controller.stop)
@@ -809,17 +846,22 @@ class StorageManager:
                 A key is skipped if any L1 copy remains locked.
                 Missing keys are a no-op, so the operation is idempotent.
         """
-        results: dict[ObjectKey, L1Error] = {}
-        for manager in self._l1_managers:
-            for key, error in manager.delete(keys, force=force).items():
-                if error == L1Error.KEY_IS_LOCKED or (
-                    error != L1Error.KEY_NOT_EXIST
-                    and results.get(key) != L1Error.KEY_IS_LOCKED
-                ):
-                    results[key] = error
-        deleted = sum(1 for err in results.values() if err == L1Error.SUCCESS)
-        skipped = sum(1 for err in results.values() if err == L1Error.KEY_IS_LOCKED)
-        return deleted, skipped
+        with (
+            self._placement_coordinator.reservation_scope()
+            if self._demotion_controller is not None
+            else nullcontext()
+        ):
+            results: dict[ObjectKey, L1Error] = {}
+            for manager in self._l1_managers:
+                for key, error in manager.delete(keys, force=force).items():
+                    if error == L1Error.KEY_IS_LOCKED or (
+                        error != L1Error.KEY_NOT_EXIST
+                        and results.get(key) != L1Error.KEY_IS_LOCKED
+                    ):
+                        results[key] = error
+            deleted = sum(1 for err in results.values() if err == L1Error.SUCCESS)
+            skipped = sum(1 for err in results.values() if err == L1Error.KEY_IS_LOCKED)
+            return deleted, skipped
 
     def unsafe_read(
         self,
@@ -973,6 +1015,20 @@ class StorageManager:
                 keys,
                 tag=_L1_WRITE_TAG,
             )
+
+    def demote_once(self) -> bool:
+        """Try one pressure-driven RAM-to-GDS migration without concurrent copies.
+
+        Returns:
+            True only after validated publication and source retirement; False
+            when busy, backing off, below pressure, or retaining the RAM source.
+
+        Raises:
+            ValueError: Local demotion is disabled.
+        """
+        if self._demotion_controller is None:
+            raise ValueError("Local hierarchy demotion is disabled")
+        return self._demotion_controller.demote_once()
 
     @property
     def placement_coordinator(self) -> L1PlacementCoordinator:
@@ -1512,8 +1568,13 @@ class StorageManager:
                 If False (default), only clear unlocked objects, keeping
                 write-locked and read-locked objects intact.
         """
-        for manager in self._l1_managers:
-            manager.clear(force=force)
+        with (
+            self._placement_coordinator.reservation_scope()
+            if self._demotion_controller is not None
+            else nullcontext()
+        ):
+            for manager in self._l1_managers:
+                manager.clear(force=force)
 
     def close(self):
         """
@@ -1594,6 +1655,11 @@ class StorageManager:
             "l1_managers": l1s,
             "store_controllers": stores,
             "l1_eviction_controllers": evictions,
+            "demotion": (
+                self._demotion_controller.report_status()
+                if self._demotion_controller is not None
+                else {"enabled": False}
+            ),
             "prefetch_controller": prefetch,
             "l2_eviction_controller": l2_eviction,
             "l2_adapters": adapters,

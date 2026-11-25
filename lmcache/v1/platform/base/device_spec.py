@@ -30,6 +30,7 @@ empty string (concrete backends -- including CPU via
 from __future__ import annotations
 
 # Standard
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 # First Party
@@ -174,6 +175,32 @@ class DeviceSpec:
         if self.is_lmcache_driven_available():
             return MPTransferMode.LMCACHE_DRIVEN
         return MPTransferMode.ENGINE_DRIVEN
+
+    def create_background_stream(self, device: object) -> object:
+        """Create a dedicated lowest-priority CUDA-style stream on an explicit device.
+
+        Priority zero is the lowest CUDA/HIP priority; plugins with another
+        priority scale must override this method. Foreground streams using the
+        same priority are not preempted or reprioritized.
+
+        Args:
+            device: Explicit accelerator device receiving background copies.
+
+        Returns:
+            A stream owned by the caller.
+        """
+        return self._get_torch_module().Stream(device=device, priority=0)
+
+    def stream_context(self, stream: object) -> AbstractContextManager[None]:
+        """Make a stream current while issuing operations or registering buffers.
+
+        Args:
+            stream: Stream created on the explicit accelerator device.
+
+        Returns:
+            A context manager restoring the previous stream on exit.
+        """
+        return self._get_torch_module().stream(stream)
 
     def current_stream(self, device: object) -> object:
         """Return the current stream for ``device`` on the active platform."""

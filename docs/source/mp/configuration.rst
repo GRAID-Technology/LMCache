@@ -147,7 +147,7 @@ Source: ``lmcache/v1/multiprocess/config.py``
        configuration.
        Choices: ``lmcache_driven``, ``engine_driven``, ``auto``.
        The opt-in ``--local-hierarchy`` requires ``lmcache_driven``;
-       ``engine_driven`` and ``auto`` are rejected in phase one.
+       ``engine_driven`` and ``auto`` are rejected in this mode.
    * - ``--isolated-ipc`` / ``--no-isolated-ipc``
      - ``false``
      - Assume engine workers and this server run in containers that share
@@ -410,7 +410,7 @@ single-L1 interface. For placing L1 on CXL-attached memory see
 *Device-DAX / CXL L1* below.
 
 
-``--local-hierarchy '<JSON>'`` enables phase-one RAM-first allocation with
+``--local-hierarchy '<JSON>'`` enables RAM-first allocation with
 GDS fallback. It requires exactly two ``--l1-manager`` entries in DRAM then
 GDS order and ``--supported-transfer-mode lmcache_driven``. For example:
 
@@ -423,9 +423,12 @@ in GiB within the RAM capacity, must be smaller than that capacity, and must
 be positive when P2P is enabled. Ordinary writes preserve this capacity;
 peer loads use ordinary RAM for retained objects or reserved RAM for
 temporary objects held until their consumers finish. Requests can return a
-partial prefix or a miss when receive capacity is exhausted. Demotion is
-phase-two work: ``"demotion":true`` is rejected. See :doc:`multi_l1` for a
-complete server command and uGDS device example.
+partial prefix or a miss when receive capacity is exhausted. Set
+``"demotion":true`` to replace ordinary RAM eviction with bounded background
+RAM-to-GDS copying; the default ``false`` retains overflow-only behavior.
+Demotion requires a RAM eviction policy other than ``noop`` and a positive
+eviction ratio. See :doc:`multi_l1` for copy limits, failure handling, a
+complete server command, and a uGDS device example.
 
 .. list-table::
    :header-rows: 1

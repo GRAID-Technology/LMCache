@@ -14,6 +14,7 @@ import time
 from lmcache.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.eviction import L1EvictionPolicy, L2EvictionPolicy
 from lmcache.v1.distributed.eviction_policy import CreateEvictionPolicy
 from lmcache.v1.distributed.internal_api import (
@@ -116,6 +117,23 @@ class L1EvictionController(EvictionController):
             "trigger_watermark": self._eviction_config.trigger_watermark,
             "eviction_ratio": self._eviction_config.eviction_ratio,
         }
+
+    def evict_once(self) -> int:
+        """Try one configured policy batch without waiting for a pressure tick.
+
+        Returns:
+            Number of keys actually deleted; locked allocations are skipped.
+            Policy selection uses the existing lockless eligibility predicate.
+        """
+        deleted = 0
+        actions = self._eviction_policy.get_eviction_actions(
+            self._eviction_config.eviction_ratio,
+            key_eligible_filter=self._l1_manager.is_key_evictable,
+        )
+        for action in actions:
+            results = self._l1_manager.delete(action.keys)
+            deleted += sum(result == L1Error.SUCCESS for result in results.values())
+        return deleted
 
     def _publish_skipped(self, usage: float, watermark: float) -> None:
         """Publish a below-watermark loop tick (no eviction this cycle)."""

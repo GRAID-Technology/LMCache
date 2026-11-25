@@ -3,7 +3,8 @@
 
 # Standard
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import count
 import threading
@@ -219,7 +220,7 @@ class BaseL1Manager(L1ManagerInterface):
         """
         self._config = config
         self._l1_manager_id = next_l1_manager_id()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._io_pins: dict[
             int, tuple[ObjectKey, MemoryObj, int | None, float | None]
         ] = {}
@@ -433,6 +434,116 @@ class BaseL1Manager(L1ManagerInterface):
         if read_deadline is not None and time.monotonic() >= read_deadline:
             return dict.fromkeys(keys, L1Error.KEY_IN_WRONG_STATE)
         return self._finish_read_locked(keys, read_locks)
+
+    @contextmanager
+    def migration_scope(self) -> Iterator[None]:
+        """Hold a short migration transaction lock, reentrant for public APIs.
+
+        Acquire placement exclusion first, then all participating manager
+        scopes in ascending l1_manager_id order. Never perform I/O in a scope.
+
+        Yields:
+            None while read acquisition and invalidation are excluded.
+        """
+        with self._lock:
+            yield
+
+    @l1_mgr_synchronized
+    def reserve_migration_source(
+        self,
+        key: ObjectKey,
+    ) -> tuple[MemoryObj, L1IOPin] | None:
+        """Pin an idle permanent resident without hiding it from new readers.
+
+        Args:
+            key: Candidate selected outside the manager lock by eviction policy.
+
+        Returns:
+            Exact allocation and physical pin, or None if no longer idle.
+            Abandoned staging-only candidates are reclaimed instead.
+        """
+        entry = self._objects.get(key)
+        if entry is None:
+            if self._reclaim_staging(key, force=False) and key not in self._staging:
+                self._report_staging_gone([key])
+            return None
+        if (
+            self._closing
+            or entry.read_lock.is_locked()
+            or key in self._staging
+            or id(entry.memory_obj) in self._allocation_pin_counts
+        ):
+            return None
+        if entry.is_temporary:
+            self.delete([key])
+            return None
+        pin = self._acquire_io_pin_locked(key, None, entry.memory_obj)
+        if pin is None:
+            raise RuntimeError("Idle resident allocation could not be pinned")
+        return entry.memory_obj, pin
+
+    @l1_mgr_synchronized
+    def get_migration_source(self, pin: L1IOPin) -> MemoryObj | None:
+        """Return the source only while this pin still identifies its resident.
+
+        Args:
+            pin: Source allocation token returned by reserve_migration_source.
+
+        Returns:
+            The original resident, or None after deletion/replacement.
+
+        Raises:
+            ValueError: The pin belongs to another manager.
+        """
+        if pin.owner_id != self.l1_manager_id:
+            raise ValueError("Migration pin belongs to another manager")
+        allocation = self._io_pins.get(pin.token_id)
+        if allocation is None:
+            return None
+        key, obj, _, _ = allocation
+        entry = self._objects.get(key)
+        return obj if entry is not None and entry.memory_obj is obj else None
+
+    @l1_mgr_synchronized
+    def get_migration_staging(self, pin: L1IOPin, tag: str) -> MemoryObj | None:
+        """Resolve an exact tagged staging generation before migration publication.
+
+        Args:
+            pin: Destination allocation token acquired before copy.
+            tag: Writer tag used to reserve the unpublished destination.
+
+        Returns:
+            The original staging object, or None after invalidation/replacement.
+
+        Raises:
+            ValueError: The pin belongs to another manager.
+        """
+        if pin.owner_id != self.l1_manager_id:
+            raise ValueError("Migration pin belongs to another manager")
+        allocation = self._io_pins.get(pin.token_id)
+        if allocation is None:
+            return None
+        key, obj, _, _ = allocation
+        entry = self._get_staging(key, tag)
+        return obj if entry is not None and entry.memory_obj is obj else None
+
+    @l1_mgr_synchronized
+    def can_retire_migration(self, pin: L1IOPin) -> bool:
+        """Check exact residency and that no logical read/writer lease remains.
+
+        Args:
+            pin: Migration source token. Physical consumers may still pin it.
+
+        Returns:
+            True only when atomic destination publication may retire the source.
+
+        Raises:
+            ValueError: The pin belongs to another manager.
+        """
+        if self.get_migration_source(pin) is None:
+            return False
+        key = self._io_pins[pin.token_id][0]
+        return not self._objects[key].read_lock.is_locked() and key not in self._staging
 
     @l1_mgr_synchronized
     def acquire_io_pin(

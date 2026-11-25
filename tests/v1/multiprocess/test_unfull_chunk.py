@@ -108,7 +108,8 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
         mock.patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
         mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
     ):
-        ctx = MPCacheServerContext(mock.MagicMock(), chunk_size=CHUNK_SIZE)
+        config = mock.MagicMock(local_hierarchy=None)
+        ctx = MPCacheServerContext(config, chunk_size=CHUNK_SIZE)
     ctx.layout_desc_registry.register(
         MODEL,
         1,

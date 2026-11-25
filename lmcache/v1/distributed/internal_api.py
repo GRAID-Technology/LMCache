@@ -5,6 +5,7 @@ Class for distributed storage manager internal API data structures
 
 # Standard
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import enum
@@ -25,6 +26,32 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.config import L1ManagerConfig
 
 L1OperationResult = tuple[L1Error, "MemoryObj | None"]
+
+
+class MigrationCopyUncertainError(RuntimeError):
+    """Physical copy completion is unknown; pins and staging must stay retained."""
+
+
+class MigrationCopyProvider(Protocol):
+    """Single-flight physical copy; manager publication belongs to the controller."""
+
+    def copy(self, source: MemoryObj, destination: MemoryObj) -> None:
+        """Copy complete logical contents and validate physical completion.
+
+        Raises:
+            ValueError: Invalid input rejected before physical I/O.
+            OSError: Quiescent failed or short I/O, permitting safe rollback.
+            MigrationCopyUncertainError: Unknown completion; retain all resources.
+        """
+        ...
+
+    def report_status(self) -> dict[str, object]:
+        """Return staging capacity, active-copy and quarantine diagnostics."""
+        ...
+
+    def close(self) -> None:
+        """Close only when no physical copy or uncertain completion remains."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -306,6 +333,28 @@ class L1ManagerInterface(Protocol):
         read_deadline: float | None = None,
     ) -> dict[ObjectKey, L1Error]:
         """Release ``read_locks`` read locks on each key."""
+        ...
+
+    def migration_scope(self) -> AbstractContextManager[None]:
+        """Acquire a short reentrant manager lock; order by owner id, never do I/O."""
+        ...
+
+    def reserve_migration_source(
+        self, key: ObjectKey
+    ) -> tuple[MemoryObj, L1IOPin] | None:
+        """Pin an idle permanent resident while keeping it readable."""
+        ...
+
+    def get_migration_source(self, pin: L1IOPin) -> MemoryObj | None:
+        """Return the original resident allocation or None after invalidation."""
+        ...
+
+    def get_migration_staging(self, pin: L1IOPin, tag: str) -> MemoryObj | None:
+        """Return only the exact staging allocation held by this token and tag."""
+        ...
+
+    def can_retire_migration(self, pin: L1IOPin) -> bool:
+        """Check exact residency and absence of logical read/write leases."""
         ...
 
     def acquire_io_pin(

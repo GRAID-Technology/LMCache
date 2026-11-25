@@ -110,7 +110,7 @@ def test_hierarchy_configuration_requires_ram_then_gds() -> None:
             local_hierarchy=hierarchy,
         )
     hierarchy.demotion = True
-    with pytest.raises(ValueError, match="phase one"):
+    with pytest.raises(ValueError, match="RAM eviction"):
         StorageManagerConfig(
             ram,
             EvictionConfig("noop"),

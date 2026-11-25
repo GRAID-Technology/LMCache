@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -29,6 +30,14 @@ class _FakeDeviceSpec:
     def __init__(self) -> None:
         self.calls: list[tuple[object, ...]] = []
         self.event_complete = False
+
+    def create_background_stream(self, device: object) -> object:
+        self.calls.append(("create_background_stream", device))
+        return "background"
+
+    def stream_context(self, value: object) -> AbstractContextManager[None]:
+        self.calls.append(("stream_context", value))
+        return nullcontext()
 
     def current_stream(self, device: object) -> object:
         self.calls.append(("current_stream", device))
@@ -142,3 +151,21 @@ def test_accelerator_specs_own_native_stream_handle_layouts() -> None:
     """The generic stream facade does not need accelerator-specific fields."""
     assert CudaDeviceSpec().get_stream_handle(SimpleNamespace(cuda_stream=17)) == 17
     assert MusaDeviceSpec().get_stream_handle(SimpleNamespace(musa_stream=23)) == 23
+
+
+def test_background_stream_selects_explicit_platform_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Migration registration and copies can select their own stream via DeviceSpec."""
+    spec = _FakeDeviceSpec()
+    device = SimpleNamespace(type="example")
+    lookup = Mock(return_value=spec)
+    monkeypatch.setattr(stream, "get_device_spec", lookup)
+    background = stream.create_background_stream(device)
+    with stream.stream_context(device, background):
+        pass
+    assert spec.calls == [
+        ("create_background_stream", device),
+        ("stream_context", "background"),
+    ]
+    lookup.assert_called_once_with("example")

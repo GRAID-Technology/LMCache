@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 # Standard
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -42,6 +43,31 @@ class CompletionEvent:
     def is_complete(self) -> bool:
         """Return whether the event's preceding stream work has completed."""
         return self._spec.is_stream_event_complete(self._event)
+
+
+def create_background_stream(device: object) -> object:
+    """Create a dedicated background stream on the explicit device.
+
+    Args:
+        device: Accelerator device whose DeviceSpec defines priority semantics.
+
+    Returns:
+        A caller-owned, lowest-priority supported stream.
+    """
+    return _get_spec(device).create_background_stream(device)
+
+
+def stream_context(device: object, stream: object) -> AbstractContextManager[None]:
+    """Select a stream using its platform's context manager.
+
+    Args:
+        device: Explicit accelerator device owning the stream.
+        stream: Stream to select for the enclosed operations.
+
+    Returns:
+        A context manager restoring the prior stream on exit.
+    """
+    return _get_spec(device).stream_context(stream)
 
 
 def current_stream(device: object) -> object:

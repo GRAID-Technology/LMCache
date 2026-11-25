@@ -768,8 +768,6 @@ class LocalHierarchyConfig:
             raise ValueError("Peer receive reserve must be a finite nonnegative number")
         if not isinstance(self.demotion, bool):
             raise ValueError("Hierarchy demotion must be a boolean")
-        if self.demotion:
-            raise ValueError("Local hierarchy demotion is not supported in phase one")
 
     @classmethod
     def from_dict(cls, values: object) -> "LocalHierarchyConfig":
@@ -779,7 +777,7 @@ class LocalHierarchyConfig:
             values: Decoded JSON with RAM/GDS tags, receive reserve and demotion.
 
         Returns:
-            Validated phase-one hierarchy settings.
+            Validated local hierarchy settings.
 
         Raises:
             ValueError: Fields are missing, unknown or have invalid types/values.
@@ -862,10 +860,6 @@ class StorageManagerConfig:
             )
         if self.local_hierarchy is not None:
             hierarchy = self.local_hierarchy
-            if hierarchy.demotion is not False:
-                raise ValueError(
-                    "Local hierarchy demotion is not supported in phase one"
-                )
             if len(self.l1_manager_configs) != 2:
                 raise ValueError(
                     "Local hierarchy requires exactly one RAM and one GDS L1"
@@ -882,6 +876,17 @@ class StorageManagerConfig:
             if not 0 <= reserve_gb < get_configured_capacity_bytes(ram) / 1024**3:
                 raise ValueError("Peer receive reserve must fit within the RAM pool")
             ram.peer_receive_reserve_bytes = int(reserve_gb * 1024**3)
+            if hierarchy.demotion:
+                eviction = ram.eviction
+                if eviction is None:
+                    raise ValueError("Demotion requires RAM eviction settings")
+                if (
+                    eviction.eviction_policy.lower() == "noop"
+                    or eviction.eviction_ratio <= 0
+                ):
+                    raise ValueError(
+                        "Demotion requires RAM eviction and a positive eviction ratio"
+                    )
         validate_storage_manager_config(self)
         if self.prefetch_policy == "retain":
             logger.warning(
@@ -1025,7 +1030,7 @@ def add_storage_manager_args(
     parser.add_argument(
         "--local-hierarchy",
         metavar="JSON",
-        help="RAM/GDS tags, p2p_receive_reserve_gb and demotion=false",
+        help="RAM/GDS tags, p2p_receive_reserve_gb and optional demotion",
     )
     # L1 Memory Manager Config
     memory_group = parser.add_argument_group(

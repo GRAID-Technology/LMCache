@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TypedDict
 import threading
@@ -21,6 +22,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.config import StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.gpu_connector.migration import create_migration_copy_provider
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
 
@@ -415,7 +417,21 @@ class MPCacheServerContext:
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
-        self._storage_manager = StorageManager(storage_manager_config)
+        with ExitStack() as cleanup:
+            hierarchy = storage_manager_config.local_hierarchy
+            provider = (
+                create_migration_copy_provider()
+                if hierarchy is not None and hierarchy.demotion
+                else None
+            )
+            if provider is not None:
+                cleanup.callback(provider.close)
+            self._storage_manager = (
+                StorageManager(storage_manager_config, migration_copy_provider=provider)
+                if provider is not None
+                else StorageManager(storage_manager_config)
+            )
+            cleanup.pop_all()
         self._token_hasher = TokenHasher(
             chunk_size=chunk_size, hash_algorithm=hash_algorithm
         )

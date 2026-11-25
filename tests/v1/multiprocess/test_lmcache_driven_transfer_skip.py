@@ -1003,6 +1003,7 @@ def test_nonhierarchy_ram_first_group_and_gds_later_group_keep_all_owners(
 
     def copy_group(*args: object, **kwargs: object) -> list[mod.TransferCompletion]:
         group = kwargs["object_group_id"]
+        assert isinstance(group, int)
         if method == "store":
             assert storage.acquire_write_io_pins.call_count == group + 1
         else:

@@ -1,12 +1,14 @@
 # RAM and GDS L1 with P2P fallback
 
-Status: proposed design. Audience: MP server and distributed storage maintainers.
+Status: both phases ported to v0.5.8. The original v0.5.7-based demotion
+implementation passed the uGDS hardware checks recorded below.
+Audience: MP server and distributed storage maintainers.
 
 Presentation: [editable PowerPoint](ram-gds-p2p-hierarchy.pptx) |
 [PDF](ram-gds-p2p-hierarchy.pdf).
 
 The MP server will retrieve KV objects in this order: local RAM, local GDS,
-then an L2 P2P peer. On the v0.5.7 base, RAM and GDS use the existing separate
+then an L2 P2P peer. RAM and GDS use the existing separate
 L1 managers and resident indices, while P2P remains an L2 adapter. The storage
 manager coordinates placement and preserves each object's L1 owner through
 completion. A local GDS hit transfers directly into GPU staging memory and
@@ -36,7 +38,12 @@ backends are outside the initial scope. Peer serving from GDS would require
 its own staging and lifetime protocol. Local GDS residency must not imply
 remote readability.
 
-Phase one uses `--supported-transfer-mode lmcache_driven`. Engine-driven
+On v0.5.8, the pin handshake and lease RPCs use the dedicated gRPC peer
+service. Hierarchy mode rejects peer writes because the upstream write
+protocol cannot pin both allocations through network completion. Standalone
+P2P deployments retain their peer write option.
+
+The hierarchy uses `--supported-transfer-mode lmcache_driven`. Engine-driven
 inline/SHM transfers require CPU-addressable objects and cannot consume a GDS
 slab reference. Reject `auto` and `engine_driven` with hierarchy enabled before
 initializing the storage pools; existing deployments without hierarchy retain
@@ -46,7 +53,7 @@ allocation and completion paths implement the same ownership contract.
 
 ## Existing foundations and constraints
 
-- v0.5.7 already supports separate `DramL1Manager` and `GdsL1Manager` instances
+- LMCache supports separate `DramL1Manager` and `GdsL1Manager` instances
   through `L1ManagerInterface`. Each manager owns its allocator and eviction
   controller. The default write policy targets the first manager without
   retrying allocation failures in another manager.
@@ -228,8 +235,11 @@ Demotion proceeds as follows:
 2. Copy asynchronously. Keep RAM authoritative and readable while copying;
    exclude mutation of the source during the migration.
 3. After successful I/O completion, atomically verify the source generation
-   and publish the GDS object. Stop granting new RAM or remote-read leases
-   for this key; new local readers receive the GDS copy.
+   and publish the GDS object. Publication waits until no logical RAM read
+   reservations remain: a lookup may have selected RAM before acquiring its
+   physical I/O pin. Keep RAM readable during this bounded wait; abandon the
+   destination and retry later if readers prevent publication. Stop granting
+   new RAM leases at publication; new local readers receive the GDS copy.
 4. Retire the RAM allocation only after existing GPU readers, P2P readers,
    and the migration itself have released it. Allocation accounting includes
    both copies until retirement.
@@ -243,13 +253,25 @@ completion cannot decrement a replacement copy's lifetime or free a buffer
 still being read remotely. Invalidation and shutdown must also drain or cancel
 migrations before freeing their resources.
 
-The current GDS context provides GPU-to-slab transfers, not a generic
-RAM-to-storage copy interface. The baseline demotion path is therefore
+The GDS context provides GPU-to-slab transfers, not a generic RAM-to-storage
+copy interface. Demotion therefore uses
 `RAM -> bounded GPU migration buffer -> GDS slab`, with explicit completion
-ordering between the two transfers. Give demand reads priority and bound
-migration bandwidth and staging memory. A host-write optimization may be
+ordering between the two transfers. One background worker uses a 16 MiB GPU
+buffer and validates each chunk before reusing it. Its dedicated stream uses
+the platform's lowest priority. Existing demand streams can have the same
+priority, so this is not a strict foreground-latency or bandwidth guarantee.
+A host-write optimization may be
 added only for a backend that explicitly supports coherent writes to the
 same slab; do not assume POSIX writes work for every GDS backend.
+
+Demotion initially requires logical object lengths divisible by 4096 bytes.
+The demand GDS path reads the logical length, so padding only the migration
+write would create an object that the demand path cannot reliably retrieve.
+An unaligned object stays in RAM; migration does not change its layout or
+silently round its logical length.
+
+See the [copy provider contract](../gpu_connector/migration.md) for chunk
+ordering, completion receipts, GPU registration, and quarantine behavior.
 
 If GDS is full, first attempt to evict eligible GDS victims. If no space is
 available or I/O fails, retain the RAM source, retry with bounded backoff,
@@ -315,8 +337,9 @@ lmcache server --chunk-size 256 --eviction-policy LRU \
 
 The 4 GiB receive allowance is included in the 64 GiB RAM pool. Add the normal
 coordinator and P2P endpoint options to enable peer discovery; this example
-only defines the local hierarchy. Phase one rejects `demotion:true` until
-phase two implements its lifecycle and copy path.
+only defines the local hierarchy. Set `demotion:true` to replace the RAM
+discard controller with demotion. A deployment without peers can set
+`p2p_receive_reserve_gb` to zero.
 
 Retain backend discovery and platform validation: `auto`, `cufile`, `hipfile`,
 `ugds`, and `phx` select the same implementations as pure GDS L1. For uGDS,
@@ -325,15 +348,25 @@ object, with capacity no greater than the dedicated device range. There is
 one GDS slab/backend per process. Demotion uses the common GPU transfer
 interface, so it does not require POSIX access to a backend's storage.
 
-Preserve existing pure-tier options. Phase-two demotion concurrency, staging
-budget, pressure watermarks, and retry limits need explicit bounded settings.
-Check GDS backend availability and registration requirements at startup.
+Existing pure-tier options are unchanged. Demotion uses the RAM eviction
+policy and watermark against capacity excluding the receive reserve; `noop`
+and a zero eviction ratio are rejected for RAM. GDS retains its independent
+policy. Initial migration limits are fixed: one operation, at most 16 MiB GPU
+staging, a 30-second copy deadline, five seconds waiting for logical readers,
+and one second between failed attempts. Failed candidates rotate to the recent
+end of the policy so an unsupported object cannot starve later candidates.
+The MP server creates the provider on visible accelerator index zero. Direct
+Python users enabling demotion must inject a `MigrationCopyProvider` into
+`StorageManager`; production orchestration stays independent of the concrete
+GPU copy implementation.
 
 Expose RAM and GDS used/capacity bytes, RAM receive-reserve occupancy, hit counts
 and bytes by source, P2P lookup/load failures, allocation failures by intent,
-and transfer latency by path. Phase two adds demotion queued/in-flight bytes,
-successes/failures, retired RAM bytes, and GPU staging utilization. Distinguish
-GDS residency from eligibility to serve peers in status output.
+and transfer latency by path. The demotion status reports in-flight bytes,
+successes/failures, backoffs, quarantine state, cumulative retired RAM bytes,
+and provider staging capacity/validated bytes. It has no pending migration
+queue. Current retired bytes are reported by each manager. Distinguish GDS
+residency from eligibility to serve peers in status output.
 
 ## Implementation phases and acceptance
 
@@ -374,6 +407,54 @@ Acceptance requires that an idle RAM victim can become GDS-resident and later
 serve a local GPU read without P2P or recomputation. Failed demotion preserves
 the RAM copy; successful demotion cannot reclaim RAM still leased to readers.
 Benchmark foreground latency while demotion runs to tune migration limits.
+
+### Validation on v0.5.8
+
+The focused local suite passed 246 tests, with eight GPU or uGDS skips.
+It covered MP transfer completion, full and partial chunks, lookup, RAM-to-GDS
+demotion, and filesystem recovery. P2P test execution and uGDS hardware
+validation on the rebased branch remain deferred.
+
+### Validation recorded on 2026-11-07
+
+These results are for the pre-rebase v0.5.7 branch. Phase one was committed
+as `dde766b2` on that branch. The PowerPoint and PDF also record that version
+of the design and its validation.
+
+- The focused local suite passed **156 tests**, with eight hardware-dependent
+  skips and three peer-related cases deselected. Local tests cover read
+  reservations during copying, delayed physical retirement, invalidation,
+  bounded shutdown, short/negative receipts, unknown-completion quarantine,
+  full GDS with locked victims, publication timeout, and candidate starvation.
+- Both single-node uGDS tests passed on `172.17.2.18` with an RTX A1000,
+  PyTorch 2.13.0+cu130 and the existing CUDA extension build. Automatic RAM
+  pressure migrated a 24 MiB object through the 16 MiB staging allocation;
+  RAM usage reached zero, GDS usage reached 24 MiB, and a subsequent L1-only
+  prefetch selected GDS and verified every byte through the GPU read path.
+  A one-byte object failed alignment validation without quarantine, remained
+  readable in RAM, and left no GDS destination allocated.
+- Hardware source archive SHA-256:
+  `7d8993dd863c51f72627b265e98b53f357d13dbf00a4a55d384f685e11f3f3b6`.
+  Only the authorized `/dev/ugds_drv0` device was used. The roughly 0.102-second
+  observed migration wait includes polling and is not a bandwidth benchmark.
+- All non-Rust pre-commit checks passed. Strict Sphinx still reports the same
+  31 pre-existing diagnostics as phase one; there are no new diagnostics.
+- **Further P2P testing is deferred** until a second node is available.
+  Earlier phase-one same-host TCP results are retained; this phase does not
+  establish multi-node/RDMA behavior, full serving performance, or hardware
+  qualification of the other supported GDS backends.
+
+With the uGDS library on the loader path, the hardware checks are opt-in:
+
+```bash
+UGDS_TEST_DEVICE=/dev/ugds_drv0 LMCACHE_RUN_DEMOTION_UGDS_TEST=1 \
+  python -m pytest --confcutdir=tests/v1 -q \
+  tests/v1/distributed/test_ram_gds_demotion_hardware.py
+```
+
+The test creates a 64 MiB slab on the specified disposable device. Foreground
+latency under sustained migration pressure remains a performance qualification
+task; the fixed bounds do not promise a latency target.
 
 ### Main code areas
 
