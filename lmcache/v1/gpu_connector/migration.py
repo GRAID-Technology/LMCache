@@ -11,6 +11,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.logging import init_logger
 from lmcache.v1.distributed.internal_api import MigrationCopyUncertainError
 from lmcache.v1.gpu_connector.gds_context import (
     GDSCompletion,
@@ -21,6 +22,8 @@ from lmcache.v1.gpu_connector.gds_context import (
 from lmcache.v1.gpu_connector.gpu_ops import lmcache_memcpy_slice_async_h2d
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj, MemoryObjMetadata
 from lmcache.v1.platform import stream as platform_stream
+
+logger = init_logger(__name__)
 
 _STAGING_BYTES = 16 * 1024 * 1024
 _ALIGNMENT = 4096
@@ -165,9 +168,25 @@ class GDSMigrationCopyProvider:
             assert staging is not None
             with platform_stream.stream_context(self._device, self._stream):
                 if self._context is None:
+                    allocation = context.allocate_staging_buffer(
+                        _STAGING_BYTES, self._device
+                    )
+                    offset = (-allocation.data_ptr()) % _ALIGNMENT
+                    self._capacity = (
+                        (_STAGING_BYTES - offset) // _ALIGNMENT
+                    ) * _ALIGNMENT
+                    self._allocation = allocation
+                    staging = allocation[offset : offset + self._capacity]
+                    self._staging = staging
                     try:
                         context.register_gpu_buffer(staging)
                     except (RuntimeError, OSError, ValueError) as error:
+                        try:
+                            context.release_staging_buffer(allocation)
+                        except OSError:
+                            logger.exception(
+                                "Failed to release unregistered migration staging"
+                            )
                         raise OSError(
                             "Cannot register migration staging buffer"
                         ) from error
@@ -214,6 +233,9 @@ class GDSMigrationCopyProvider:
                 assert staging is not None
                 with platform_stream.stream_context(self._device, self._stream):
                     self._context.deregister_gpu_buffer(staging)
+                    allocation = self._allocation
+                    assert allocation is not None
+                    self._context.release_staging_buffer(allocation)
             with self._state_lock:
                 self._staging = None
                 self._allocation = None

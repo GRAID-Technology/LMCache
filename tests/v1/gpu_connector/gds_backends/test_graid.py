@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Graid startup gating, descriptor validation, and native completion contract."""
+
+# Standard
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import Mock
+import ctypes
+import errno
+import os
+import stat
+import sys
+import weakref
+
+# Third Party
+import pytest
+import torch
+
+# First Party
+from lmcache.v1.gpu_connector._gds_backends import create_backend
+from lmcache.v1.gpu_connector.gds_backends.graid import Backend
+
+
+@pytest.fixture
+def native(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Supply the versioned public C ABI without requiring a Graid driver."""
+    lib = Mock()
+    lib.graid_gds_abi_version.return_value = 1
+    lib.graid_gds_capabilities.return_value = 3
+    for symbol in (
+        "validate_fd",
+        "driver_open",
+        "driver_close",
+        "register_buffer",
+        "unregister_buffer",
+        "register_stream",
+        "unregister_stream",
+        "read_async",
+        "write_async",
+    ):
+        getattr(lib, f"graid_gds_{symbol}").return_value = 0
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: lib)
+    monkeypatch.setattr(torch.version, "cuda", "test")
+    monkeypatch.setattr(torch.version, "hip", None)
+    return lib
+
+
+def test_explicit_cuda_backend(native: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Selection requires CUDA and is never an automatic default."""
+    backend = create_backend("graid")
+    assert backend.name == "graid"
+    assert not backend.is_default()
+    native.graid_gds_driver_open.assert_not_called()
+    monkeypatch.setattr(torch.version, "cuda", None)
+    with pytest.raises(ValueError, match="CUDA"):
+        create_backend("graid")
+
+
+@pytest.mark.parametrize(("version", "capabilities"), [(2, 3), (1, 1), (1, 2)])
+def test_native_qualification_gate(
+    native: Mock, tmp_path: Path, version: int, capabilities: int
+) -> None:
+    """Reject incompatible ABI or unqualified operations before touching storage."""
+    native.graid_gds_abi_version.return_value = version
+    native.graid_gds_capabilities.return_value = capabilities
+    slab = tmp_path / "lmcache_gds_slab.bin"
+    slab.write_bytes(b"existing-cache")
+    with pytest.raises(RuntimeError, match="ABI|qualified"):
+        Backend().open_slab(str(tmp_path), 4096, True)
+    assert slab.read_bytes() == b"existing-cache"
+
+
+@pytest.mark.parametrize("reject_directory", [True, False])
+def test_invalid_backing_preserves_slab(
+    native: Mock, tmp_path: Path, reject_directory: bool
+) -> None:
+    """Both descriptors are validated before a preexisting file is truncated."""
+    slab = tmp_path / "lmcache_gds_slab.bin"
+    slab.write_bytes(b"existing-cache")
+
+    def validate(fd: int) -> int:
+        is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        return -errno.ENODEV if is_directory == reject_directory else 0
+
+    native.graid_gds_validate_fd.side_effect = validate
+    backend = Backend()
+    try:
+        with pytest.raises(OSError, match="validate"):
+            backend.open_slab(str(tmp_path), 4096, True)
+        assert slab.read_bytes() == b"existing-cache"
+    finally:
+        backend.close_driver()
+
+
+def test_directory_alias_and_slab_symlink(native: Mock, tmp_path: Path) -> None:
+    """Resolve directory aliases, while refusing a slab symlink outside that dir."""
+    directory = tmp_path / "nested"
+    directory.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"preserve")
+    (directory / "lmcache_gds_slab.bin").symlink_to(victim)
+    backend = Backend()
+    try:
+        with pytest.raises(OSError):
+            backend.open_slab(str(alias), 4096, True)
+        assert victim.read_bytes() == b"preserve"
+    finally:
+        backend.close_driver()
+
+
+@pytest.mark.parametrize(("size", "direct"), [(4096, False), (4095, True), (0, True)])
+def test_invalid_slab_parameters(
+    native: Mock, tmp_path: Path, size: int, direct: bool
+) -> None:
+    """O_DIRECT and a positive aligned size are mandatory at the public boundary."""
+    with pytest.raises(ValueError, match="O_DIRECT|align|positive"):
+        Backend().open_slab(str(tmp_path), size, direct)
+    assert not (tmp_path / "lmcache_gds_slab.bin").exists()
+
+
+def test_cpu_buffer_rejected(native: Mock) -> None:
+    """Host tensors cannot be registered as DMA destinations."""
+    with pytest.raises(ValueError, match="CUDA"):
+        Backend().register_buffer(torch.empty(4096, dtype=torch.uint8))
+
+
+@pytest.mark.parametrize("operation", ["read_async", "write_async"])
+def test_submission_reports_native_byte_count_and_alignment(
+    native: Mock, tmp_path: Path, operation: str
+) -> None:
+    """Expose short/error completion and reject unaligned I/O before submission."""
+
+    def complete(
+        fd: int,
+        base: ctypes.c_void_p,
+        size: int,
+        file_offset: int,
+        buffer_offset: int,
+        result: ctypes.c_void_p,
+        stream: ctypes.c_void_p,
+    ) -> int:
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_int64))[0] = 2048
+        return 0
+
+    getattr(native, f"graid_gds_{operation}").side_effect = complete
+    backend = Backend()
+    slab = backend.open_slab(str(tmp_path), 8192, True)
+    fd = slab.fd
+    try:
+        submit = getattr(slab, operation)
+        submission = submit(4096, 4096, 0, 0, 123)
+        assert submission.bytes_done == 2048
+        with pytest.raises(ValueError, match="align"):
+            submit(4096, 4095, 0, 0, 123)
+    finally:
+        slab.close()
+        slab.close()
+        backend.close_driver()
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_staging_vmm_and_failed_release_retains_owner(
+    native: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A logical 24 MiB view survives failed native release and supports retry."""
+    size = 24 << 20
+    padded = torch.empty(size + (64 << 10), dtype=torch.uint8)
+    offset = (-padded.data_ptr()) % (64 << 10)
+    pointer = padded.data_ptr() + offset
+    cupy = Mock()
+    cupy.ndarray.side_effect = lambda *args, **kwargs: padded[offset : offset + size]
+    cupy.cuda.Device.return_value = nullcontext()
+    monkeypatch.setitem(sys.modules, "cupy", cupy)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+
+    def allocate(usable: int, out: object) -> int:
+        cupy.cuda.runtime.free.assert_called_once_with(0)
+        assert usable == size
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = pointer
+        return 0
+
+    native.graid_gds_allocate_buffer.side_effect = allocate
+    native.graid_gds_release_buffer.side_effect = [-errno.EBUSY, 0]
+    backend = Backend()
+    buffer = backend.allocate_staging_buffer(size, torch.device("cuda", 0))
+    assert buffer.nbytes == size
+    assert buffer.data_ptr() == pointer
+    with pytest.raises(OSError):
+        backend.release_staging_buffer(buffer)
+    owner = weakref.ref(buffer)
+    del buffer
+    retained = owner()
+    assert retained is not None
+    backend.release_staging_buffer(retained)
+    backend.close_driver()
+
+
+def test_staging_oversized_window_rejected_before_cuda_allocation(native: Mock) -> None:
+    """The fixed native pin limit fails explicitly before allocating CUDA memory."""
+    with pytest.raises(ValueError, match="32 MiB"):
+        Backend().allocate_staging_buffer(32 << 20, torch.device("cuda", 0))
+    native.graid_gds_allocate_buffer.assert_not_called()

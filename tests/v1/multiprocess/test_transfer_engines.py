@@ -102,7 +102,7 @@ def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
     monkeypatch.setattr(
         dispatch,
         "run_staged_loop",
-        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])),
+        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])) or [],
     )
     transfer_kv_per_object_group(
         MagicMock(),
@@ -144,7 +144,7 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
     monkeypatch.setattr(
         dispatch,
         "run_staged_loop",
-        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])),
+        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])) or [],
     )
     transfer_kv_per_object_group(
         MagicMock(),

@@ -46,6 +46,7 @@ def harness(monkeypatch):
 
     def fake_stage(engine, memory_objs, buffers, direction):
         log.append(("stage", [obj.name for obj in memory_objs], list(buffers)))
+        return []
 
     def fake_kernel(pointers, buffers, block_ids, device, direction, *rest):
         log.append(("kernel", block_ids.tolist(), rest[-1]))

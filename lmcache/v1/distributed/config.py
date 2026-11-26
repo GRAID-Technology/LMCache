@@ -354,14 +354,14 @@ class GdsL1Config:
     When present on :class:`L1ManagerConfig`, the L1 medium becomes an NVMe
     slab accessed via GPUDirect Storage DMA instead of pinned DRAM (mutually
     exclusive with the pinned-DRAM tier in ``memory_config``). cuFile and
-    hipFile use a filesystem slab; uGDS uses a raw device. Phoenix uses a
+    hipFile and Graid use a filesystem slab; uGDS uses a raw device. Phoenix uses a
     filesystem slab on any VFS-mounted storage: local NVMe for the DMA fast
     path, NFS / NVMe-oF mounts with degraded (non-DMA) performance. Carries
     the slab location, capacity, backend, and DMA mode.
     """
 
     file_location: str
-    """Directory for a cuFile/hipFile/phx slab, or an ``ugds_drv``
+    """Directory for a cuFile/hipFile/phx slab or a Graid XFS slab, or an ``ugds_drv``
     character-device path for uGDS."""
 
     size_in_bytes: int
@@ -370,14 +370,17 @@ class GdsL1Config:
     must not exceed its reported namespace capacity."""
 
     use_direct_io: bool = True
-    """Use ``O_DIRECT`` for cuFile/hipFile. Ignored by uGDS."""
+    """Use ``O_DIRECT`` for filesystem backends; mandatory for Graid.
+    Ignored by uGDS."""
 
     backend: str = "auto"
     """GPU storage backend. ``auto`` selects cuFile on CUDA and hipFile on
     ROCm; ``ugds`` can be used on either platform with a matching
     ``libugds.so`` and treats ``file_location`` as a character-device path;
     ``phx`` uses the Phoenix phxfs DMA path with a filesystem slab and a
-    matching ``libphoenix.so``."""
+    matching ``libphoenix.so``. Explicit ``graid`` requires CUDA, an XFS
+    directory backed by a Graid VD, and ABI-1 ``libgraid_gds.so`` with both
+    qualified read and write capabilities."""
 
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""

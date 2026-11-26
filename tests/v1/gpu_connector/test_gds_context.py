@@ -693,3 +693,29 @@ def test_completion_rejects_error_or_short_region(actual: int) -> None:
         receipt.validate()
     second.result.value = 4096
     receipt.validate()
+
+
+def test_deregistration_retries_only_the_remaining_staging_regions(
+    monkeypatch: pytest.MonkeyPatch, backend: GDSBackend
+) -> None:
+    """A failed second unpin can be retried without unregistering the first twice."""
+    context = GDSContext(backend)
+    context.initialized = True
+    buffer = torch.empty(24 << 20, dtype=torch.uint8)
+    first = buffer.data_ptr()
+    second = first + (16 << 20)
+    attempts: list[int] = []
+
+    def deregister(region: torch.Tensor) -> None:
+        base = region.data_ptr()
+        attempts.append(base)
+        if attempts == [first, second]:
+            raise OSError("second region still busy")
+
+    _use_fake_stream(monkeypatch, 7)
+    monkeypatch.setattr(backend, "deregister_buffer", deregister)
+    context.register_gpu_buffer(buffer)
+    with pytest.raises(OSError, match="second region still busy"):
+        context.deregister_gpu_buffer(buffer)
+    context.deregister_gpu_buffer(buffer)
+    assert attempts == [first, second, second]

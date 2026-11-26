@@ -34,8 +34,10 @@ from lmcache.v1.common.utils import (
     normalize_and_discover_per_layer_formats,
 )
 from lmcache.v1.gpu_connector.gds_context import (
+    allocate_gds_staging_buffer,
     deregister_gds_gpu_buffer,
     register_gds_gpu_buffer,
+    release_gds_staging_buffer,
 )
 from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -114,10 +116,8 @@ class _TempGPUBuffer:
         self._lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
         self._max_batch_size = max_batch_size
 
-        self._temp_buffer = torch.empty(
-            self._get_size_for_single_batch() * max_batch_size,
-            dtype=torch.uint8,
-            device=device,
+        self._temp_buffer = allocate_gds_staging_buffer(
+            self._get_size_for_single_batch() * max_batch_size, device
         )
 
         # Offset map: (batch_idx, object_group_idx, kernel_group_idx) ->
@@ -510,6 +510,7 @@ class GPUCacheContext(BaseCacheContext):
         self.cuda_stream_.synchronize()
         with torch_dev.stream(self.cuda_stream_):
             deregister_gds_gpu_buffer(self._temp_buffer.buffer)
+            release_gds_staging_buffer(self._temp_buffer.buffer)
         self._close_kv_wrappers()
 
     def _close_kv_wrappers(self) -> None:

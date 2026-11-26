@@ -49,6 +49,9 @@ class GDSBackend(ABC):
     """
 
     name: ClassVar[str]
+    #: Require terminal read completion and full-byte validation before consumers
+    #: use a staging buffer. Other backends retain stream-ordered consumption.
+    requires_read_validation: ClassVar[bool] = False
     _driver: ClassVar[SharedDriver | None] = None
 
     @classmethod
@@ -58,6 +61,32 @@ class GDSBackend(ABC):
 
     def validate_environment(self) -> None:
         """Raise ValueError for an unsupported runtime; the default accepts all."""
+        return None
+
+    def allocate_staging_buffer(
+        self, nbytes: int, device: torch.device
+    ) -> torch.Tensor:
+        """Allocate a flat uint8 staging tensor with exactly nbytes logical bytes.
+
+        Args:
+            nbytes: Positive logical staging capacity in bytes.
+            device: Explicit accelerator device.
+        Returns:
+            Contiguous byte tensor retained until release_staging_buffer.
+        Raises:
+            ValueError: The backend cannot represent the requested capacity.
+            OSError: Native preparation fails.
+        """
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
+
+    def release_staging_buffer(self, buffer: torch.Tensor) -> None:
+        """Release idle staging after all logical registrations are removed.
+
+        Args:
+            buffer: Tensor returned by allocate_staging_buffer.
+        Raises:
+            OSError: Native release failed; retain ownership for a later retry.
+        """
         return None
 
     @abstractmethod

@@ -103,6 +103,40 @@ def close_l1_gds_context(owner: int) -> None:
             del _owner_contexts[owner]
 
 
+def allocate_gds_staging_buffer(nbytes: int, device: torch.device) -> torch.Tensor:
+    """Allocate logical staging through the active slab, or plain torch when off.
+
+    Args:
+        nbytes: Requested byte capacity.
+        device: Explicit accelerator device.
+    Returns:
+        A flat uint8 tensor; release it after deregistration.
+    Raises:
+        ValueError: The active backend cannot support this capacity.
+        OSError: Native staging preparation fails.
+    """
+    with _owner_contexts_lock:
+        contexts = [get_gds_context(), *_owner_contexts.values()]
+    for context in contexts:
+        if context.initialized:
+            return context.allocate_staging_buffer(nbytes, device)
+    return torch.empty(nbytes, dtype=torch.uint8, device=device)
+
+
+def release_gds_staging_buffer(buffer: torch.Tensor) -> None:
+    """Release backend-owned staging after every logical slice is unregistered.
+
+    Args:
+        buffer: Tensor returned by allocate_gds_staging_buffer.
+    Raises:
+        OSError: Native release failed; the context retains its allocation.
+    """
+    with _owner_contexts_lock:
+        contexts = [get_gds_context(), *_owner_contexts.values()]
+    for context in contexts:
+        context.release_staging_buffer(buffer)
+
+
 def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
     """Register a GPU staging buffer with each live slab on its current stream.
 
@@ -199,6 +233,7 @@ class GDSContext:
         self._submissions: dict[int, _StreamSubmissions] = {}
         # Registry of GDS-registered GPU regions and the streams they run on
         self._registry_lock = threading.Lock()
+        self._staging_allocations: dict[int, torch.Tensor] = {}
         self._buffers: list[torch.Tensor] = []
         self._base_ptrs: list[int] = []
         self._nbytes: list[int] = []
@@ -253,6 +288,39 @@ class GDSContext:
         if self._backend is None:
             raise RuntimeError("GDS context has no backend")
         return self._backend
+
+    def allocate_staging_buffer(
+        self, nbytes: int, device: torch.device
+    ) -> torch.Tensor:
+        """Allocate and retain backend staging until explicit release or close.
+
+        Args:
+            nbytes: Logical byte capacity.
+            device: Explicit accelerator device.
+        Returns:
+            Flat uint8 tensor with the requested logical capacity.
+        Raises:
+            ValueError: Unsupported backend capacity.
+            OSError: Native preparation fails.
+        """
+        if self._backend is None:
+            return torch.empty(nbytes, dtype=torch.uint8, device=device)
+        buffer = self.backend.allocate_staging_buffer(nbytes, device)
+        self._staging_allocations[buffer.data_ptr()] = buffer
+        return buffer
+
+    def release_staging_buffer(self, buffer: torch.Tensor) -> None:
+        """Release idle staging; failed release retains ownership for retry.
+
+        Args:
+            buffer: Previously allocated staging tensor.
+        Raises:
+            OSError: Native release failed.
+        """
+        base = buffer.data_ptr()
+        if base in self._staging_allocations:
+            self.backend.release_staging_buffer(buffer)
+            del self._staging_allocations[base]
 
     def register_gpu_buffer(self, buffer: torch.Tensor) -> None:
         """Register a staging buffer (and its stream) with the GDS library.
@@ -315,9 +383,11 @@ class GDSContext:
         nbytes = buf.numel()
         with self._registry_lock:
             for start in range(0, nbytes, _MAX_GDS_REGION):
-                self._deregister_region_locked(
-                    buf[start : min(start + _MAX_GDS_REGION, nbytes)]
-                )
+                region = buf[start : min(start + _MAX_GDS_REGION, nbytes)]
+                ptr = region.data_ptr()
+                idx = bisect.bisect_left(self._base_ptrs, ptr)
+                if idx < len(self._base_ptrs) and self._base_ptrs[idx] == ptr:
+                    self._deregister_region_locked(region)
             if raw_stream in self._registered_streams:
                 try:
                     self.backend.deregister_stream(raw_stream)
@@ -397,14 +467,10 @@ class GDSContext:
         # ``deregister_gpu_buffer`` normally clears these first; this is the
         # shutdown sweep for anything left).
         with self._registry_lock:
-            for buf in self._buffers:
-                try:
-                    self.backend.deregister_buffer(buf)
-                except Exception as e:
-                    logger.warning("GDSContext.close: deregister_buffer: %s", e)
-            self._buffers.clear()
-            self._base_ptrs.clear()
-            self._nbytes.clear()
+            for buf in list(self._buffers):
+                self._deregister_region_locked(buf)
+            for buffer in list(self._staging_allocations.values()):
+                self.release_staging_buffer(buffer)
             for raw_stream in list(self._registered_streams):
                 try:
                     self.backend.deregister_stream(raw_stream)
@@ -454,10 +520,7 @@ class GDSContext:
             raise ValueError(
                 f"GDS buffer at 0x{base:x} is not registered by this context"
             )
-        try:
-            self.backend.deregister_buffer(self._buffers[idx])
-        except Exception as e:
-            logger.warning("GDSContext: deregister_buffer: %s", e)
+        self.backend.deregister_buffer(self._buffers[idx])
         del self._buffers[idx]
         del self._base_ptrs[idx]
         del self._nbytes[idx]
