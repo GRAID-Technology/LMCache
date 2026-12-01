@@ -1225,7 +1225,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_ipc_handle: bytes,
         skip_first_n_tokens: int = 0,
     ) -> tuple[bytes, bool]:
-        """Retrieve the CPU KV cache and put into GPU blocks.
+        """Restore cached KV into a worker's GPU blocks.
 
         Args:
             key: The IPC key for the KV cache blocks.
@@ -1257,6 +1257,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ``skip_first_n_tokens`` counts from ``key.start``, so it reaches
             the unfull chunk only when the range has no full chunk (the
             engine's prefix cache already holds part of the unfull chunk).
+            Successful restore telemetry counts the token span once per worker
+            and excludes tokens already present in its local prefix cache.
         """
         waiter = self._host_event_waiter
         if waiter is not None and not waiter.in_run():
@@ -1438,26 +1440,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 total_bytes = 0
                 retrieve_succeeded = True
                 try:
-                    num_tokens = (
-                        num_chunks * self._ctx.chunk_size
-                        + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0)
-                        if len(prefetched_keys) == expected_retained
-                        else 0
-                    )
-                    end_event = Event(
-                        event_type=EventType.MP_RETRIEVE_END,
-                        session_id=key.request_id,
-                        metadata={
-                            "retrieved_count": len(prefetched_keys),
-                            "device": str(cache_context.device),
-                            "engine_id": instance_id,
-                            "model_name": model_name,
-                            "cache_salt": key.cache_salt,
-                            "total_bytes": total_bytes,
-                            "num_tokens": num_tokens,
-                            "transfer_key": transfer_key,
-                        },
-                    )
                     if pinned_operation and retained_keys:
                         found_keys, found_objects = (
                             self._ctx.storage_manager.unsafe_read(
@@ -1542,6 +1524,38 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     self._record_terminal_event(
                         entry, event_backend, event, cache_context.stream
                     )
+                    completed_range = (
+                        retrieve_succeeded
+                        and expected_retained > 0
+                        and len(prefetched_keys) == expected_retained
+                    )
+                    num_tokens = 0
+                    if completed_range:
+                        tail_tokens = (
+                            key.end % self._ctx.chunk_size if unfull_obj_keys else 0
+                        )
+                        num_tokens = max(
+                            0,
+                            num_chunks * self._ctx.chunk_size
+                            + tail_tokens
+                            - skip_first_n_tokens,
+                        )
+                    end_event = Event(
+                        event_type=EventType.MP_RETRIEVE_END,
+                        session_id=key.request_id,
+                        metadata={
+                            "retrieved_count": len(prefetched_keys)
+                            if completed_range
+                            else 0,
+                            "device": str(cache_context.device),
+                            "engine_id": instance_id,
+                            "model_name": model_name,
+                            "cache_salt": key.cache_salt,
+                            "total_bytes": total_bytes if completed_range else 0,
+                            "num_tokens": num_tokens,
+                            "transfer_key": transfer_key,
+                        },
+                    )
                     if pinned_operation and retained_keys:
                         completion_id, terminal_future = self._register_io_completion(
                             receipts, end_event if receipts else None, entry
@@ -1568,12 +1582,16 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         )
             if outcome_future is not None:
                 retrieve_succeeded = outcome_future.result()
-            if retrieve_succeeded:
+            if retrieve_succeeded and num_tokens:
                 ed = time.perf_counter()
                 logger.info(
-                    "Retrieved %d tokens in %.3f seconds",
+                    "Retrieved %d tokens on %s in %.3f seconds "
+                    "(worker_id=%d, request_id=%s)",
                     num_tokens,
+                    cache_context.device,
                     ed - st,
+                    instance_id,
+                    key.request_id,
                 )
 
             return (

@@ -121,6 +121,11 @@ flowchart TD
   that contains one.
 - **Partial work.** When a later run raises, the earlier runs are already
   queued. The handler marks the retrieve failed, so the blocks are not used.
+- **Restore counts.** The completion event counts one logical token span per
+  worker, including any unfull tail and excluding the prefix already cached
+  by the engine. Object groups may cover the same tokens. With native I/O,
+  LMCache validates the receipts before logging a successful restore with the
+  GPU, worker ID, and request ID.
 - **One thread per context.** The handlers' client affinity makes one thread
   drive a context's stream and staging slots; the engines rely on it.
 

@@ -394,6 +394,79 @@ def test_retrieve_full_attention_only_reads_everything(monkeypatch):
     assert len(mem) == 3 and all(o is not None for o in mem)
 
 
+@pytest.mark.parametrize("completed_bytes", [8, 4])
+def test_gds_retrieve_reports_completed_tokens_for_worker(
+    monkeypatch: pytest.MonkeyPatch, completed_bytes: int
+) -> None:
+    """Report the usable token span once per rank after receipts validate."""
+    fixture_module, _, _ = _make_module(monkeypatch, 3, [-1, 1])
+    ctx = fixture_module.context
+    storage = cast(MagicMock, ctx.storage_manager)
+    storage.l1_managers.return_value = [SimpleNamespace(backend_type=L1BackendType.GDS)]
+    entry = fixture_module.get_and_touch_context_entry(1)
+    assert entry is not None and entry.event_backend is not None
+    cache_context = entry.cache_context
+    cache_context.device = torch.device("cuda:1")
+    submission = Submission(8, 0, 0)
+    submission.result.value = completed_bytes
+    cache_context.transfer_object_group.side_effect = None
+    cache_context.transfer_object_group.return_value = [
+        GDSCompletion(((submission, 8),))
+    ]
+
+    dispatcher = MagicMock()
+    handlers = {}
+    dispatcher.register.side_effect = lambda name, handler, **kw: handlers.update(
+        {name: handler}
+    )
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", lambda: dispatcher)
+    monkeypatch.setattr(mod, "Event", ObservedEvent)
+    monkeypatch.setattr(
+        mod,
+        "submit_callback_to_stream",
+        lambda stream, kind, payload: handlers[kind](payload),
+    )
+    logger = MagicMock()
+    monkeypatch.setattr(mod, "logger", logger)
+    module = LMCacheDrivenTransferModule(ctx)
+    _register_test_context(monkeypatch, module, cache_context, entry.event_backend)
+
+    _, ok = module.retrieve(
+        SimpleNamespace(
+            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+        ),
+        1,
+        [[1, 2, 3], [0, 0, 4]],
+        b"producer",
+        skip_first_n_tokens=256,
+    )
+
+    assert ok is (completed_bytes == 8)
+    (end_event,) = [
+        args.args[0]
+        for args in ctx.event_bus.publish.call_args_list
+        if args.args[0].event_type == mod.EventType.MP_RETRIEVE_END
+    ]
+    logs = [
+        args.args[0] % args.args[1:]
+        for args in logger.info.call_args_list
+        if args.args[0].startswith("Retrieved ")
+    ]
+    if ok:
+        assert end_event.metadata["num_tokens"] == 512
+        assert end_event.metadata["retrieved_count"] == 4
+        assert end_event.metadata["total_bytes"] == 40
+        assert end_event.metadata["device"] == "cuda:1"
+        assert len(logs) == 1
+        assert "Retrieved 512 tokens" in logs[0] and "cuda:1" in logs[0]
+        assert "request_id=req" in logs[0]
+    else:
+        assert end_event.metadata["num_tokens"] == 0
+        assert end_event.metadata["retrieved_count"] == 0
+        assert end_event.metadata["total_bytes"] == 0
+        assert not logs
+
+
 def test_retrieve_never_reads_aux_groups(monkeypatch):
     """The std retrieve skips connector-private aux object groups.
 
