@@ -420,7 +420,7 @@ class MPCacheServerContext:
         with ExitStack() as cleanup:
             hierarchy = storage_manager_config.local_hierarchy
             provider = (
-                create_migration_copy_provider()
+                create_migration_copy_provider(hierarchy.demotion_cuda_device)
                 if hierarchy is not None and hierarchy.demotion
                 else None
             )

@@ -13,6 +13,7 @@ import torch
 from lmcache import torch_dev, torch_device_type
 from lmcache.logging import init_logger
 from lmcache.v1.distributed.internal_api import MigrationCopyUncertainError
+from lmcache.v1.gpu_connector.gds_backends.base import GDSUncertainCompletionError
 from lmcache.v1.gpu_connector.gds_context import (
     GDSCompletion,
     GDSContext,
@@ -58,20 +59,27 @@ def _gds_slice(destination: GDSMemoryObject, offset: int, size: int) -> GDSMemor
     return view
 
 
-def create_migration_copy_provider() -> "GDSMigrationCopyProvider":
-    """Create the production provider on explicit primary accelerator index zero.
+def create_migration_copy_provider(cuda_device: int = 0) -> "GDSMigrationCopyProvider":
+    """Create the provider on an explicitly selected accelerator.
 
+    Args:
+        cuda_device: Visible CUDA device index. Zero is also the default on
+            other accelerator platforms.
     Returns:
         A provider allocating its bounded GPU buffer before manager startup.
         GDS registration is deferred until its owning slab exists.
 
     Raises:
-        ValueError: No accelerator is available for the required staging path.
+        ValueError: The selected accelerator is unavailable.
         RuntimeError: Device stream or staging allocation cannot be created.
     """
     if not torch_dev.is_available():
         raise ValueError("RAM-to-GDS demotion requires an available accelerator")
-    return GDSMigrationCopyProvider(torch.device(torch_device_type, 0))
+    if (torch_device_type != "cuda" and cuda_device != 0) or not (
+        0 <= cuda_device < torch_dev.device_count()
+    ):
+        raise ValueError(f"demotion_cuda_device {cuda_device} is not available")
+    return GDSMigrationCopyProvider(torch.device(torch_device_type, cuda_device))
 
 
 @dataclass
@@ -169,11 +177,11 @@ class GDSMigrationCopyProvider:
             with platform_stream.stream_context(self._device, self._stream):
                 if self._context is None:
                     allocation = context.allocate_staging_buffer(
-                        _STAGING_BYTES, self._device
+                        _STAGING_BYTES, self._device, for_migration=True
                     )
                     offset = (-allocation.data_ptr()) % _ALIGNMENT
                     self._capacity = (
-                        (_STAGING_BYTES - offset) // _ALIGNMENT
+                        (allocation.nbytes - offset) // _ALIGNMENT
                     ) * _ALIGNMENT
                     self._allocation = allocation
                     staging = allocation[offset : offset + self._capacity]
@@ -252,7 +260,9 @@ class GDSMigrationCopyProvider:
             return {
                 "device": str(self._device),
                 "staging_capacity_bytes": self._capacity,
-                "staging_allocated_bytes": 0 if self._closed else _STAGING_BYTES,
+                "staging_allocated_bytes": (
+                    self._allocation.nbytes if self._allocation is not None else 0
+                ),
                 "copy_active": self._active is not None,
                 "validated_bytes": self._completed_bytes,
                 "quarantine_reason": self._quarantine_reason,
@@ -294,4 +304,9 @@ class GDSMigrationCopyProvider:
             if not terminal:
                 with self._state_lock:
                     self._quarantine_reason = "Migration stream completion is unknown"
-        active.receipt.validate()
+        try:
+            active.receipt.validate()
+        except GDSUncertainCompletionError as error:
+            with self._state_lock:
+                self._quarantine_reason = str(error)
+            raise MigrationCopyUncertainError(str(error)) from error

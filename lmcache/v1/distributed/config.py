@@ -385,6 +385,9 @@ class GdsL1Config:
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
 
+    migration_write_mode: str = "off"
+    """Backend mode for demotion staging, derived from the hierarchy settings."""
+
 
 @dataclass(frozen=True)
 class SharedDevDaxConfig:
@@ -751,6 +754,8 @@ class LocalHierarchyConfig:
     gds_tag: str
     p2p_receive_reserve_gb: float
     demotion: bool = False
+    graid_producer_parity: str = "off"
+    demotion_cuda_device: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -771,13 +776,21 @@ class LocalHierarchyConfig:
             raise ValueError("Peer receive reserve must be a finite nonnegative number")
         if not isinstance(self.demotion, bool):
             raise ValueError("Hierarchy demotion must be a boolean")
+        if self.graid_producer_parity not in ("off", "raid5", "raid6"):
+            raise ValueError("graid_producer_parity must be off, raid5, or raid6")
+        if type(self.demotion_cuda_device) is not int or self.demotion_cuda_device < 0:
+            raise ValueError("demotion_cuda_device must be a nonnegative CUDA index")
+        if not self.demotion and self.graid_producer_parity != "off":
+            raise ValueError("graid_producer_parity requires demotion")
+        if not self.demotion and self.demotion_cuda_device != 0:
+            raise ValueError("demotion_cuda_device requires demotion")
 
     @classmethod
     def from_dict(cls, values: object) -> "LocalHierarchyConfig":
         """Validate the local hierarchy JSON object.
 
         Args:
-            values: Decoded JSON with RAM/GDS tags, receive reserve and demotion.
+            values: Decoded JSON with tier tags, receive reserve and demotion options.
 
         Returns:
             Validated local hierarchy settings.
@@ -786,15 +799,18 @@ class LocalHierarchyConfig:
             ValueError: Fields are missing, unknown or have invalid types/values.
         """
         required = {"ram_tag", "gds_tag", "p2p_receive_reserve_gb"}
+        optional = {"demotion", "graid_producer_parity", "demotion_cuda_device"}
         if not isinstance(values, dict):
             raise ValueError("--local-hierarchy requires a JSON object")
-        if not required <= values.keys() or values.keys() - required - {"demotion"}:
+        if not required <= values.keys() or values.keys() - required - optional:
             raise ValueError("--local-hierarchy has missing or unknown fields")
         return cls(
             ram_tag=values["ram_tag"],
             gds_tag=values["gds_tag"],
             p2p_receive_reserve_gb=values["p2p_receive_reserve_gb"],
             demotion=values.get("demotion", False),
+            graid_producer_parity=values.get("graid_producer_parity", "off"),
+            demotion_cuda_device=values.get("demotion_cuda_device", 0),
         )
 
 
@@ -879,6 +895,10 @@ class StorageManagerConfig:
             if not 0 <= reserve_gb < get_configured_capacity_bytes(ram) / 1024**3:
                 raise ValueError("Peer receive reserve must fit within the RAM pool")
             ram.peer_receive_reserve_bytes = int(reserve_gb * 1024**3)
+            if hierarchy.graid_producer_parity != "off" and (
+                gds.gds_l1_config is None or gds.gds_l1_config.backend != "graid"
+            ):
+                raise ValueError("graid_producer_parity requires the graid GDS backend")
             if hierarchy.demotion:
                 eviction = ram.eviction
                 if eviction is None:
@@ -1033,7 +1053,10 @@ def add_storage_manager_args(
     parser.add_argument(
         "--local-hierarchy",
         metavar="JSON",
-        help="RAM/GDS tags, p2p_receive_reserve_gb and optional demotion",
+        help=(
+            "RAM/GDS tags, p2p_receive_reserve_gb and optional demotion settings "
+            "(graid_producer_parity and demotion_cuda_device)"
+        ),
     )
     # L1 Memory Manager Config
     memory_group = parser.add_argument_group(

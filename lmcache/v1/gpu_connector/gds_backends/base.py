@@ -14,6 +14,10 @@ import torch
 from lmcache.v1.gpu_connector.gds_backends._driver import SharedDriver
 
 
+class GDSUncertainCompletionError(RuntimeError):
+    """The backend cannot prove that DMA consumers released the transfer ranges."""
+
+
 class Submission:
     """Native IO arguments retained until the issuing stream completes.
 
@@ -78,6 +82,30 @@ class GDSBackend(ABC):
             OSError: Native preparation fails.
         """
         return torch.empty(nbytes, dtype=torch.uint8, device=device)
+
+    def configure_migration_write_mode(self, mode: str) -> None:
+        """Validate a backend-specific mode before opening the slab.
+
+        Args:
+            mode: Backend-specific mode for writes from demotion staging.
+        Raises:
+            ValueError: The backend does not support the requested mode.
+        """
+        if mode != "off":
+            raise ValueError(f"{self.name} does not support migration mode {mode}")
+
+    def allocate_migration_staging_buffer(
+        self, nbytes: int, device: torch.device
+    ) -> torch.Tensor:
+        """Allocate demotion staging with up to nbytes of writable payload space.
+
+        Args:
+            nbytes: Maximum payload bytes, excluding backend-owned scratch.
+            device: Explicit accelerator device.
+        Returns:
+            A flat byte tensor retained until release_staging_buffer.
+        """
+        return self.allocate_staging_buffer(nbytes, device)
 
     def release_staging_buffer(self, buffer: torch.Tensor) -> None:
         """Release idle staging after all logical registrations are removed.

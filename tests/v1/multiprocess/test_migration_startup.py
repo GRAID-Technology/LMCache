@@ -49,7 +49,7 @@ def test_demotion_startup_creates_and_injects_provider(
     config = _config(True)
     context = engine_context.MPCacheServerContext(config)
     try:
-        factory.assert_called_once_with()
+        factory.assert_called_once_with(0)
         storage_constructor.assert_called_once_with(
             config, migration_copy_provider=provider
         )

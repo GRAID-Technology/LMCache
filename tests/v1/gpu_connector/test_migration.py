@@ -17,7 +17,10 @@ import torch
 # First Party
 from lmcache.v1.distributed.internal_api import MigrationCopyUncertainError
 from lmcache.v1.gpu_connector import gpu_ops, migration
-from lmcache.v1.gpu_connector.gds_backends.base import Submission
+from lmcache.v1.gpu_connector.gds_backends.base import (
+    GDSUncertainCompletionError,
+    Submission,
+)
 from lmcache.v1.gpu_connector.gds_context import (
     GDSCompletion,
     GDSContext,
@@ -206,6 +209,33 @@ def test_unaligned_logical_object_is_rejected_before_dma(context: _Context) -> N
     provider.close()
 
 
+def test_operation_chunks_at_the_backends_usable_capacity(
+    context: _Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backend that reserves space for parity must still copy every data byte."""
+    allocate = context.allocate_staging_buffer
+
+    def allocate_with_sidecar(
+        nbytes: int, device: torch.device, *, for_migration: bool = False
+    ) -> torch.Tensor:
+        assert for_migration
+        return allocate(min(nbytes, 14 << 20), device, for_migration=True)
+
+    monkeypatch.setattr(context, "allocate_staging_buffer", allocate_with_sidecar)
+    size = 24 << 20
+    source, destination = _objects(size)
+    provider = migration.GDSMigrationCopyProvider(torch.device("cpu"))
+    try:
+        provider.copy(source, destination)
+        (first_offset, first), (second_offset, second) = context.writes
+        assert first_offset == destination.slab_offset
+        assert second_offset == first_offset + first.nbytes
+        assert first.nbytes + second.nbytes == size
+        assert provider.report_status()["validated_bytes"] == size
+    finally:
+        provider.close()
+
+
 @pytest.mark.parametrize("result", [-5, 4095])
 def test_terminal_negative_or_short_receipt_allows_safe_rollback(
     context: _Context, result: int
@@ -219,6 +249,29 @@ def test_terminal_negative_or_short_receipt_allows_safe_rollback(
     assert provider.report_status()["quarantine_reason"] == ""
     provider.close()
     assert len(context.deregistrations) == 1
+
+
+def test_failed_descriptor_drain_retains_the_active_copy_after_stream_completion(
+    context: _Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A terminal CUDA event does not prove that an ambiguous DMA lease drained."""
+    validate_receipt = GDSCompletion.validate
+
+    def validate(receipt: GDSCompletion) -> None:
+        if len(context.writes) == 2:
+            raise GDSUncertainCompletionError("descriptor drain failed")
+        validate_receipt(receipt)
+
+    monkeypatch.setattr(GDSCompletion, "validate", validate)
+    source, destination = _objects(24 << 20)
+    provider = migration.GDSMigrationCopyProvider(torch.device("cpu"))
+    with pytest.raises(MigrationCopyUncertainError, match="descriptor drain"):
+        provider.copy(source, destination)
+    assert provider.report_status()["copy_active"] is True
+    assert provider.report_status()["quarantine_reason"]
+    with pytest.raises(MigrationCopyUncertainError):
+        provider.close()
+    assert context.deregistrations == []
 
 
 @pytest.mark.parametrize("failure", ["submit", "event", "timeout"])

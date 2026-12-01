@@ -18,6 +18,7 @@ import torch
 
 # First Party
 from lmcache.v1.gpu_connector._gds_backends import create_backend
+from lmcache.v1.gpu_connector.gds_backends.base import GDSUncertainCompletionError
 from lmcache.v1.gpu_connector.gds_backends.graid import Backend
 
 
@@ -54,6 +55,22 @@ def test_explicit_cuda_backend(native: Mock, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(torch.version, "cuda", None)
     with pytest.raises(ValueError, match="CUDA"):
         create_backend("graid")
+
+
+@pytest.mark.parametrize("soname", ["libgraid_gds.so.1", "libgraid_gds.so"])
+def test_abi1_library_can_load_without_a_loader_cache_entry(
+    native: Mock, monkeypatch: pytest.MonkeyPatch, soname: str
+) -> None:
+    """Find a packaged SONAME or an existing unversioned development library."""
+
+    def load(path: str) -> Mock:
+        if path != soname:
+            raise OSError(f"{path} missing")
+        return native
+
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: None)
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    assert Backend().library() is native
 
 
 @pytest.mark.parametrize(("version", "capabilities"), [(2, 3), (1, 1), (1, 2)])
@@ -204,3 +221,102 @@ def test_staging_oversized_window_rejected_before_cuda_allocation(native: Mock) 
     with pytest.raises(ValueError, match="32 MiB"):
         Backend().allocate_staging_buffer(32 << 20, torch.device("cuda", 0))
     native.graid_gds_allocate_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "symbol", "capability", "data_mib", "sidecar_mib"),
+    [("raid5", "parity", 32, 16, 8), ("raid6", "pq", 128, 14, 14)],
+)
+def test_producer_write_uses_only_its_demotion_window(
+    native: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    symbol: str,
+    capability: int,
+    data_mib: int,
+    sidecar_mib: int,
+) -> None:
+    """Pass exact data and sidecar offsets, retaining normal I/O elsewhere."""
+    data, sidecar = data_mib << 20, sidecar_mib << 20
+    memory = torch.empty(data + sidecar + 4096, dtype=torch.uint8)
+    start = (-memory.data_ptr()) % 4096
+    base = memory.data_ptr() + start
+    cupy = Mock()
+    cupy.ndarray.side_effect = lambda length, **kwargs: memory[start : start + length]
+    cupy.cuda.Device.return_value = nullcontext()
+    monkeypatch.setitem(sys.modules, "cupy", cupy)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    native.graid_gds_capabilities.return_value = 3 | 16 | capability
+
+    def allocate(usable: int, out: object) -> int:
+        assert usable == data + sidecar
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = base
+        return 0
+
+    def complete(
+        fd: int,
+        buf: ctypes.c_void_p,
+        size: int,
+        file_offset: int,
+        buffer_offset: int,
+        parity_offset: int,
+        parity_capacity: int,
+        result: object,
+        stream: ctypes.c_void_p,
+    ) -> int:
+        assert ((buf.value, size, file_offset, buffer_offset), stream.value) == (
+            (base, 4096, 4096, 4096),
+            123,
+        )
+        assert (parity_offset, parity_capacity) == (data, sidecar)
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_int64))[0] = size
+        return 0
+
+    native.graid_gds_allocate_buffer.side_effect = allocate
+    native.graid_gds_release_buffer.return_value = 0
+    offload = getattr(native, f"graid_gds_write_{symbol}_async")
+    offload.side_effect = complete
+    backend = Backend()
+    backend.configure_migration_write_mode(mode)
+    with backend.open_slab(str(tmp_path), 8192, True) as slab:
+        buffer = backend.allocate_migration_staging_buffer(
+            16 << 20, torch.device("cuda", 1)
+        )
+        try:
+            assert buffer.nbytes == data
+            assert slab.write_async(base, 4096, 4096, 4096, 123).bytes_done == 4096
+            slab.read_async(base, 4096, 0, 0, 123)
+            slab.write_async(base + data + sidecar, 4096, 0, 0, 123)
+            offload.assert_called_once()
+            native.graid_gds_read_async.assert_called_once()
+            native.graid_gds_write_async.assert_called_once()
+            failed = slab.write_async(base, 4096, 4096, 4096, 123)
+            failed.result.value = -errno.EIO
+            with pytest.raises(GDSUncertainCompletionError, match="drain"):
+                _ = failed.bytes_done
+            offload.side_effect = None
+            offload.return_value = -errno.EIO
+            with pytest.raises(OSError, match="write"):
+                slab.write_async(base, 4096, 4096, 4096, 123)
+            native.graid_gds_write_async.assert_called_once()
+        finally:
+            backend.release_staging_buffer(buffer)
+    backend.close_driver()
+
+
+@pytest.mark.parametrize("missing_symbol", [False, True])
+def test_optional_symbol_and_capability_are_required_only_on_opt_in(
+    native: Mock, tmp_path: Path, missing_symbol: bool
+) -> None:
+    """Use old ABI-1 libraries by default and reject an unavailable parity mode."""
+    if missing_symbol:
+        del native.graid_gds_write_parity_async
+        native.graid_gds_capabilities.return_value = 3 | 16 | 32
+    backend = Backend()
+    backend.configure_migration_write_mode("off")
+    with backend.open_slab(str(tmp_path), 4096, True) as slab:
+        slab.write_async(4096, 4096, 0, 0, 123)
+    with pytest.raises(RuntimeError, match="producer parity"):
+        backend.configure_migration_write_mode("raid5")
+    backend.close_driver()

@@ -202,10 +202,11 @@ reserve. ``noop`` and a zero eviction ratio are rejected for RAM. GDS retains
 its independent eviction policy; when a destination cannot fit, demotion tries
 one GDS eviction batch before backing off and retaining RAM.
 
-One background operation copies RAM through a 16 MiB GPU buffer into the
-selected GDS backend. The MP server uses visible accelerator index zero and
-a dedicated lowest-priority stream. Objects larger than the buffer are copied
-in chunks; each chunk's completion and byte count are checked before reuse.
+One background operation copies RAM through up to 16 MiB of GPU data staging
+into the selected GDS backend. The MP server defaults to visible accelerator
+index zero and uses a dedicated lowest-priority stream. Objects larger than
+the buffer are copied in chunks. Each chunk's completion and byte count are
+checked before reuse.
 This bounds staging memory, but does not guarantee foreground latency because
 demand streams can share the same priority. Logical lengths must be multiples
 of 4096 bytes; unaligned objects remain in RAM.
@@ -218,6 +219,16 @@ sooner than one second later. Unknown physical completion quarantines the
 operation and its allocations; server recovery is required before reclaiming
 them. Temporary receive objects are excluded from demotion. No GDS-to-RAM
 promotion or restart persistence is added.
+
+With ``"backend":"graid"``, add ``"graid_producer_parity":"raid5"`` or
+``"graid_producer_parity":"raid6"`` to the hierarchy JSON to opt into
+full-stripe parity on the demotion GPU. This requires the matching Graid AE
+native ABI and an eligible XFS extent. The library uses ordinary writes when
+the extent is ineligible, including first writes to unwritten extents.
+``"demotion_cuda_device":1`` selects the second visible CUDA device for
+background staging. For cross-GPU writes, use the Graid controller GPU for
+restore and enable the Graid core's experimental peer-write and full-stripe
+parity options. ``"graid_producer_parity":"off"`` is the default.
 
 Placement, affinity, and reads
 ------------------------------

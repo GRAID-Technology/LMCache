@@ -183,6 +183,7 @@ class GDSCompletion:
 
         Raises:
             OSError: A backend reported a negative result or short transfer.
+            GDSUncertainCompletionError: The backend cannot prove DMA has drained.
         """
         for submission, expected in self.submissions:
             actual = submission.bytes_done
@@ -262,6 +263,7 @@ class GDSContext:
         else:
             self._backend.validate_environment()
         try:
+            self._backend.configure_migration_write_mode(config.migration_write_mode)
             self._slab_handle = self._backend.open_slab(
                 config.file_location, self._slab_size, config.use_direct_io
             )
@@ -290,22 +292,28 @@ class GDSContext:
         return self._backend
 
     def allocate_staging_buffer(
-        self, nbytes: int, device: torch.device
+        self, nbytes: int, device: torch.device, *, for_migration: bool = False
     ) -> torch.Tensor:
         """Allocate and retain backend staging until explicit release or close.
 
         Args:
             nbytes: Logical byte capacity.
             device: Explicit accelerator device.
+            for_migration: Allow a backend to reserve space for demotion writes.
         Returns:
-            Flat uint8 tensor with the requested logical capacity.
+            Flat uint8 tensor. A demotion allocation may have less payload capacity.
         Raises:
             ValueError: Unsupported backend capacity.
             OSError: Native preparation fails.
         """
         if self._backend is None:
             return torch.empty(nbytes, dtype=torch.uint8, device=device)
-        buffer = self.backend.allocate_staging_buffer(nbytes, device)
+        allocate = (
+            self.backend.allocate_migration_staging_buffer
+            if for_migration
+            else self.backend.allocate_staging_buffer
+        )
+        buffer = allocate(nbytes, device)
         self._staging_allocations[buffer.data_ptr()] = buffer
         return buffer
 

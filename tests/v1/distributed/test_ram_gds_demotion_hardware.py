@@ -5,10 +5,17 @@ Set LMCACHE_GRAID_TEST_DIRECTORY to an existing Graid XFS directory, such as
 /mnt/graid, to exercise the native Graid backend. Each test owns a temporary
 directory under that mount; explicitly requested Graid runs fail on missing
 prerequisites rather than silently skipping native qualification.
+
+Set LMCACHE_GRAID_TEST_PRODUCER_PARITY=raid5 (or raid6) as well to qualify
+MP startup with demotion on cuda:1 and restore on cuda:0. Both visible GPUs
+must be H100s, with cuda:0 assigned to Graid. The fresh and initialized slab
+cases allow native traces to distinguish unwritten-extent fallback from actual
+producer parity selection; successful readback alone does not prove offload.
 """
 
 # Standard
 from collections.abc import Iterator
+from pathlib import Path
 from typing import cast
 import ctypes
 import os
@@ -46,6 +53,8 @@ from lmcache.v1.gpu_connector.gds_context import (
     release_gds_staging_buffer,
 )
 from lmcache.v1.gpu_connector.migration import GDSMigrationCopyProvider
+from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.platform import torch_dev, torch_device_type
 
 _DEVICE = os.environ.get("UGDS_TEST_DEVICE", "")
@@ -124,14 +133,19 @@ def _key(index: int) -> ObjectKey:
     return ObjectKey(ObjectKey.IntHash2Bytes(index), "ram-gds-demotion-hw", 0)
 
 
-def _storage_manager(ram_bytes: int, gds_config: GdsL1Config) -> StorageManager:
-    """Create a real CUDA/GDS hierarchy with a bounded RAM pressure pool.
+def _storage_config(
+    ram_bytes: int,
+    gds_config: GdsL1Config,
+    hierarchy: LocalHierarchyConfig | None = None,
+) -> StorageManagerConfig:
+    """Configure a real CUDA/GDS hierarchy with a bounded RAM pressure pool.
 
     Args:
         ram_bytes: Physical RAM pool size.
         gds_config: Opted-in native backend and owned slab location.
+        hierarchy: Explicit hierarchy, or the baseline ordinary-write hierarchy.
     Returns:
-        An active StorageManager whose demotion worker starts automatically.
+        Validated storage configuration for the real hardware managers.
     """
     eviction = EvictionConfig(
         "LRU",
@@ -149,17 +163,30 @@ def _storage_manager(ram_bytes: int, gds_config: GdsL1Config) -> StorageManager:
         tag="gds",
         eviction=eviction,
     )
-    config = StorageManagerConfig(
+    return StorageManagerConfig(
         ram,
         eviction,
         l1_manager_configs=[ram, gds],
-        local_hierarchy=LocalHierarchyConfig(
+        local_hierarchy=hierarchy
+        or LocalHierarchyConfig(
             "ram",
             "gds",
             p2p_receive_reserve_gb=0,
             demotion=True,
         ),
     )
+
+
+def _storage_manager(ram_bytes: int, gds_config: GdsL1Config) -> StorageManager:
+    """Start the baseline CUDA/GDS hierarchy with a bounded RAM pressure pool.
+
+    Args:
+        ram_bytes: Physical RAM pool size.
+        gds_config: Opted-in native backend and owned slab location.
+    Returns:
+        Active manager owning its automatically started demotion provider.
+    """
+    config = _storage_config(ram_bytes, gds_config)
     provider = GDSMigrationCopyProvider(torch.device("cuda", 0))
     try:
         return StorageManager(config, migration_copy_provider=provider)
@@ -195,9 +222,19 @@ def _store_pattern(
     storage: StorageManager,
     key: ObjectKey,
     layout: MemoryLayoutDesc,
-    value: int,
+    value: int | torch.Tensor,
 ) -> None:
-    """Commit a deterministic RAM object through the public store API."""
+    """Commit a deterministic RAM object through the public store API.
+
+    Args:
+        storage: Live hierarchy with RAM as its initial write destination.
+        key: New object key to reserve and commit.
+        layout: Logical object geometry.
+        value: Byte fill value or exact CPU tensor to copy into the RAM object.
+
+    Raises:
+        RuntimeError: The source object could not be backed by the RAM pool.
+    """
     ram = storage.get_l1_manager_by_tags(
         MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
     )
@@ -210,8 +247,77 @@ def _store_pattern(
     raw_tensor = memory_obj.raw_tensor
     if raw_tensor is None:
         raise RuntimeError("The test RAM object has no backing tensor")
-    raw_tensor.fill_(value)
+    if isinstance(value, torch.Tensor):
+        raw_tensor.copy_(value)
+    else:
+        raw_tensor.fill_(value)
     storage.finish_write([key], l1_owners_of(objects))
+
+
+def _assert_gpu_readback(
+    storage: StorageManager,
+    key: ObjectKey,
+    layout: MemoryLayoutDesc,
+    expected: int | torch.Tensor,
+    expected_slab_offset: int | None = None,
+) -> None:
+    """Restore a GDS-owned object through a controller-local CUDA registration.
+
+    Args:
+        storage: Live hierarchy owning the demoted object.
+        key: Key already published in GDS.
+        layout: One contiguous uint8 tensor describing the object.
+        expected: Exact byte value or CPU tensor used for the original store.
+        expected_slab_offset: If set, require this logical file offset in bytes.
+    """
+    gds = storage.get_l1_manager_by_tags(
+        MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
+    )
+    handle = storage.submit_prefetch_task(
+        PrefetchTaskSpec(
+            key_groups=[GroupedObjectKeys([key], 0, layout)],
+            allowed_l2_memory_tags=frozenset(),
+        ),
+        external_request_id="demotion-gds-readback",
+    )
+    assert storage.wait_prefetch_status(handle, 5)
+    result = storage.query_prefetch_status(handle)
+    assert result is not None
+    assert result.l1_owners[key] == gds.l1_manager_id
+    if result.read_deadline is None:
+        raise AssertionError("The hierarchy prefetch result has no read deadline")
+
+    buffer = allocate_gds_staging_buffer(
+        layout.shapes[0].numel(), torch.device("cuda", 0)
+    )
+    register_gds_gpu_buffer(buffer)
+    try:
+        with storage.read_prefetched_results(
+            [key],
+            l1_owners=result.l1_owners,
+            read_deadline=result.read_deadline,
+        ) as objects:
+            assert objects is not None
+            if expected_slab_offset is not None:
+                assert isinstance(objects[0], GDSMemoryObject)
+                assert objects[0].slab_offset == expected_slab_offset
+            completion = gpu_ops.lmcache_memcpy_async_h2d(objects[0], buffer)
+            torch_dev.synchronize()
+            if completion is not None:
+                completion.validate()
+            if isinstance(expected, torch.Tensor):
+                assert torch.equal(buffer.cpu(), expected)
+            else:
+                assert bool(torch.all(buffer == expected))
+    finally:
+        torch_dev.synchronize()
+        storage.finish_read_prefetched(
+            [key],
+            l1_owners=result.l1_owners,
+            read_deadline=result.read_deadline,
+        )
+        deregister_gds_gpu_buffer(buffer)
+        release_gds_staging_buffer(buffer)
 
 
 def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches(
@@ -247,43 +353,7 @@ def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches(
         assert ram.contains_keys([key]) == set()
         assert gds.contains_keys([key]) == {key}
 
-        handle = storage.submit_prefetch_task(
-            PrefetchTaskSpec(
-                key_groups=[GroupedObjectKeys([key], 0, layout)],
-                allowed_l2_memory_tags=frozenset(),
-            ),
-            external_request_id="demotion-gds-readback",
-        )
-        assert storage.wait_prefetch_status(handle, 5)
-        result = storage.query_prefetch_status(handle)
-        assert result is not None
-        assert result.l1_owners[key] == gds.l1_manager_id
-        if result.read_deadline is None:
-            raise AssertionError("The hierarchy prefetch result has no read deadline")
-
-        buffer = allocate_gds_staging_buffer(object_size, torch.device("cuda", 0))
-        register_gds_gpu_buffer(buffer)
-        try:
-            with storage.read_prefetched_results(
-                [key],
-                l1_owners=result.l1_owners,
-                read_deadline=result.read_deadline,
-            ) as objects:
-                assert objects is not None
-                completion = gpu_ops.lmcache_memcpy_async_h2d(objects[0], buffer)
-                torch_dev.synchronize()
-                if completion is not None:
-                    completion.validate()
-                assert bool(torch.all(buffer == value))
-        finally:
-            torch_dev.synchronize()
-            storage.finish_read_prefetched(
-                [key],
-                l1_owners=result.l1_owners,
-                read_deadline=result.read_deadline,
-            )
-            deregister_gds_gpu_buffer(buffer)
-            release_gds_staging_buffer(buffer)
+        _assert_gpu_readback(storage, key, layout, value)
         final_status = cast(dict[str, object], storage.report_status()["demotion"])
         print(
             f"Observed {object_size}-byte background RAM-to-GDS migration in "
@@ -341,3 +411,146 @@ def test_unaligned_demotion_failure_keeps_ram_and_hides_gds_destination(
         ram.finish_read([key])
     finally:
         storage.close()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LMCACHE_GRAID_TEST_PRODUCER_PARITY"),
+    reason="requires explicit LMCACHE_GRAID_TEST_PRODUCER_PARITY opt-in",
+)
+@pytest.mark.parametrize(
+    ("slab_state", "object_size"),
+    [
+        pytest.param("fresh", 24 << 20, id="fresh-24mib"),
+        pytest.param("initialized", 24 << 20, id="initialized-24mib"),
+        pytest.param("initialized", 120 << 10, id="initialized-120kib"),
+        pytest.param("initialized", 2 << 20, id="initialized-2mib"),
+    ],
+)
+def test_mp_producer_parity_pressure_demotes_and_restores_on_graid_h100(
+    slab_state: str,
+    object_size: int,
+) -> None:
+    """The live MP hierarchy demotes patterned RAM data from the peer H100.
+
+    Args:
+        slab_state: Fresh unwritten slab or a slab initialized before migration.
+        object_size: Aligned payload bytes for the pressure fixture.
+
+    Raises:
+        AssertionError: Explicit hardware prerequisites or migration fail.
+        ValueError: The requested parity mode or slab directory is invalid.
+
+    Note:
+        Trace actual route selection independently. The initialized case writes
+        the entire private slab before any cache store, so FIEMAP unwritten
+        extents cannot make every parity request fall back silently.
+    """
+    mode = os.environ["LMCACHE_GRAID_TEST_PRODUCER_PARITY"]
+    if mode not in ("raid5", "raid6"):
+        raise ValueError("LMCACHE_GRAID_TEST_PRODUCER_PARITY must be raid5 or raid6")
+    directory = os.environ.get("LMCACHE_GRAID_TEST_DIRECTORY", "")
+    if not directory:
+        raise ValueError("producer parity requires LMCACHE_GRAID_TEST_DIRECTORY")
+    hierarchy = LocalHierarchyConfig(
+        "ram",
+        "gds",
+        p2p_receive_reserve_gb=0,
+        demotion=True,
+        graid_producer_parity=mode,
+        demotion_cuda_device=1,
+    )
+    assert torch_device_type == "cuda" and torch_dev.is_available()
+    assert torch_dev.device_count() >= 2, "producer parity requires two visible H100s"
+    for index in (0, 1):
+        properties = torch_dev.get_device_properties(index)
+        assert "H100" in properties.name, properties
+        print(f"cuda:{index}: {properties}; UUID={properties.uuid}", flush=True)
+
+    layout = MemoryLayoutDesc(
+        shapes=[torch.Size([object_size])],
+        dtypes=[torch.uint8],
+    )
+    # A byte ramp changes at both staging boundaries and across RAID stripes.
+    expected = (
+        torch.arange(object_size, dtype=torch.int64).remainder_(251).to(torch.uint8)
+    )
+    key = _key(3)
+    with tempfile.TemporaryDirectory(
+        dir=directory, prefix=f"lmcache_mp_{mode}_{slab_state}_"
+    ) as private_directory:
+        config = _storage_config(
+            min(_RAM_BYTES, 2 * object_size - 4096),
+            GdsL1Config(
+                file_location=private_directory,
+                size_in_bytes=_GDS_SLAB_BYTES,
+                backend="graid",
+            ),
+            hierarchy,
+        )
+        with torch_dev.device(0):
+            context = MPCacheServerContext(config)
+            prefix_key = _key(4)
+            prefix_reserved = False
+            try:
+                storage = context.storage_manager
+                if slab_state == "initialized":
+                    slabs = list(Path(private_directory).iterdir())
+                    assert len(slabs) == 1, slabs
+                    with slabs[0].open("r+b", buffering=0) as slab:
+                        zeroes = bytes(1 << 20)
+                        for _ in range(_GDS_SLAB_BYTES // len(zeroes)):
+                            assert slab.write(zeroes) == len(zeroes)
+                        os.fsync(slab.fileno())
+                ram = storage.get_l1_manager_by_tags(
+                    MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+                )
+                gds = storage.get_l1_manager_by_tags(
+                    MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
+                )
+                if mode == "raid5" and object_size == 2 << 20:
+                    # Force a 4 KiB lead before the first complete RAID5 stripe.
+                    prefix_layout = MemoryLayoutDesc(
+                        shapes=[torch.Size([4096])], dtypes=[torch.uint8]
+                    )
+                    error, prefix = gds.reserve_write(
+                        [prefix_key], [False], prefix_layout
+                    )[prefix_key]
+                    assert error.name == "SUCCESS"
+                    prefix_reserved = True
+                    assert isinstance(prefix, GDSMemoryObject)
+                    assert prefix.slab_offset == 0
+                print(
+                    f"MP migration start: mode={mode}, slab={slab_state}, "
+                    f"directory={private_directory}, bytes={object_size}, "
+                    "demotion=cuda:1, restore=cuda:0",
+                    flush=True,
+                )
+                started = time.monotonic()
+                _store_pattern(storage, key, layout, expected)
+                status = _await_demotion(storage)
+                elapsed = time.monotonic() - started
+                assert status["successes"] == 1
+                assert status["retired_ram_bytes_total"] == object_size
+                assert status["failures"] == 0
+                assert not status["quarantined"]
+                provider_status = cast(dict[str, object], status["copy_provider"])
+                assert provider_status["device"] == "cuda:1"
+                assert provider_status["staging_capacity_bytes"] == (
+                    (16 if mode == "raid5" else 14) << 20
+                )
+                assert provider_status["validated_bytes"] == object_size
+                assert ram.contains_keys([key]) == set()
+                assert ram.get_memory_usage()[0] == 0
+                assert gds.contains_keys([key]) == {key}
+                _assert_gpu_readback(
+                    storage, key, layout, expected, 4096 if prefix_reserved else 0
+                )
+                print(
+                    f"MP migration complete: mode={mode}, slab={slab_state}, "
+                    f"elapsed={elapsed:.3f}s, status={status}",
+                    flush=True,
+                )
+            finally:
+                if prefix_reserved:
+                    gds.finish_write_and_delete([prefix_key])
+                context.close()

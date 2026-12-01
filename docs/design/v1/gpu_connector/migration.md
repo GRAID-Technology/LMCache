@@ -14,15 +14,17 @@ read-pinned RAM allocation
     -> controller may publish GDS and retire its RAM reservation
 ```
 
-The provider owns one 16 MiB byte allocation. Its registered view starts at a
-4 KiB-aligned address and has an aligned length within that allocation. If
-alignment consumes a prefix, usable capacity can be one page below 16 MiB.
-Larger objects use successive chunks without allocating a full-object GPU copy.
-Each chunk's receipt is validated before staging is reused.
+The provider requests up to 16 MiB of GPU data staging. Its registered view
+starts at a 4 KiB-aligned address and uses the actual aligned capacity the
+backend returns. A Graid RAID6 producer window exposes 14 MiB of payload and
+reserves a separate 14 MiB sidecar. Larger objects use successive chunks
+without allocating a full-object GPU copy. Each chunk's receipt is validated
+before staging is reused.
 
-The platform creates the stream on an explicit device. Production startup uses
-accelerator index zero. CUDA-style priority zero is the lowest supported stream
-priority; foreground streams already at that priority are unchanged. This is
+The platform creates the stream on an explicit device. Production startup
+defaults to accelerator index zero. `demotion_cuda_device` selects a different
+visible CUDA device. CUDA-style priority zero is the lowest supported stream
+priority. Foreground streams already at that priority are unchanged. This is
 best-effort background priority, not a guarantee of preemption below all demand
 work. One provider operation is serialized at a time.
 
@@ -53,10 +55,13 @@ free or publish uncertain data.
 `close()` serializes with the copying worker. Successful close deregisters its
 own staging view on the same stream before releasing the GPU allocation.
 `report_status()` uses a separate short state lock, so it does not wait for GPU
-work; it reports capacity, allocated bytes, active copy, validated bytes, and
-quarantine reason.
+work. It reports data staging capacity and allocated bytes, active copy,
+validated bytes, and quarantine reason.
 
 MP startup creates the provider only for enabled demotion and passes it into
 StorageManager. An ExitStack closes an unadopted provider if manager startup
 fails. After adoption, StorageManager shuts down the worker and provider before
 closing L1 managers.
+
+The [Graid producer-parity design](gds_backends/graid.md#producer-parity-for-mp-demotion)
+covers backend-owned parity staging and two-H100 validation.
