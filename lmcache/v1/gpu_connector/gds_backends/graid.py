@@ -8,8 +8,12 @@ from dataclasses import dataclass
 from typing import cast
 import ctypes
 import ctypes.util
+import errno
+import fcntl
+import mmap
 import os
 import stat
+import struct
 
 # Third Party
 import torch
@@ -28,6 +32,13 @@ logger = init_logger(__name__)
 
 _PAGE = 4096
 _PEER_WRITE = 16
+_PRODUCER_ONLY = 512
+_PRODUCER_UNCERTAIN = -(1 << 63)
+_FIEMAP = 0xC020660B
+_FIEMAP_HEADER = struct.Struct("=QQIIII")
+_FIEMAP_EXTENT = struct.Struct("=5Q4I")
+_FIEMAP_LAST = 1
+_FIEMAP_UNWRITTEN = 0x800
 _PARITY_MODES = {
     "raid5": ("graid_gds_write_parity_async", 32, 16 << 20),
     "raid6": ("graid_gds_write_pq_async", 128, 14 << 20),
@@ -39,6 +50,64 @@ class _ParitySidecar:
     submit: Callable[..., int]
     offset: int
     capacity: int
+    generation: int | None = None
+
+
+class _NativeGeometry(ctypes.Structure):
+    _fields_ = [
+        ("generation", ctypes.c_uint64),
+        ("controller_id", ctypes.c_uint32),
+        ("drive_group_id", ctypes.c_uint32),
+        ("raid_level", ctypes.c_uint32),
+        ("data_columns", ctypes.c_uint32),
+        ("parity_columns", ctypes.c_uint32),
+        ("strip_bytes", ctypes.c_uint32),
+        ("io_alignment", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint32),
+        ("controller_pci_bus_id", ctypes.c_char * 16),
+    ]
+
+    @property
+    def stripe_bytes(self) -> int:
+        return self.data_columns * self.strip_bytes
+
+
+def _stripe_ranges(fd: int, size: int, stripe: int) -> tuple[tuple[int, int], ...]:
+    """Plan exclusive full-stripe ranges from stable preallocated XFS extents."""
+    count = 128
+    cursor = 0
+    ranges = []
+    while cursor < size:
+        buf = bytearray(_FIEMAP_HEADER.size + count * _FIEMAP_EXTENT.size)
+        _FIEMAP_HEADER.pack_into(buf, 0, cursor, size - cursor, 1, 0, count, 0)
+        fcntl.ioctl(fd, _FIEMAP, buf)
+        _, _, _, mapped, _, _ = _FIEMAP_HEADER.unpack_from(buf)
+        if not 0 < mapped <= count:
+            break
+        for i in range(mapped):
+            logical, physical, length, _, _, flags, _, _, _ = (
+                _FIEMAP_EXTENT.unpack_from(
+                    buf, _FIEMAP_HEADER.size + i * _FIEMAP_EXTENT.size
+                )
+            )
+            if length == 0 or logical < cursor:
+                raise ValueError("Graid slab returned an invalid or overlapping extent")
+            cursor = logical + length
+            if (
+                flags & ~(_FIEMAP_LAST | _FIEMAP_UNWRITTEN) == 0
+                and physical > 0
+                and not any(value % _PAGE for value in (logical, physical, length))
+            ):
+                start = logical + (-physical) % stripe
+                span = (min(cursor, size) - start) // stripe * stripe
+                if span > 0:
+                    ranges.append((start, span))
+            if flags & _FIEMAP_LAST:
+                cursor = size
+                break
+    if not ranges:
+        raise ValueError("Graid slab has no complete stripes in eligible XFS extents")
+    return tuple(ranges)
 
 
 class _ProducerParitySubmission(Submission):
@@ -54,6 +123,18 @@ class _ProducerParitySubmission(Submission):
             raise GDSUncertainCompletionError(
                 f"Graid producer parity completion {result} cannot prove lease drain"
             )
+        return result
+
+
+class _StrictProducerParitySubmission(Submission):
+    __slots__ = ()
+
+    @property
+    def bytes_done(self) -> int:
+        """Distinguish a terminal I/O error from uncertain lease retirement."""
+        result = super().bytes_done
+        if result == _PRODUCER_UNCERTAIN:
+            raise GDSUncertainCompletionError("Graid producer DMA lease did not drain")
         return result
 
 
@@ -124,6 +205,11 @@ class Backend(GDSBackend):
         self._parity_mode = "off"
         self._parity_submit: Callable[..., int] | None = None
         self._parity_sidecars: dict[int, _ParitySidecar] = {}
+        self._producer_only = False
+        self._geometry: _NativeGeometry | None = None
+        self._foreground_submit: Callable[..., int] | None = None
+        self._restore_device: torch.device | None = None
+        self._allocation_ranges: tuple[tuple[int, int], ...] | None = None
 
     def validate_environment(self) -> None:
         """Raise ValueError unless PyTorch is a CUDA build without ROCm."""
@@ -193,6 +279,70 @@ class Backend(GDSBackend):
         )
         del self._staging_allocations[base]
         self._parity_sidecars.pop(base, None)
+
+    @property
+    def uses_windowed_transfers(self) -> bool:
+        """Use bounded controller and producer windows for the strict policy."""
+        return self._producer_only
+
+    @property
+    def restore_device(self) -> torch.device | None:
+        """Return the CUDA device resolved from the slab's live controller."""
+        return self._restore_device
+
+    @property
+    def foreground_transfer_alignment(self) -> int:
+        """Return the negotiated RAID data-stripe size in bytes."""
+        return self._geometry.stripe_bytes if self._geometry is not None else _PAGE
+
+    @property
+    def allocation_ranges(self) -> tuple[tuple[int, int], ...] | None:
+        """Return logical slab ranges with full-stripe physical placement."""
+        return self._allocation_ranges
+
+    def configure_foreground_write_policy(self, policy: str) -> None:
+        """Select strict full-stripe producer writes before opening the slab."""
+        if policy not in ("default", "producer_only"):
+            raise ValueError(f"Unsupported Graid foreground write policy {policy}")
+        self._producer_only = policy == "producer_only"
+
+    def validate_foreground_device(self, device: torch.device) -> None:
+        """Check that the rank can restore via the controller and produce locally."""
+        controller = self._restore_device
+        if controller is None or device.type != "cuda" or device.index is None:
+            raise ValueError("Graid foreground transfers require explicit CUDA devices")
+        if device == controller:
+            return
+        geometry = self._geometry
+        assert geometry is not None
+        if (
+            not geometry.capabilities & _PEER_WRITE
+            or not torch.cuda.can_device_access_peer(device, controller)
+            or not torch.cuda.can_device_access_peer(controller, device)
+        ):
+            raise ValueError(
+                f"Graid CUDA device {device} has no qualified local peer path"
+            )
+
+    def allocate_foreground_staging_buffer(
+        self, nbytes: int, device: torch.device
+    ) -> torch.Tensor:
+        """Allocate a producer-local GPU window with stripe-sized P or P/Q space."""
+        geometry = self._geometry
+        submit = self._foreground_submit
+        if geometry is None or submit is None:
+            raise RuntimeError("Graid producer-only geometry is unavailable")
+        stripe = geometry.stripe_bytes
+        # Keep a userspace pwrite within the qualified kernel queue size, with
+        # up to 256 stripes addressable in the command's parity sidecar.
+        stripes = min(nbytes, 1 << 20) // stripe
+        data_bytes = stripes * stripe
+        parity_bytes = stripes * geometry.parity_columns * geometry.strip_bytes
+        buffer = self._allocate_window(data_bytes, device, parity_bytes)
+        self._parity_sidecars[buffer.data_ptr()] = _ParitySidecar(
+            submit, data_bytes, parity_bytes, geometry.generation
+        )
+        return buffer
 
     def configure_migration_write_mode(self, mode: str) -> None:
         """Select and validate the native ABI for the demotion-only write mode.
@@ -306,8 +456,15 @@ class Backend(GDSBackend):
                         "graid slab must be a file on the validated device"
                     )
                 _check(lib.graid_gds_validate_fd(fd), "validate slab backing")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if self._producer_only:
+                    self._negotiate_foreground(fd)
                 os.ftruncate(fd, 0)
                 os.posix_fallocate(fd, 0, size)
+                if self._producer_only:
+                    self._allocation_ranges = _stripe_ranges(
+                        fd, size, self.foreground_transfer_alignment
+                    )
                 handle = AsyncHandle(
                     lib,
                     fd,
@@ -351,6 +508,60 @@ class Backend(GDSBackend):
             self.library().graid_gds_unregister_stream(ctypes.c_void_p(raw_stream)),
             "unregister stream",
         )
+
+    def _negotiate_foreground(self, fd: int) -> None:
+        library = self.library()
+        query = getattr(library, "graid_gds_query_geometry", None)
+        submit = getattr(library, "graid_gds_write_producer_async", None)
+        if query is None or submit is None:
+            raise RuntimeError(
+                "Graid producer-only native geometry or write ABI missing"
+            )
+        query.argtypes = [ctypes.c_int, ctypes.POINTER(_NativeGeometry)]
+        query.restype = ctypes.c_int
+        geometry = _NativeGeometry()
+        _check(query(fd, ctypes.byref(geometry)), "query producer-only geometry")
+        if (
+            not geometry.capabilities & _PRODUCER_ONLY
+            or not geometry.generation
+            or (geometry.raid_level, geometry.parity_columns) not in ((5, 1), (6, 2))
+            or not 2 <= geometry.data_columns <= 32 - geometry.parity_columns
+            or geometry.strip_bytes != _PAGE
+            or not geometry.io_alignment
+            or _PAGE % geometry.io_alignment
+        ):
+            raise RuntimeError("Graid slab does not support producer-only RAID5/6")
+
+        # Third Party
+        import cupy
+
+        # CUDA may print an eight-digit domain while Linux prints four.
+        controller_bdf = geometry.controller_pci_bus_id.decode().lower().lstrip("0")
+        devices = [
+            idx
+            for idx in range(torch.cuda.device_count())
+            if cupy.cuda.Device(idx).pci_bus_id.lower().lstrip("0") == controller_bdf
+        ]
+        if len(devices) != 1:
+            raise RuntimeError(
+                "Graid producer-only requires its controller CUDA device"
+            )
+        submit.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_void_p,
+        ]
+        submit.restype = ctypes.c_int
+        self._geometry = geometry
+        self._foreground_submit = submit
+        self._restore_device = torch.device("cuda", devices[0])
 
     def _allocate_window(
         self, nbytes: int, device: torch.device, sidecar_bytes: int = 0
@@ -441,6 +652,29 @@ class AsyncHandle(GDSHandle):
             "write", buf_base, size, file_offset, buf_offset, raw_stream
         )
 
+    def write_from_host(self, data: memoryview, offset: int, extent: int) -> None:
+        """Write aligned RAM directly, using aligned scratch only for the tail."""
+        if (
+            not 0 < data.nbytes <= extent
+            or min(offset, extent) < 0
+            or (offset | extent) % _PAGE
+            or ctypes.addressof(ctypes.c_char.from_buffer(data)) % _PAGE
+        ):
+            raise ValueError("Graid host writes require aligned RAM and slab ranges")
+        aligned = data.nbytes // _PAGE * _PAGE
+        tail_bytes = extent - aligned
+        with ExitStack() as buffers:
+            parts = []
+            if aligned:
+                parts.append(buffers.enter_context(data[:aligned]))
+            if tail_bytes:
+                tail = buffers.enter_context(mmap.mmap(-1, tail_bytes))
+                residual = data.nbytes - aligned
+                tail[:residual] = data[aligned:]
+                parts.append(tail)
+            if os.pwritev(self.fd, parts, offset) != extent:
+                raise OSError(errno.EIO, "Graid host write was short")
+
     def close(self) -> None:
         """Close the slab once; caller must first finish all submitted I/O."""
         if self._fd >= 0:
@@ -469,23 +703,28 @@ class AsyncHandle(GDSHandle):
             else self._lib.graid_gds_write_async
         )
         parity_args: tuple[int, ...] = ()
+        strict = False
         if operation == "write" and (sidecar := self._parity_sidecars.get(buf_base)):
             submission_type = _ProducerParitySubmission
             submit = sidecar.submit
             parity_args = (sidecar.offset, sidecar.capacity)
+            if sidecar.generation is not None:
+                parity_args += (sidecar.generation,)
+                submission_type = _StrictProducerParitySubmission
+                strict = True
             logger.debug("Graid producer parity requested for %d bytes", size)
         sub = submission_type(size, file_offset, buf_offset)
-        _check(
-            submit(
-                self.fd,
-                ctypes.c_void_p(buf_base),
-                size,
-                file_offset,
-                buf_offset,
-                *parity_args,
-                ctypes.byref(sub.result),
-                ctypes.c_void_p(raw_stream),
-            ),
-            f"graid {operation}",
+        result = submit(
+            self.fd,
+            ctypes.c_void_p(buf_base),
+            size,
+            file_offset,
+            buf_offset,
+            *parity_args,
+            ctypes.byref(sub.result),
+            ctypes.c_void_p(raw_stream),
         )
+        if strict and result == -errno.EIO:
+            raise GDSUncertainCompletionError("Graid failed to prove CUDA work drained")
+        _check(result, f"graid {operation}")
         return sub

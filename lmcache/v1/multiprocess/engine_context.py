@@ -22,7 +22,10 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.config import StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
-from lmcache.v1.gpu_connector.migration import create_migration_copy_provider
+from lmcache.v1.gpu_connector.migration import (
+    HostGDSMigrationCopyProvider,
+    create_migration_copy_provider,
+)
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
 
@@ -419,11 +422,13 @@ class MPCacheServerContext:
         )
         with ExitStack() as cleanup:
             hierarchy = storage_manager_config.local_hierarchy
-            provider = (
-                create_migration_copy_provider(hierarchy.demotion_cuda_device)
-                if hierarchy is not None and hierarchy.demotion
-                else None
-            )
+            provider = None
+            if hierarchy is not None and hierarchy.demotion:
+                provider = (
+                    HostGDSMigrationCopyProvider()
+                    if hierarchy.demotion_write_path == "host_direct"
+                    else create_migration_copy_provider(hierarchy.demotion_cuda_device)
+                )
             if provider is not None:
                 cleanup.callback(provider.close)
             self._storage_manager = (

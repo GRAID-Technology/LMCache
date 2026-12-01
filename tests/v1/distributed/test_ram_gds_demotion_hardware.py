@@ -260,8 +260,9 @@ def _assert_gpu_readback(
     layout: MemoryLayoutDesc,
     expected: int | torch.Tensor,
     expected_slab_offset: int | None = None,
+    device_index: int = 0,
 ) -> None:
-    """Restore a GDS-owned object through a controller-local CUDA registration.
+    """Restore a GDS-owned object into the selected CUDA rank's workspace.
 
     Args:
         storage: Live hierarchy owning the demoted object.
@@ -269,6 +270,7 @@ def _assert_gpu_readback(
         layout: One contiguous uint8 tensor describing the object.
         expected: Exact byte value or CPU tensor used for the original store.
         expected_slab_offset: If set, require this logical file offset in bytes.
+        device_index: Visible CUDA ordinal to restore into.
     """
     gds = storage.get_l1_manager_by_tags(
         MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
@@ -284,11 +286,11 @@ def _assert_gpu_readback(
     result = storage.query_prefetch_status(handle)
     assert result is not None
     assert result.l1_owners[key] == gds.l1_manager_id
-    if result.read_deadline is None:
+    if storage.hierarchy_enabled and result.read_deadline is None:
         raise AssertionError("The hierarchy prefetch result has no read deadline")
 
     buffer = allocate_gds_staging_buffer(
-        layout.shapes[0].numel(), torch.device("cuda", 0)
+        layout.shapes[0].numel(), torch.device("cuda", device_index)
     )
     register_gds_gpu_buffer(buffer)
     try:
@@ -554,3 +556,121 @@ def test_mp_producer_parity_pressure_demotes_and_restores_on_graid_h100(
                 if prefix_reserved:
                     gds.finish_write_and_delete([prefix_key])
                 context.close()
+
+
+@pytest.fixture
+def producer_only_config() -> Iterator[tuple[GdsL1Config, int]]:
+    """Use a fresh slab and only the explicitly selected visible rank GPUs."""
+    tp = os.environ.get("LMCACHE_GRAID_TEST_TP")
+    if tp is None:
+        pytest.skip("requires explicit LMCACHE_GRAID_TEST_TP opt-in")
+    ranks = int(tp)
+    assert ranks in (1, 2, 4, 8)
+    assert torch_device_type == "cuda" and torch_dev.is_available()
+    assert torch_dev.device_count() == ranks, "expose only the selected rank GPUs"
+    with tempfile.TemporaryDirectory(
+        dir=os.environ["LMCACHE_GRAID_TEST_DIRECTORY"],
+        prefix="lmcache_producer_only_",
+    ) as directory:
+        yield (
+            GdsL1Config(
+                file_location=directory,
+                # Retain all rank objects below the eviction watermark while
+                # the deliberately smaller RAM tier still forces foreground spills.
+                size_in_bytes=max(_GDS_SLAB_BYTES, ranks * (48 << 20)),
+                backend="graid",
+                foreground_write_policy="producer_only",
+            ),
+            ranks,
+        )
+
+
+@pytest.mark.parametrize("with_ram", [False, True], ids=["gds-only", "ram-gds"])
+def test_producer_only_stores_and_restores_on_each_rank(
+    producer_only_config: tuple[GdsL1Config, int], with_ram: bool
+) -> None:
+    """Store each rank's bytes on fresh extents and restore its exact shard."""
+    slab, ranks = producer_only_config
+    if with_ram:
+        config = _storage_config(8 << 20, slab, LocalHierarchyConfig("ram", "gds", 0))
+    else:
+        config = StorageManagerConfig(
+            L1ManagerConfig(
+                L1MemoryManagerConfig(0, use_lazy=False), gds_l1_config=slab
+            ),
+            EvictionConfig("LRU"),
+        )
+    context = MPCacheServerContext(config)
+    try:
+        storage = context.storage_manager
+        gds = storage.get_l1_manager_by_tags(
+            MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
+        )
+        if with_ram:
+            _store_pattern(
+                storage,
+                _key(100),
+                MemoryLayoutDesc(
+                    shapes=[torch.Size([4096])],
+                    dtypes=[torch.uint8],
+                ),
+                42,
+            )
+        nbytes = (17 << 20) + 19
+        layout = MemoryLayoutDesc(shapes=[torch.Size([nbytes])], dtypes=[torch.uint8])
+        base = (torch.arange(nbytes, dtype=torch.int32) % 251).to(torch.uint8)
+        keys = [_key(rank + 101) for rank in range(ranks)]
+        for rank, key in enumerate(keys):
+            with torch_dev.device(rank):
+                workspace = allocate_gds_staging_buffer(
+                    nbytes, torch.device("cuda", rank)
+                )
+                workspace.copy_(base + rank)
+                reserved = storage.reserve_write([key], layout)
+                assert reserved[key].get_l1_manager() == gds.l1_manager_id
+                receipt = gpu_ops.lmcache_memcpy_async_d2h(workspace, reserved[key])
+                assert receipt is not None
+                receipt.validate()
+                storage.finish_write([key], l1_owners_of(reserved))
+        for rank, key in enumerate(keys):
+            with torch_dev.device(rank):
+                _assert_gpu_readback(
+                    storage, key, layout, base + rank, device_index=rank
+                )
+    finally:
+        context.close()
+
+
+def test_host_direct_demotes_under_pressure_and_restores_natively(
+    producer_only_config: tuple[GdsL1Config, int],
+) -> None:
+    """An unaligned host object demotes and restores with its logical size."""
+    slab, ranks = producer_only_config
+    layout = MemoryLayoutDesc(
+        shapes=[torch.Size([(24 << 20) + 17])],
+        dtypes=[torch.uint8],
+    )
+    config = _storage_config(
+        _RAM_BYTES,
+        slab,
+        LocalHierarchyConfig(
+            "ram",
+            "gds",
+            0,
+            demotion=True,
+            demotion_write_path="host_direct",
+        ),
+    )
+    context = MPCacheServerContext(config)
+    try:
+        storage = context.storage_manager
+        key = _key(120)
+        _store_pattern(storage, key, layout, 0x5D)
+        status = _await_demotion(storage)
+        provider = cast(dict[str, object], status["copy_provider"])
+        assert provider["device"] == "cpu"
+        assert provider["validated_bytes"] == layout.shapes[0].numel()
+        with torch_dev.device(ranks - 1):
+            _assert_gpu_readback(storage, key, layout, 0x5D, device_index=ranks - 1)
+    finally:
+        context.close()

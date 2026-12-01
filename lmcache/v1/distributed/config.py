@@ -388,6 +388,18 @@ class GdsL1Config:
     migration_write_mode: str = "off"
     """Backend mode for demotion staging, derived from the hierarchy settings."""
 
+    foreground_write_policy: Literal["default", "producer_only"] = "default"
+    """Require producer parity for GPU-originated Graid stores when opted in."""
+
+    def __post_init__(self) -> None:
+        """Validate the backend and direct-I/O prerequisites for strict writes."""
+        if self.foreground_write_policy not in ("default", "producer_only"):
+            raise ValueError("Invalid GDS foreground_write_policy")
+        if self.foreground_write_policy == "producer_only" and (
+            self.backend != "graid" or not self.use_direct_io
+        ):
+            raise ValueError("producer_only requires the Graid backend with O_DIRECT")
+
 
 @dataclass(frozen=True)
 class SharedDevDaxConfig:
@@ -654,19 +666,28 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             ValueError: A field is unknown, malformed, or incompatible.
         """
         config = _parse_l1_common(
-            cls, values, defaults, read_ttl, write_ttl, {"path", "backend", "direct_io"}
+            cls,
+            values,
+            defaults,
+            read_ttl,
+            write_ttl,
+            {"path", "backend", "direct_io", "foreground_write_policy"},
         )
         if config.memory_config.align_bytes < 4096:
             raise ValueError("GDS align_bytes must be at least 4096")
         backend = values.get("backend", "auto")
         if not isinstance(backend, str) or not backend:
             raise ValueError("backend must be a non-empty string")
+        write_policy = values.get("foreground_write_policy", "default")
+        if write_policy != "default" and write_policy != "producer_only":
+            raise ValueError("Invalid GDS foreground_write_policy")
         config.gds_l1_config = GdsL1Config(
             _l1_path(values),
             config.memory_config.size_in_bytes,
             _l1_bool(values, "direct_io", True),
             backend,
             config.memory_config.align_bytes,
+            foreground_write_policy=write_policy,
         )
         return config
 
@@ -756,6 +777,7 @@ class LocalHierarchyConfig:
     demotion: bool = False
     graid_producer_parity: str = "off"
     demotion_cuda_device: int = 0
+    demotion_write_path: Literal["gpu_staged", "host_direct"] = "gpu_staged"
 
     def __post_init__(self) -> None:
         if (
@@ -784,6 +806,13 @@ class LocalHierarchyConfig:
             raise ValueError("graid_producer_parity requires demotion")
         if not self.demotion and self.demotion_cuda_device != 0:
             raise ValueError("demotion_cuda_device requires demotion")
+        if self.demotion_write_path not in ("gpu_staged", "host_direct"):
+            raise ValueError("demotion_write_path must be gpu_staged or host_direct")
+        if self.demotion_write_path == "host_direct":
+            if not self.demotion:
+                raise ValueError("host_direct requires demotion")
+            if self.demotion_cuda_device != 0 or self.graid_producer_parity != "off":
+                raise ValueError("host_direct cannot use GPU-staged demotion settings")
 
     @classmethod
     def from_dict(cls, values: object) -> "LocalHierarchyConfig":
@@ -799,7 +828,12 @@ class LocalHierarchyConfig:
             ValueError: Fields are missing, unknown or have invalid types/values.
         """
         required = {"ram_tag", "gds_tag", "p2p_receive_reserve_gb"}
-        optional = {"demotion", "graid_producer_parity", "demotion_cuda_device"}
+        optional = {
+            "demotion",
+            "graid_producer_parity",
+            "demotion_cuda_device",
+            "demotion_write_path",
+        }
         if not isinstance(values, dict):
             raise ValueError("--local-hierarchy requires a JSON object")
         if not required <= values.keys() or values.keys() - required - optional:
@@ -811,6 +845,7 @@ class LocalHierarchyConfig:
             demotion=values.get("demotion", False),
             graid_producer_parity=values.get("graid_producer_parity", "off"),
             demotion_cuda_device=values.get("demotion_cuda_device", 0),
+            demotion_write_path=values.get("demotion_write_path", "gpu_staged"),
         )
 
 
@@ -899,6 +934,10 @@ class StorageManagerConfig:
                 gds.gds_l1_config is None or gds.gds_l1_config.backend != "graid"
             ):
                 raise ValueError("graid_producer_parity requires the graid GDS backend")
+            if hierarchy.demotion_write_path == "host_direct" and (
+                gds.gds_l1_config is None or gds.gds_l1_config.backend != "graid"
+            ):
+                raise ValueError("host_direct demotion requires the graid GDS backend")
             if hierarchy.demotion:
                 eviction = ram.eviction
                 if eviction is None:
@@ -1055,7 +1094,7 @@ def add_storage_manager_args(
         metavar="JSON",
         help=(
             "RAM/GDS tags, p2p_receive_reserve_gb and optional demotion settings "
-            "(graid_producer_parity and demotion_cuda_device)"
+            "(demotion_write_path, graid_producer_parity, and demotion_cuda_device)"
         ),
     )
     # L1 Memory Manager Config
@@ -1159,6 +1198,12 @@ def add_storage_manager_args(
         default="auto",
         choices=("auto", *available_backends()),
         help="GDS backend. auto selects the default for this environment.",
+    )
+    gds_group.add_argument(
+        "--gds-l1-write-policy",
+        default="default",
+        choices=("default", "producer_only"),
+        help="Foreground GDS write policy. producer_only requires native Graid.",
     )
     # L1 Manager Config (TTL settings)
     ttl_group = parser.add_argument_group(
@@ -1324,6 +1369,7 @@ def parse_args_to_config(
             args.l1_size_gb is not None
             or args.gds_l1_path is not None
             or args.l1_devdax_path is not None
+            or args.gds_l1_write_policy != "default"
         ):
             raise ValueError("Use either --l1-manager or legacy L1 flags")
         classes: dict[
@@ -1432,7 +1478,10 @@ def parse_args_to_config(
             size_in_bytes=int(args.l1_size_gb * (1 << 30)),
             use_direct_io=args.gds_l1_use_direct_io,
             backend=args.gds_l1_backend,
+            foreground_write_policy=args.gds_l1_write_policy,
         )
+    elif args.gds_l1_write_policy != "default":
+        raise ValueError("--gds-l1-write-policy requires --gds-l1-path")
 
     l1_manager_config = L1ManagerConfig(
         memory_config=memory_config,

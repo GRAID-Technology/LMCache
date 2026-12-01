@@ -81,3 +81,56 @@ def test_misconfigured_producer_parity_hierarchy_is_rejected(
                 f'"demotion_cuda_device":{device}}}',
             ]
         )
+
+
+@pytest.mark.parametrize("with_ram", [False, True])
+def test_producer_only_foreground_is_independent_of_demotion(with_ram: bool) -> None:
+    """Use the same Graid store policy with a standalone slab or a hierarchy."""
+    args = ["--eviction-policy", "LRU"]
+    if with_ram:
+        args += [
+            "--l1-manager",
+            '{"type":"DRAM","tag":"ram","size_gb":1}',
+            "--l1-manager",
+            '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
+            '"backend":"graid","foreground_write_policy":"producer_only"}',
+            "--local-hierarchy",
+            '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0}',
+        ]
+    else:
+        args += [
+            "--l1-size-gb",
+            "1",
+            "--gds-l1-path",
+            "/mnt/graid",
+            "--gds-l1-backend",
+            "graid",
+            "--gds-l1-write-policy",
+            "producer_only",
+        ]
+    config = parse_args(args)
+    gds = config.l1_manager_configs[-1].gds_l1_config
+    assert gds is not None
+    assert gds.foreground_write_policy == "producer_only"
+    assert gds.migration_write_mode == "off"
+
+
+def test_host_direct_demotion_policy() -> None:
+    """Select synchronous host demotion without changing foreground writes."""
+    config = parse_args(
+        [
+            "--eviction-policy",
+            "LRU",
+            "--l1-manager",
+            '{"type":"DRAM","tag":"ram","size_gb":1}',
+            "--l1-manager",
+            '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
+            '"backend":"graid","foreground_write_policy":"producer_only"}',
+            "--local-hierarchy",
+            '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
+            '"demotion":true,"demotion_write_path":"host_direct"}',
+        ]
+    )
+    assert config.local_hierarchy is not None
+    assert config.local_hierarchy.demotion_write_path == "host_direct"
+    assert config.local_hierarchy.graid_producer_parity == "off"

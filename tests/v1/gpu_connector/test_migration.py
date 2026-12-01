@@ -67,9 +67,12 @@ class _Context(GDSContext):
         memory_obj: GDSMemoryObject,
         gpu_buffer: torch.Tensor,
         direction: SlabDirection,
+        *,
+        for_migration: bool,
     ) -> GDSCompletion:
         assert self.in_stream
         assert direction == SlabDirection.WRITE
+        assert for_migration
         assert memory_obj.get_l1_manager() == 7
         self.timeline.append("write")
         if self.submit_error is not None:

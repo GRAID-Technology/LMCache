@@ -2,6 +2,7 @@
 """GDS slab-file L1 memory manager."""
 
 # Standard
+from bisect import bisect_right
 from typing import Optional
 
 # First Party
@@ -49,7 +50,32 @@ class GDSL1MemoryManager:
                 address space and the file match by construction. The CPU-tier
                 ``memory_config`` is not referenced on the GDS path.
         """
-        self._address_manager = AddressManager(config.size_in_bytes, config.align_bytes)
+        self._size = config.size_in_bytes
+        self._range_starts = (0,)
+        self._address_managers = (AddressManager(self._size, config.align_bytes),)
+
+    def configure_allocation_ranges(
+        self, ranges: tuple[tuple[int, int], ...], alignment: int
+    ) -> None:
+        """Set sorted, disjoint eligible slab ranges before any allocations.
+
+        Each pair gives a byte offset and a length. Alignment is relative to
+        each range's start, which represents a physical stripe boundary.
+        Raises ValueError for invalid ranges or a populated allocator.
+        """
+        if alignment <= 0 or not ranges or self.get_memory_usage()[0]:
+            raise ValueError("Cannot configure the GDS slab allocation ranges")
+        end = 0
+        for start, length in ranges:
+            if start < end or length <= 0 or length % alignment:
+                raise ValueError("Invalid GDS slab allocation range")
+            end = start + length
+        if end > self._size:
+            raise ValueError("GDS allocation range exceeds the slab")
+        self._range_starts = tuple(start for start, _ in ranges)
+        self._address_managers = tuple(
+            AddressManager(length, alignment) for _, length in ranges
+        )
 
     def allocate(
         self, layout_desc: MemoryLayoutDesc, count: int
@@ -74,12 +100,9 @@ class GDSL1MemoryManager:
         objects: list[MemoryObj] = []
         for _ in range(count):
             try:
-                address, allocated = self._address_manager.allocate(chunk_bytes)
+                address, allocated = self._reserve(chunk_bytes)
             except RuntimeError:
-                for obj in objects:
-                    self._address_manager.free(
-                        obj.metadata.address, obj.get_physical_size()
-                    )
+                self.free(objects)
                 return L1Error.OUT_OF_MEMORY, []
             meta = MemoryObjMetadata(
                 shape=shape,
@@ -104,14 +127,18 @@ class GDSL1MemoryManager:
             ``L1Error.SUCCESS``.
         """
         for mo in mem_objs:
-            self._address_manager.free(mo.metadata.address, mo.get_physical_size())
+            offset = mo.metadata.address
+            index = bisect_right(self._range_starts, offset) - 1
+            self._address_managers[index].free(
+                offset - self._range_starts[index], mo.get_physical_size()
+            )
             mo.invalidate()
         return L1Error.SUCCESS
 
     def get_memory_usage(self) -> tuple[int, int]:
         """Return ``(used_bytes, total_bytes)`` of the slab."""
-        free_size = self._address_manager.get_free_size()
-        total_size = self._address_manager.get_heap_size()
+        free_size = sum(manager.get_free_size() for manager in self._address_managers)
+        total_size = sum(manager.get_heap_size() for manager in self._address_managers)
         return total_size - free_size, total_size
 
     def get_l1_memory_desc(self) -> Optional[L1MemoryDesc]:
@@ -139,23 +166,39 @@ class GDSL1MemoryManager:
         logger.info("Checking memory allocator consistency")
         logger.info(
             " - Total allocated size: %s MB",
-            self._address_manager.total_allocated_size / 1048576,
+            sum(manager.total_allocated_size for manager in self._address_managers)
+            / 1048576,
         )
 
-        total_free_size = self._address_manager.get_free_size()
-        logger.info(" - Total free size: %s MB", total_free_size / 1048576)
+        used_size, total_size = self.get_memory_usage()
+        logger.info(" - Total free size: %s MB", (total_size - used_size) / 1048576)
 
-        if (
-            total_free_size + self._address_manager.total_allocated_size
-            != self._address_manager.get_heap_size()
+        if any(
+            manager.get_free_size() + manager.total_allocated_size
+            != manager.get_heap_size()
+            for manager in self._address_managers
         ):
             logger.error("Memory allocator size is inconsistent")
             logger.error("This implies a bug in the memory allocator")
             clear = False
 
-        if not self._address_manager.check_consistency():
+        if not all(manager.check_consistency() for manager in self._address_managers):
             logger.error("Memory allocator has non-coalesced blocks")
             logger.error("This implies a bug in the memory allocator")
             clear = False
 
         return clear
+
+    def _reserve(self, size: int) -> tuple[int, int]:
+        for start, manager in zip(
+            self._range_starts, self._address_managers, strict=True
+        ):
+            if size > manager.get_free_size():
+                continue
+            try:
+                offset, allocated = manager.allocate(size)
+            except RuntimeError:
+                # The free bytes may span several blocks inside this extent.
+                continue
+            return start + offset, allocated
+        raise RuntimeError("No GDS slab range can fit the object")

@@ -102,3 +102,22 @@ def test_multicomponent_layout_keeps_logical_bytes_separate_from_padding() -> No
     assert manager.get_memory_usage() == (4096, 8192)
     manager.free(objects)
     assert manager.get_memory_usage() == (0, 8192)
+
+
+def test_extent_allocation_preserves_non_power_of_two_stripe_phase() -> None:
+    """Objects stay inside qualified extents and account for full-stripe padding."""
+    stripe = 3 * _ALIGN
+    manager = GDSL1MemoryManager(_config(12 * stripe))
+    manager.configure_allocation_ranges(
+        ((_ALIGN, 2 * stripe), (6 * stripe, 2 * stripe)), stripe
+    )
+    assert manager.allocate(_layout(2 * stripe + 1), 1) == (L1Error.OUT_OF_MEMORY, [])
+    assert manager.get_memory_usage() == (0, 4 * stripe)
+    status, objects = manager.allocate(_layout(stripe + 1), 2)
+    assert status == L1Error.SUCCESS
+    assert [obj.metadata.address for obj in objects] == [_ALIGN, 6 * stripe]
+    assert [obj.get_size() for obj in objects] == [stripe + 1] * 2
+    assert [obj.get_physical_size() for obj in objects] == [2 * stripe] * 2
+    assert manager.memcheck()
+    manager.free(objects)
+    assert manager.get_memory_usage() == (0, 4 * stripe)

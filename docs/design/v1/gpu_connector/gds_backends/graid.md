@@ -336,3 +336,68 @@ The RAID6 raw check ran before recreating RAID5 because recreation zeros
 the disposable sample locations.
 
 Cross-node P2P testing remains deferred.
+
+## Producer-only foreground writes and local TP restores
+
+Select this policy on an LMCache MP server with a whole-VD RAID5 or RAID6 XFS
+slab. The matched Graid driver, core, and native library must expose the slab's
+live geometry and strict write support. Enable
+`GRAID_GDS_EXPERIMENTAL_FULL_STRIPE_PARITY=1` in the Graid core service. For
+ranks on peer GPUs, also enable `GRAID_GDS_EXPERIMENTAL_PEER_WRITE=1` and
+make the Graid controller GPU and the selected rank GPUs visible to MP.
+
+Start a GDS-only server with the standalone flags.
+
+```bash
+lmcache server --l1-size-gb 32 --gds-l1-path /mnt/graid \
+  --gds-l1-backend graid --gds-l1-write-policy producer_only
+```
+
+Use tagged tiers for RAM-first placement, with foreground GDS spills and
+host-direct RAM demotion.
+
+```bash
+lmcache server --eviction-policy LRU \
+  --l1-manager '{"type":"DRAM","tag":"ram","size_gb":16}' \
+  --l1-manager '{"type":"GDS","tag":"gds","size_gb":32,"path":"/mnt/graid","backend":"graid","foreground_write_policy":"producer_only"}' \
+  --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,"demotion":true,"demotion_write_path":"host_direct"}'
+```
+
+The server discovers the live data width and sizes each allocation in complete
+stripes. It aligns the logical range to the physical stripe phase within one
+eligible FIEMAP extent. The object keeps its original logical length. The
+rank-local staging window zeroes any tail padding before the producer GPU
+calculates P or P/Q. Graid validates the geometry generation and each
+child command before submitting member writes. The SSDs fetch both data and
+parity from that producer window. A rejected or short write leaves the
+GDS object unpublished. A controller or DG generation change requires an MP
+restart to pick up new geometry.
+
+A native restore reads into a bounded controller-GPU window. After checking
+completion, MP copies the logical bytes to the rank's ordinary CUDA
+workspace. TP=1/2/4/8 use the same routing. The first implementation
+serializes window use, with one 16 MiB controller read slot and up to one
+producer slot per participating CUDA device. An uncertain completion disables
+slab I/O until the context can be safely torn down.
+
+Host-direct demotion uses synchronous `O_DIRECT` writes from aligned RAM with
+separate aligned zero padding for the tail. The RAM copy stays valid until
+the demotion controller publishes the checked GDS extent. The default
+`"demotion_write_path":"gpu_staged"` uses the existing CUDA-staged policy.
+
+After verifying live Graid geometry, set `LMCACHE_GRAID_TEST_DIRECTORY` to
+the Graid XFS mount and `LMCACHE_GRAID_TEST_TP` to the number of rank GPUs
+you exposed to MP. The hardware tests use private slab directories.
+
+```bash
+LMCACHE_GRAID_TEST_DIRECTORY=/mnt/graid LMCACHE_GRAID_TEST_TP=2 \
+  python -m pytest tests/v1/distributed/test_ram_gds_demotion_hardware.py \
+  -k 'producer_only_stores or host_direct_demotes'
+```
+
+On the five-drive RAID5 test VD, GDS-only and RAM+GDS stores and restores
+passed at TP=1 and TP=2, including host-direct demotion under RAM pressure.
+A Qwen3.8 Flash Next FP8 TP=2 replay with a 6,729-token prompt restored
+4,800 tokens into each rank after resetting vLLM's local prefix cache.
+The Graid slab trace recorded 20 reads totaling 254,214,144 bytes.
+Cross-node P2P testing remains deferred.

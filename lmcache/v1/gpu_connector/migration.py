@@ -82,6 +82,62 @@ def create_migration_copy_provider(cuda_device: int = 0) -> "GDSMigrationCopyPro
     return GDSMigrationCopyProvider(torch.device(torch_device_type, cuda_device))
 
 
+class HostGDSMigrationCopyProvider:
+    """Demote aligned RAM through synchronous filesystem writes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._active = False
+        self._validated_bytes = 0
+
+    def copy(self, source: MemoryObj, destination: MemoryObj) -> None:
+        """Write an exclusively held GDS allocation from contiguous pinned RAM.
+
+        A return proves terminal completion and a full byte count. Invalid
+        input or a short or failed synchronous write leaves publication to
+        the caller's rollback path.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Host migration provider is closed")
+            size = source.get_size()
+            raw = source.raw_tensor
+            if (
+                not isinstance(destination, GDSMemoryObject)
+                or size <= 0
+                or destination.get_size() != size
+                or raw is None
+                or raw.device.type != "cpu"
+                or not raw.is_contiguous()
+                or raw.nbytes < size
+            ):
+                raise ValueError("Host demotion requires matching RAM/GDS objects")
+            context = get_l1_gds_context(destination.get_l1_manager())
+            view = raw.view(torch.uint8).reshape(-1)[:size].numpy()
+            self._active = True
+            try:
+                with memoryview(view) as data:
+                    context.write_from_host(destination, data)
+                self._validated_bytes += size
+            finally:
+                self._active = False
+
+    def report_status(self) -> dict[str, object]:
+        """Report host transfer activity and successfully demoted logical bytes."""
+        return {
+            "device": "cpu",
+            "copy_active": self._active,
+            "validated_bytes": self._validated_bytes,
+            "quarantine_reason": "",
+        }
+
+    def close(self) -> None:
+        """Wait for any synchronous write to return before closing."""
+        with self._lock:
+            self._closed = True
+
+
 @dataclass
 class _ActiveCopy:
     """Retain both allocation objects and native arguments through completion."""
@@ -285,6 +341,7 @@ class GDSMigrationCopyProvider:
                     _gds_slice(active.destination, offset, staging.nbytes),
                     staging,
                     SlabDirection.WRITE,
+                    for_migration=True,
                 )
                 active.event = platform_stream.record_completion_event(
                     self._device, self._stream

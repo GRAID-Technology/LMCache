@@ -83,6 +83,54 @@ class GDSBackend(ABC):
         """
         return torch.empty(nbytes, dtype=torch.uint8, device=device)
 
+    @property
+    def uses_windowed_transfers(self) -> bool:
+        """Whether transfer workspaces are distinct from registered I/O windows."""
+        return False
+
+    @property
+    def restore_device(self) -> torch.device | None:
+        """Return the backend-pinned restore device, if there is one."""
+        return None
+
+    @property
+    def foreground_transfer_alignment(self) -> int:
+        """Return the byte alignment of foreground write segments."""
+        return 4096
+
+    @property
+    def allocation_ranges(self) -> tuple[tuple[int, int], ...] | None:
+        """Return eligible (offset, length) slab ranges, or None for the whole slab."""
+        return None
+
+    def configure_foreground_write_policy(self, policy: str) -> None:
+        """Validate the requested foreground policy before opening the slab.
+
+        Args:
+            policy: The configured foreground write behavior.
+        Raises:
+            ValueError: The backend does not support the policy.
+        """
+        if policy != "default":
+            raise ValueError(f"{self.name} does not support foreground policy {policy}")
+
+    def validate_foreground_device(self, device: torch.device) -> None:
+        """Raise ValueError if the device cannot serve foreground writes and reads."""
+        return None
+
+    def allocate_foreground_staging_buffer(
+        self, nbytes: int, device: torch.device
+    ) -> torch.Tensor:
+        """Allocate a registered-window candidate for foreground writes.
+
+        Args:
+            nbytes: Maximum requested payload bytes.
+            device: GPU owning the payload.
+        Returns:
+            An unregistered byte tensor with up to nbytes of usable space.
+        """
+        return self.allocate_staging_buffer(nbytes, device)
+
     def configure_migration_write_mode(self, mode: str) -> None:
         """Validate a backend-specific mode before opening the slab.
 
@@ -170,6 +218,18 @@ class GDSHandle(ABC):
 
     def __init__(self, path: str) -> None:
         self.path = path
+
+    def write_from_host(self, data: memoryview, offset: int, extent: int) -> None:
+        """Complete a synchronous host write and initialize the extent's padding.
+
+        Args:
+            data: Contiguous writable host view of the logical payload.
+            offset: Physical allocation's starting file offset in bytes.
+            extent: Full allocated size in bytes, including padding.
+        Raises:
+            OSError: The backend does not support this operation or the I/O fails.
+        """
+        raise OSError("This GDS backend does not support host writes")
 
     @abstractmethod
     def read_async(

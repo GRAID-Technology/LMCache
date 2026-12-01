@@ -26,7 +26,12 @@ import torch
 from lmcache.logging import init_logger
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.gpu_connector._gds_backends import create_backend
-from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, GDSHandle, Submission
+from lmcache.v1.gpu_connector.gds_backends.base import (
+    GDSBackend,
+    GDSHandle,
+    GDSUncertainCompletionError,
+    Submission,
+)
 from lmcache.v1.memory_management import GDSMemoryObject
 from lmcache.v1.platform import stream as platform_stream
 
@@ -104,7 +109,7 @@ def close_l1_gds_context(owner: int) -> None:
 
 
 def allocate_gds_staging_buffer(nbytes: int, device: torch.device) -> torch.Tensor:
-    """Allocate logical staging through the active slab, or plain torch when off.
+    """Allocate rank workspace, using ordinary memory for bounded-window backends.
 
     Args:
         nbytes: Requested byte capacity.
@@ -119,6 +124,9 @@ def allocate_gds_staging_buffer(nbytes: int, device: torch.device) -> torch.Tens
         contexts = [get_gds_context(), *_owner_contexts.values()]
     for context in contexts:
         if context.initialized:
+            if context.backend.uses_windowed_transfers is True:
+                context.backend.validate_foreground_device(device)
+                return torch.empty(nbytes, dtype=torch.uint8, device=device)
             return context.allocate_staging_buffer(nbytes, device)
     return torch.empty(nbytes, dtype=torch.uint8, device=device)
 
@@ -138,7 +146,7 @@ def release_gds_staging_buffer(buffer: torch.Tensor) -> None:
 
 
 def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
-    """Register a GPU staging buffer with each live slab on its current stream.
+    """Register rank staging unless the backend uses separately leased DMA windows.
 
     Args:
         buffer: Contiguous, aligned staging buffer, after L1 initialization.
@@ -146,11 +154,13 @@ def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
     with _owner_contexts_lock:
         contexts = [get_gds_context(), *_owner_contexts.values()]
     for context in contexts:
+        if context.initialized and context.backend.uses_windowed_transfers is True:
+            continue
         context.register_gpu_buffer(buffer)
 
 
 def deregister_gds_gpu_buffer(buffer: torch.Tensor) -> None:
-    """Drain and unregister a staging buffer from every slab before freeing it.
+    """Drain registered rank staging; bounded-window workspaces need no unpin.
 
     Args:
         buffer: Buffer previously passed to register_gds_gpu_buffer.
@@ -158,6 +168,8 @@ def deregister_gds_gpu_buffer(buffer: torch.Tensor) -> None:
     with _owner_contexts_lock:
         contexts = [get_gds_context(), *_owner_contexts.values()]
     for context in contexts:
+        if context.initialized and context.backend.uses_windowed_transfers is True:
+            continue
         context.deregister_gpu_buffer(buffer)
 
 
@@ -239,6 +251,12 @@ class GDSContext:
         self._base_ptrs: list[int] = []
         self._nbytes: list[int] = []
         self._registered_streams: set[int] = set()  # maintained for close()
+        # Serialize slot leases through terminal DMA and copy completion. One
+        # controller slot and at most eight producer slots bound BAR1 usage.
+        self._window_lock = threading.Lock()
+        self._read_window: torch.Tensor | None = None
+        self._write_windows: dict[torch.device, torch.Tensor] = {}
+        self._window_failed = False
 
     def initialize(self, config: GdsL1Config) -> None:
         """Create + clear the slab and register it with the GDS library.
@@ -264,6 +282,9 @@ class GDSContext:
             self._backend.validate_environment()
         try:
             self._backend.configure_migration_write_mode(config.migration_write_mode)
+            self._backend.configure_foreground_write_policy(
+                config.foreground_write_policy
+            )
             self._slab_handle = self._backend.open_slab(
                 config.file_location, self._slab_size, config.use_direct_io
             )
@@ -290,6 +311,21 @@ class GDSContext:
         if self._backend is None:
             raise RuntimeError("GDS context has no backend")
         return self._backend
+
+    def write_from_host(self, destination: GDSMemoryObject, data: memoryview) -> None:
+        """Complete a demotion write over the destination's exclusively held span."""
+        if self._slab_handle is None:
+            raise RuntimeError("GDS slab is not initialized")
+        if data.nbytes != destination.get_size() or (
+            data.nbytes % _GDS_ALIGNMENT and not self.backend.uses_windowed_transfers
+        ):
+            raise ValueError("GDS host write does not match a supported object layout")
+        with self._window_lock:
+            if self._window_failed:
+                raise OSError("GDS slab is quarantined after uncertain I/O")
+            self._slab_handle.write_from_host(
+                data, destination.slab_offset, destination.get_physical_size()
+            )
 
     def allocate_staging_buffer(
         self, nbytes: int, device: torch.device, *, for_migration: bool = False
@@ -349,10 +385,7 @@ class GDSContext:
             stream_registered = False
             registered_regions: list[torch.Tensor] = []
             try:
-                if raw_stream not in self._registered_streams:
-                    self.backend.register_stream(raw_stream)
-                    self._registered_streams.add(raw_stream)
-                    stream_registered = True
+                stream_registered = self._register_stream_locked(raw_stream)
                 for start in range(0, nbytes, _MAX_GDS_REGION):
                     region = buf[start : min(start + _MAX_GDS_REGION, nbytes)]
                     self._register_region_locked(region)
@@ -413,6 +446,8 @@ class GDSContext:
         memory_obj: GDSMemoryObject,
         gpu_buffer: torch.Tensor,
         direction: SlabDirection,
+        *,
+        for_migration: bool = False,
     ) -> GDSCompletion:
         """DMA a chunk between ``gpu_buffer`` and its slab region.
 
@@ -421,20 +456,37 @@ class GDSContext:
         one <=16 MiB region). The chosen backend's alignment contract still
         applies: uGDS requires file offsets and lengths to be multiples of the
         namespace LBA size, and GPU buffer offsets to be controller-page
-        aligned. Stream-ordered, no sync.
+        aligned. Ordinary backends remain stream-ordered without synchronization.
+        Windowed backends lease bounded staging, wait for each DMA receipt and
+        workspace copy, and transfer only logical bytes to the rank workspace;
+        writes initialize the stripe-aligned physical padding.
 
         Args:
             memory_obj: The chunk; ``slab_offset`` / ``get_size()`` give the
                 file offset and length.
-            gpu_buffer: A slice of a registered staging buffer; its first
-                ``get_size()`` bytes are transferred.
+            gpu_buffer: A registered staging slice for ordinary backends, or
+                a contiguous workspace with exactly ``get_size()`` bytes for
+                windowed transfers. Registered migration buffers retain their
+                original direct DMA path.
             direction: :attr:`SlabDirection.READ` or ``.WRITE``.
+            for_migration: Use the dedicated registered RAM-demotion window.
 
         Returns:
             A receipt retaining every native region's result. The caller must
             validate it after stream completion before publishing stored data
             or reporting a successful read.
+
+        Raises:
+            ValueError: The workspace, slab extent, or alignment is invalid.
+            OSError: A windowed transfer fails or completes short.
+            RuntimeError: Completion is uncertain; retained windows are
+                quarantined until context teardown.
         """
+        if self.backend.uses_windowed_transfers is True:
+            if self._window_failed:
+                raise OSError("GDS slab is quarantined after uncertain I/O")
+            if not for_migration:
+                return self._transfer_windowed(memory_obj, gpu_buffer, direction)
         submissions: list[tuple[Submission, int]] = []
         stream = platform_stream.current_stream(gpu_buffer.device)
         raw_stream = platform_stream.stream_handle(gpu_buffer.device, stream)
@@ -496,9 +548,140 @@ class GDSContext:
                 self.backend.close_driver()
             except Exception as e:
                 logger.warning("GDSContext.close: driver close failed: %s", e)
+        self._read_window = None
+        self._write_windows.clear()
+        self._window_failed = False
         self.initialized = False
 
     # --- Internal -----------------------------------------------------
+
+    def _transfer_windowed(
+        self,
+        memory_obj: GDSMemoryObject,
+        gpu_buffer: torch.Tensor,
+        direction: SlabDirection,
+    ) -> GDSCompletion:
+        """Lease bounded DMA staging until both storage and workspace copies finish.
+
+        The rank workspace is ordinary accelerator memory. Reads complete on the
+        controller before copying logical bytes on the destination stream. Writes
+        copy from the rank stream and initialize full-stripe padding before IO.
+        Uncertain DMA or copy completion poisons the pool until context teardown,
+        retaining its registered storage. Terminal short IO remains retryable.
+        """
+        logical = memory_obj.get_size()
+        physical = memory_obj.get_physical_size()
+        if not gpu_buffer.is_contiguous() or gpu_buffer.nbytes != logical:
+            raise ValueError("GDS object requires a contiguous logical-byte workspace")
+        alignment = (
+            _GDS_ALIGNMENT
+            if direction is SlabDirection.READ
+            else self.backend.foreground_transfer_alignment
+        )
+        extent = (logical + alignment - 1) // alignment * alignment
+        # Extent qualification accounts for XFS's logical to physical phase.
+        # The logical slab offset only has to meet direct-I/O alignment.
+        if physical < extent or memory_obj.slab_offset % _GDS_ALIGNMENT:
+            raise ValueError("GDS object extent does not satisfy transfer alignment")
+        with self._window_lock:
+            if self._window_failed:
+                raise OSError("GDS slab is quarantined after uncertain I/O")
+            window = self._get_transfer_window(gpu_buffer.device, direction)
+            capacity = min(window.nbytes, _MAX_GDS_REGION) // alignment * alignment
+            if capacity == 0:
+                raise ValueError("GDS transfer window cannot hold one aligned segment")
+            io_stream = platform_stream.current_stream(window.device)
+            raw_stream = platform_stream.stream_handle(window.device, io_stream)
+            with self._registry_lock:
+                self._register_stream_locked(raw_stream)
+            rank_stream = platform_stream.current_stream(gpu_buffer.device)
+            workspace = gpu_buffer.view(torch.uint8).reshape(-1)
+            receipts: list[tuple[Submission, int]] = []
+            slab_op = (
+                self._slab_read if direction is SlabDirection.READ else self._slab_write
+            )
+            try:
+                for offset in range(0, extent, capacity):
+                    size = min(capacity, extent - offset)
+                    payload = max(0, min(size, logical - offset))
+                    if direction is SlabDirection.WRITE:
+                        with platform_stream.stream_context(window.device, io_stream):
+                            window[:payload].copy_(
+                                workspace[offset : offset + payload], non_blocking=True
+                            )
+                            if payload < size:
+                                window[payload:size].zero_()
+                    with platform_stream.stream_context(window.device, io_stream):
+                        submission = slab_op(
+                            memory_obj.slab_offset + offset,
+                            size,
+                            0,
+                            window.data_ptr(),
+                            raw_stream,
+                        )
+                    # Keep each native receipt in the context too: an exception
+                    # must not release pointer-backed arguments before DMA drains.
+                    self._record_submission(
+                        submission, window.device, io_stream, raw_stream
+                    )
+                    receipts.append((submission, size))
+                    platform_stream.synchronize_stream(window.device, io_stream)
+                    GDSCompletion(((submission, size),)).validate()
+                    if direction is SlabDirection.READ:
+                        with platform_stream.stream_context(
+                            gpu_buffer.device, rank_stream
+                        ):
+                            workspace[offset : offset + payload].copy_(
+                                window[:payload], non_blocking=True
+                            )
+                        platform_stream.synchronize_stream(
+                            gpu_buffer.device, rank_stream
+                        )
+                return GDSCompletion(tuple(receipts))
+            except RuntimeError as error:
+                self._window_failed = True
+                raise GDSUncertainCompletionError(
+                    "GDS windowed transfer completion is uncertain"
+                ) from error
+
+    def _get_transfer_window(
+        self, device: torch.device, direction: SlabDirection
+    ) -> torch.Tensor:
+        """Return a retained slot; the caller holds the exclusive window lease."""
+        if direction is SlabDirection.READ:
+            if self._read_window is not None:
+                return self._read_window
+            restore_device = self.backend.restore_device
+            if restore_device is None:
+                raise ValueError("Windowed GDS backend requires a restore device")
+            window = self.allocate_staging_buffer(_MAX_GDS_REGION, restore_device)
+        else:
+            if device in self._write_windows:
+                return self._write_windows[device]
+            if len(self._write_windows) == 8:
+                raise ValueError("Windowed GDS supports at most eight producer devices")
+            window = self.backend.allocate_foreground_staging_buffer(
+                _MAX_GDS_REGION, device
+            )
+            self._staging_allocations[window.data_ptr()] = window
+        try:
+            self.register_gpu_buffer(window)
+        except (OSError, RuntimeError, ValueError):
+            self._window_failed = True
+            raise
+        if direction is SlabDirection.READ:
+            self._read_window = window
+        else:
+            self._write_windows[device] = window
+        return window
+
+    def _register_stream_locked(self, raw_stream: int) -> bool:
+        """Register a stream once and report whether this call registered it."""
+        if raw_stream in self._registered_streams:
+            return False
+        self.backend.register_stream(raw_stream)
+        self._registered_streams.add(raw_stream)
+        return True
 
     def _register_region_locked(self, buffer: torch.Tensor) -> None:
         """GDS-register one <=16 MiB region (caller holds the lock)."""

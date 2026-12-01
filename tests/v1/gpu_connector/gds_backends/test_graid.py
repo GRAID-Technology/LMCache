@@ -320,3 +320,132 @@ def test_optional_symbol_and_capability_are_required_only_on_opt_in(
     with pytest.raises(RuntimeError, match="producer parity"):
         backend.configure_migration_write_mode("raid5")
     backend.close_driver()
+
+
+@pytest.mark.parametrize(
+    ("level", "data_columns", "parity_columns"), [(5, 4, 1), (6, 3, 2)]
+)
+def test_strict_slab_uses_live_geometry_and_fiemap(
+    native: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    level: int,
+    data_columns: int,
+    parity_columns: int,
+) -> None:
+    """Use the device's RAID phase even when the file offset has a different phase."""
+    # Standard
+    import fcntl
+    import struct
+
+    stripe = data_columns * 4096
+    size = 4 * stripe
+
+    def query(fd: int, output: object) -> int:
+        assert stat.S_ISREG(os.fstat(fd).st_mode)
+        ctypes.memmove(
+            output,
+            struct.pack(
+                "=Q8I16s",
+                42,
+                0,
+                1,
+                level,
+                data_columns,
+                parity_columns,
+                4096,
+                4096,
+                512 | 16,
+                b"0000:1b:00.0",
+            ),
+            56,
+        )
+        return 0
+
+    def fiemap(fd: int, request: int, output: bytearray) -> int:
+        assert request == 0xC020660B
+        assert os.fstat(fd).st_size == size
+        struct.pack_into("=I", output, 20, 1)
+        struct.pack_into("=5Q4I", output, 32, 0, 4096, size, 0, 0, 0x801, 0, 0, 0)
+        return 0
+
+    native.graid_gds_query_geometry.side_effect = query
+    native.graid_gds_capabilities.return_value = 3 | 512
+    cupy = Mock()
+    cupy.cuda.Device.side_effect = lambda index: Mock(
+        pci_bus_id=("0000:84:00.0", "0000:1b:00.0")[index]
+    )
+    monkeypatch.setitem(sys.modules, "cupy", cupy)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda, "can_device_access_peer", lambda first, second: True
+    )
+    monkeypatch.setattr(fcntl, "ioctl", fiemap)
+    backend = Backend()
+    backend.configure_foreground_write_policy("producer_only")
+    handle = backend.open_slab(str(tmp_path), size, True)
+    try:
+        assert backend.uses_windowed_transfers
+        assert backend.foreground_transfer_alignment == stripe
+        assert backend.restore_device == torch.device("cuda", 1)
+        assert backend.allocation_ranges == ((stripe - 4096, 3 * stripe),)
+        backend.validate_foreground_device(torch.device("cuda", 0))
+        monkeypatch.setattr(
+            torch.cuda, "can_device_access_peer", lambda first, second: False
+        )
+        with pytest.raises(ValueError, match="peer"):
+            backend.validate_foreground_device(torch.device("cuda", 0))
+    finally:
+        handle.close()
+        backend.close_driver()
+
+
+def test_strict_unsupported_slab_is_not_truncated(native: Mock, tmp_path: Path) -> None:
+    """An older native stack cannot accidentally activate strict writes."""
+    slab = tmp_path / "lmcache_gds_slab.bin"
+    slab.write_bytes(b"existing-cache")
+    del native.graid_gds_write_producer_async
+    backend = Backend()
+    try:
+        with pytest.raises(RuntimeError, match="producer-only"):
+            backend.configure_foreground_write_policy("producer_only")
+            backend.open_slab(str(tmp_path), 4096, True)
+        assert slab.read_bytes() == b"existing-cache"
+    finally:
+        backend.close_driver()
+
+
+@pytest.mark.parametrize("short_write", [False, True])
+def test_host_direct_demotion_checks_padding_and_completion(
+    native: Mock,
+    tmp_path: Path,
+    short_write: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aligned RAM data can fill a padded slab range without CUDA staging."""
+    # Standard
+    import mmap
+
+    backend = Backend()
+    handle = backend.open_slab(str(tmp_path), 3 * 4096, True)
+    write = os.pwritev
+    if short_write:
+        monkeypatch.setattr(os, "pwritev", lambda fd, payloads, offset: 0)
+    try:
+        with mmap.mmap(-1, 8192) as source:
+            source[:4100] = b"x" * 4100
+            with memoryview(source)[:4100] as payload:
+                if short_write:
+                    with pytest.raises(OSError, match="short"):
+                        handle.write_from_host(payload, 0, 3 * 4096)
+                else:
+                    handle.write_from_host(payload, 0, 3 * 4096)
+        contents = (tmp_path / "lmcache_gds_slab.bin").read_bytes()
+        assert contents == (
+            bytes(3 * 4096) if short_write else b"x" * 4100 + bytes(3 * 4096 - 4100)
+        )
+        native.graid_gds_allocate_buffer.assert_not_called()
+    finally:
+        monkeypatch.setattr(os, "pwritev", write)
+        handle.close()
+        backend.close_driver()

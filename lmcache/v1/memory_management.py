@@ -1609,7 +1609,7 @@ class AddressManager:
         Returns:
             The aligned size.
         """
-        return (raw_size + self._align - 1) & ~(self._align - 1)
+        return (raw_size + self._align - 1) // self._align * self._align
 
     def _can_merge_with_prev(
         self, curr_block: FreeBlock, prev_block: FreeBlock
