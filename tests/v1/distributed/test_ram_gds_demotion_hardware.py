@@ -15,7 +15,9 @@ producer parity selection; successful readback alone does not prove offload.
 
 # Standard
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import cast
 import ctypes
 import os
@@ -580,6 +582,9 @@ def producer_only_config() -> Iterator[tuple[GdsL1Config, int]]:
                 size_in_bytes=max(_GDS_SLAB_BYTES, ranks * (48 << 20)),
                 backend="graid",
                 foreground_write_policy="producer_only",
+                write_windows_per_rank=int(
+                    os.environ.get("LMCACHE_GRAID_TEST_WRITE_WINDOWS", "32")
+                ),
             ),
             ranks,
         )
@@ -620,18 +625,31 @@ def test_producer_only_stores_and_restores_on_each_rank(
         layout = MemoryLayoutDesc(shapes=[torch.Size([nbytes])], dtypes=[torch.uint8])
         base = (torch.arange(nbytes, dtype=torch.int32) % 251).to(torch.uint8)
         keys = [_key(rank + 101) for rank in range(ranks)]
-        for rank, key in enumerate(keys):
-            with torch_dev.device(rank):
+        ready = Barrier(ranks, timeout=15)
+
+        def store_rank(rank: int, key: ObjectKey) -> None:
+            with (
+                torch_dev.device(rank),
+                torch_dev.stream(torch_dev.Stream(device=rank)),
+            ):
                 workspace = allocate_gds_staging_buffer(
                     nbytes, torch.device("cuda", rank)
                 )
                 workspace.copy_(base + rank)
                 reserved = storage.reserve_write([key], layout)
                 assert reserved[key].get_l1_manager() == gds.l1_manager_id
+                ready.wait()
                 receipt = gpu_ops.lmcache_memcpy_async_d2h(workspace, reserved[key])
                 assert receipt is not None
                 receipt.validate()
                 storage.finish_write([key], l1_owners_of(reserved))
+
+        with ThreadPoolExecutor(max_workers=ranks) as executor:
+            futures = [
+                executor.submit(store_rank, rank, key) for rank, key in enumerate(keys)
+            ]
+            for future in futures:
+                future.result()
         for rank, key in enumerate(keys):
             with torch_dev.device(rank):
                 _assert_gpu_readback(

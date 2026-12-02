@@ -3,7 +3,9 @@
 
 # Standard
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 import ctypes
@@ -31,7 +33,9 @@ class RankWorkspace(torch.Tensor):
 
 
 @pytest.fixture
-def windowed(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+def windowed(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[SimpleNamespace]:
     """Use CPU byte tensors and a native-style memory DMA for contract tests."""
     backend = Mock(spec=GDSBackend)
     backend.name = "test"
@@ -43,9 +47,10 @@ def windowed(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         n, dtype=torch.uint8, device=d
     )
     backend.allocate_foreground_staging_buffer = Mock(
-        side_effect=lambda n, d: torch.empty(
-            n // 12288 * 12288, dtype=torch.uint8, device=d
-        )
+        side_effect=lambda n, d: torch.empty(n // 12288 * 12288, dtype=torch.uint8)
+    )
+    backend.allocate_foreground_staging_group.side_effect = lambda n, d, c: (
+        GDSBackend.allocate_foreground_staging_group(backend, n, d, c)
     )
     handle = Mock(path="fake")
     backend.open_slab.return_value = handle
@@ -57,6 +62,7 @@ def windowed(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
             use_direct_io=True,
             migration_write_mode="off",
             foreground_write_policy="producer_only",
+            write_windows_per_rank=getattr(request, "param", 1),
         )
     )
     monkeypatch.setattr(gds_context.platform_stream, "current_stream", lambda d: 7)
@@ -75,7 +81,7 @@ def windowed(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     )
     storage = bytearray(64 << 20)
     operations: list[tuple[str, int, int]] = []
-    settings = SimpleNamespace(fail_offset=None)
+    settings = SimpleNamespace(fail_offset=None, before_write=lambda: None)
 
     def transfer(
         kind: str, base: int, size: int, offset: int, buf_offset: int, stream: int
@@ -86,6 +92,7 @@ def windowed(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
                 base + buf_offset, bytes(storage[offset : offset + size]), size
             )
         else:
+            settings.before_write()
             storage[offset : offset + size] = ctypes.string_at(base + buf_offset, size)
         submission = Submission(size, offset, buf_offset)
         submission.result.value = (
@@ -98,6 +105,7 @@ def windowed(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     yield SimpleNamespace(
         context=context,
         backend=backend,
+        handle=handle,
         storage=storage,
         operations=operations,
         settings=settings,
@@ -106,12 +114,38 @@ def windowed(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     context.close()
 
 
-def slab_object(logical: int, physical: int) -> GDSMemoryObject:
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("windowed", [2], indirect=True)
+def test_one_producer_pipelines_and_drains_distinct_windows(
+    windowed: SimpleNamespace, fail: bool
+) -> None:
+    """Two sub-writes can overlap and both drain before returning or raising."""
+    nbytes = 12288
+    windowed.backend.allocate_foreground_staging_buffer.side_effect = lambda n, d: (
+        torch.empty(nbytes, dtype=torch.uint8)
+    )
+    both_submitted = Barrier(2, timeout=3)
+    windowed.settings.before_write = both_submitted.wait
+    windowed.settings.fail_offset = 0 if fail else None
+    source = torch.cat([torch.full((nbytes,), i, dtype=torch.uint8) for i in (3, 7)])
+    obj = slab_object(2 * nbytes, 2 * nbytes)
+    if fail:
+        with pytest.raises(OSError, match="completed.*expected"):
+            windowed.context.transfer_async(obj, source, SlabDirection.WRITE)
+    else:
+        windowed.context.transfer_async(obj, source, SlabDirection.WRITE).validate()
+    assert windowed.storage[nbytes : 2 * nbytes] == b"\x07" * nbytes
+    assert windowed.backend.allocate_foreground_staging_buffer.call_count == 2
+    pointers = {call.args[0] for call in windowed.handle.write_async.call_args_list}
+    assert len(pointers) == 2
+
+
+def slab_object(logical: int, physical: int, offset: int = 0) -> GDSMemoryObject:
     """Describe the externally allocated logical and padded slab extents."""
     obj = Mock(spec=GDSMemoryObject)
     obj.get_size.return_value = logical
     obj.get_physical_size.return_value = physical
-    obj.slab_offset = 0
+    obj.slab_offset = offset
     return obj
 
 
@@ -165,6 +199,67 @@ def test_foreground_write_zeroes_padding_and_splits_complete_stripes(
         offset % 12288 == size % 12288 == 0 for _, offset, size in windowed.operations
     )
     assert len(windowed.operations) == 2
+
+
+def test_two_producers_write_concurrently_without_overwriting_windows(
+    windowed: SimpleNamespace,
+) -> None:
+    """Both ranks reach the backend before either completes its write."""
+    nbytes = 12288
+    both_submitted = Barrier(2, timeout=3)
+    windowed.settings.before_write = both_submitted.wait
+
+    def store(rank: int) -> None:
+        source = torch.full((nbytes,), 0x49 + rank, dtype=torch.uint8).as_subclass(
+            RankWorkspace
+        )
+        source.rank_device = torch.device("cuda", rank)
+        obj = slab_object(nbytes, nbytes, rank * nbytes)
+        windowed.context.transfer_async(obj, source, SlabDirection.WRITE).validate()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stores = [pool.submit(store, rank) for rank in range(2)]
+        for store_future in stores:
+            store_future.result(timeout=5)
+
+    assert windowed.backend.allocate_foreground_staging_buffer.call_count == 2
+    assert windowed.storage[: 2 * nbytes] == b"\x49" * nbytes + b"\x4a" * nbytes
+
+
+def test_close_drains_an_active_window_before_releasing_it(
+    windowed: SimpleNamespace,
+) -> None:
+    """Shutdown waits for the active writer before closing its slab."""
+    submitted, release, closing = Event(), Event(), Event()
+
+    def wait_for_release() -> None:
+        submitted.set()
+        assert release.wait(timeout=5)
+
+    def close() -> None:
+        closing.set()
+        windowed.context.close()
+
+    windowed.settings.before_write = wait_for_release
+    obj = slab_object(12288, 12288)
+    source = torch.full((12288,), 0x49, dtype=torch.uint8)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        write = pool.submit(
+            windowed.context.transfer_async, obj, source, SlabDirection.WRITE
+        )
+        try:
+            assert submitted.wait(timeout=3)
+            shutdown = pool.submit(close)
+            assert closing.wait(timeout=3)
+            with pytest.raises(TimeoutError):
+                shutdown.result(timeout=0.1)
+            windowed.handle.close.assert_not_called()
+        finally:
+            release.set()
+        write.result(timeout=3).validate()
+        shutdown.result(timeout=3)
+
+    windowed.handle.close.assert_called_once()
 
 
 def test_restore_registers_new_stream_for_existing_controller_window(

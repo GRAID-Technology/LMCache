@@ -53,6 +53,16 @@ def _l1_bool(values: dict[str, object], name: str, default: bool) -> bool:
     return value
 
 
+_DEFAULT_GDS_WRITE_WINDOWS = 32
+
+
+def _gds_write_windows(value: object) -> int:
+    """Validate the producer window count without coercing JSON values."""
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 32:
+        raise ValueError("GDS write_windows_per_rank must be an integer from 1 to 32")
+    return value
+
+
 def _l1_path(values: dict[str, object]) -> str:
     """Read the non-empty backing path required by device-backed L1s."""
     path = values.get("path")
@@ -391,8 +401,12 @@ class GdsL1Config:
     foreground_write_policy: Literal["default", "producer_only"] = "default"
     """Require producer parity for GPU-originated Graid stores when opted in."""
 
+    write_windows_per_rank: int = _DEFAULT_GDS_WRITE_WINDOWS
+    """Maximum concurrent staging windows per producer in producer-only mode."""
+
     def __post_init__(self) -> None:
         """Validate the backend and direct-I/O prerequisites for strict writes."""
+        _gds_write_windows(self.write_windows_per_rank)
         if self.foreground_write_policy not in ("default", "producer_only"):
             raise ValueError("Invalid GDS foreground_write_policy")
         if self.foreground_write_policy == "producer_only" and (
@@ -671,7 +685,13 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             defaults,
             read_ttl,
             write_ttl,
-            {"path", "backend", "direct_io", "foreground_write_policy"},
+            {
+                "path",
+                "backend",
+                "direct_io",
+                "foreground_write_policy",
+                "write_windows_per_rank",
+            },
         )
         if config.memory_config.align_bytes < 4096:
             raise ValueError("GDS align_bytes must be at least 4096")
@@ -687,7 +707,12 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             _l1_bool(values, "direct_io", True),
             backend,
             config.memory_config.align_bytes,
-            foreground_write_policy=write_policy,
+            foreground_write_policy=cast(
+                Literal["default", "producer_only"], write_policy
+            ),
+            write_windows_per_rank=_gds_write_windows(
+                values.get("write_windows_per_rank", _DEFAULT_GDS_WRITE_WINDOWS)
+            ),
         )
         return config
 
@@ -1205,6 +1230,12 @@ def add_storage_manager_args(
         choices=("default", "producer_only"),
         help="Foreground GDS write policy. producer_only requires native Graid.",
     )
+    gds_group.add_argument(
+        "--gds-l1-write-windows-per-rank",
+        type=int,
+        help="Concurrent producer-only Graid write windows per rank. "
+        "Range 1 to 32, default 32.",
+    )
     # L1 Manager Config (TTL settings)
     ttl_group = parser.add_argument_group(
         "L1 Manager TTL", "TTL configuration for L1 manager locks"
@@ -1364,12 +1395,14 @@ def parse_args_to_config(
         else None
     )
     raw_configs = getattr(args, "l1_manager", [])
+    write_windows = getattr(args, "gds_l1_write_windows_per_rank", None)
     if raw_configs:
         if (
             args.l1_size_gb is not None
             or args.gds_l1_path is not None
             or args.l1_devdax_path is not None
             or args.gds_l1_write_policy != "default"
+            or write_windows is not None
         ):
             raise ValueError("Use either --l1-manager or legacy L1 flags")
         classes: dict[
@@ -1479,9 +1512,14 @@ def parse_args_to_config(
             use_direct_io=args.gds_l1_use_direct_io,
             backend=args.gds_l1_backend,
             foreground_write_policy=args.gds_l1_write_policy,
+            write_windows_per_rank=(
+                _DEFAULT_GDS_WRITE_WINDOWS if write_windows is None else write_windows
+            ),
         )
     elif args.gds_l1_write_policy != "default":
         raise ValueError("--gds-l1-write-policy requires --gds-l1-path")
+    elif write_windows is not None:
+        raise ValueError("--gds-l1-write-windows-per-rank requires --gds-l1-path")
 
     l1_manager_config = L1ManagerConfig(
         memory_config=memory_config,

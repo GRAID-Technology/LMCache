@@ -31,6 +31,9 @@ from lmcache.v1.gpu_connector.gds_backends.base import (
 logger = init_logger(__name__)
 
 _PAGE = 4096
+_MAX_WINDOW_PAYLOAD = 1 << 20
+_MAX_STAGING_PAYLOAD = 16 << 20
+_MAX_STAGING_WITH_PARITY = 30 << 20
 _PEER_WRITE = 16
 _PRODUCER_ONLY = 512
 _PRODUCER_UNCERTAIN = -(1 << 63)
@@ -206,6 +209,8 @@ class Backend(GDSBackend):
         self._parity_submit: Callable[..., int] | None = None
         self._parity_sidecars: dict[int, _ParitySidecar] = {}
         self._producer_only = False
+        self._parallel_producer_writes = False
+        self._foreground_allocations: dict[int, tuple[int, ...]] = {}
         self._geometry: _NativeGeometry | None = None
         self._foreground_submit: Callable[..., int] | None = None
         self._restore_device: torch.device | None = None
@@ -278,7 +283,8 @@ class Backend(GDSBackend):
             "release staging buffer",
         )
         del self._staging_allocations[base]
-        self._parity_sidecars.pop(base, None)
+        for window_base in self._foreground_allocations.pop(base, (base,)):
+            self._parity_sidecars.pop(window_base, None)
 
     @property
     def uses_windowed_transfers(self) -> bool:
@@ -300,11 +306,16 @@ class Backend(GDSBackend):
         """Return logical slab ranges with full-stripe physical placement."""
         return self._allocation_ranges
 
-    def configure_foreground_write_policy(self, policy: str) -> None:
-        """Select strict full-stripe producer writes before opening the slab."""
+    def configure_foreground_write_policy(
+        self, policy: str, *, write_windows_per_rank: int = 1
+    ) -> None:
+        """Select strict and caller-thread producer writes before opening the slab."""
         if policy not in ("default", "producer_only"):
             raise ValueError(f"Unsupported Graid foreground write policy {policy}")
         self._producer_only = policy == "producer_only"
+        self._parallel_producer_writes = (
+            self._producer_only and write_windows_per_rank > 1
+        )
 
     def validate_foreground_device(self, device: torch.device) -> None:
         """Check that the rank can restore via the controller and produce locally."""
@@ -328,6 +339,13 @@ class Backend(GDSBackend):
         self, nbytes: int, device: torch.device
     ) -> torch.Tensor:
         """Allocate a producer-local GPU window with stripe-sized P or P/Q space."""
+        allocation, _ = self.allocate_foreground_staging_group(nbytes, device, 1)
+        return allocation
+
+    def allocate_foreground_staging_group(
+        self, nbytes: int, device: torch.device, count: int
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Pack disjoint data and parity slots into one native pin and broker lease."""
         geometry = self._geometry
         submit = self._foreground_submit
         if geometry is None or submit is None:
@@ -335,14 +353,33 @@ class Backend(GDSBackend):
         stripe = geometry.stripe_bytes
         # Keep a userspace pwrite within the qualified kernel queue size, with
         # up to 256 stripes addressable in the command's parity sidecar.
-        stripes = min(nbytes, 1 << 20) // stripe
+        stripes = min(nbytes, _MAX_WINDOW_PAYLOAD) // stripe
         data_bytes = stripes * stripe
         parity_bytes = stripes * geometry.parity_columns * geometry.strip_bytes
-        buffer = self._allocate_window(data_bytes, device, parity_bytes)
-        self._parity_sidecars[buffer.data_ptr()] = _ParitySidecar(
-            submit, data_bytes, parity_bytes, geometry.generation
+        if not stripes or count < 1:
+            raise ValueError("Graid producer staging needs at least one full stripe")
+        count = min(
+            count,
+            _MAX_STAGING_PAYLOAD // data_bytes,
+            _MAX_STAGING_WITH_PARITY // (data_bytes + parity_bytes),
         )
-        return buffer
+        parity_base = count * data_bytes
+        allocation = self._allocate_window(parity_base, device, count * parity_bytes)
+        windows = tuple(
+            allocation[start : start + data_bytes]
+            for start in range(0, parity_base, data_bytes)
+        )
+        for index, window in enumerate(windows):
+            self._parity_sidecars[window.data_ptr()] = _ParitySidecar(
+                submit,
+                parity_base + index * parity_bytes,
+                parity_bytes,
+                geometry.generation,
+            )
+        self._foreground_allocations[allocation.data_ptr()] = tuple(
+            window.data_ptr() for window in windows
+        )
+        return allocation, windows
 
     def configure_migration_write_mode(self, mode: str) -> None:
         """Select and validate the native ABI for the demotion-only write mode.
@@ -512,7 +549,17 @@ class Backend(GDSBackend):
     def _negotiate_foreground(self, fd: int) -> None:
         library = self.library()
         query = getattr(library, "graid_gds_query_geometry", None)
-        submit = getattr(library, "graid_gds_write_producer_async", None)
+        submit_name = (
+            "graid_gds_write_producer_sync"
+            if self._parallel_producer_writes
+            else "graid_gds_write_producer_async"
+        )
+        submit = getattr(library, submit_name, None)
+        if submit is None and self._parallel_producer_writes:
+            raise RuntimeError(
+                "Graid concurrent producer writes require an updated libgraid_gds "
+                "or one write window per rank"
+            )
         if query is None or submit is None:
             raise RuntimeError(
                 "Graid producer-only native geometry or write ABI missing"
@@ -664,7 +711,7 @@ class AsyncHandle(GDSHandle):
         aligned = data.nbytes // _PAGE * _PAGE
         tail_bytes = extent - aligned
         with ExitStack() as buffers:
-            parts = []
+            parts: list[memoryview | mmap.mmap] = []
             if aligned:
                 parts.append(buffers.enter_context(data[:aligned]))
             if tail_bytes:

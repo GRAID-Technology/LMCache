@@ -103,11 +103,14 @@ class GDSBackend(ABC):
         """Return eligible (offset, length) slab ranges, or None for the whole slab."""
         return None
 
-    def configure_foreground_write_policy(self, policy: str) -> None:
+    def configure_foreground_write_policy(
+        self, policy: str, *, write_windows_per_rank: int = 1
+    ) -> None:
         """Validate the requested foreground policy before opening the slab.
 
         Args:
             policy: The configured foreground write behavior.
+            write_windows_per_rank: Number of caller-thread windows if supported.
         Raises:
             ValueError: The backend does not support the policy.
         """
@@ -130,6 +133,21 @@ class GDSBackend(ABC):
             An unregistered byte tensor with up to nbytes of usable space.
         """
         return self.allocate_staging_buffer(nbytes, device)
+
+    def allocate_foreground_staging_group(
+        self, nbytes: int, device: torch.device, count: int
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Return one retained allocation and up to count equal-sized I/O views.
+
+        Args:
+            nbytes: Maximum payload bytes in each view.
+            device: Device owning the allocation.
+            count: Number of additional windows requested, at least one.
+        Returns:
+            Allocation to release after deregistration, and views to register.
+        """
+        buffer = self.allocate_foreground_staging_buffer(nbytes, device)
+        return buffer, (buffer,)
 
     def configure_migration_write_mode(self, mode: str) -> None:
         """Validate a backend-specific mode before opening the slab.

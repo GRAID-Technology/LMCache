@@ -395,6 +395,39 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
         )
         with pytest.raises(ValueError, match="peer"):
             backend.validate_foreground_device(torch.device("cuda", 0))
+
+        capacity = (1 << 20) // stripe * stripe
+        padded = torch.empty(2 * capacity + 4096, dtype=torch.uint8)
+        start = -padded.data_ptr() % 4096
+        memory = padded[start : start + 2 * capacity]
+        cupy.cuda.Device.side_effect = None
+        cupy.cuda.Device.return_value = nullcontext()
+        cupy.ndarray.return_value = memory
+        monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+
+        def allocate(usable: int, result: object) -> int:
+            ctypes.cast(result, ctypes.POINTER(ctypes.c_void_p))[0] = memory.data_ptr()
+            return 0
+
+        native.graid_gds_allocate_buffer.side_effect = allocate
+        native.graid_gds_release_buffer.return_value = 0
+        native.graid_gds_write_producer_async.return_value = 0
+        allocation, windows = backend.allocate_foreground_staging_group(
+            1 << 20, torch.device("cuda", 0), 2
+        )
+        try:
+            assert len(windows) == 2 and all(w.nbytes == capacity for w in windows)
+            native.graid_gds_allocate_buffer.assert_called_once()
+            for window in windows:
+                handle.write_async(window.data_ptr(), capacity, 0, 0, 123)
+            pbytes = (capacity // stripe) * parity_columns * 4096
+            calls = native.graid_gds_write_producer_async.call_args_list
+            assert [call.args[5:7] for call in calls] == [
+                (2 * capacity, pbytes),
+                (2 * capacity + pbytes, pbytes),
+            ]
+        finally:
+            backend.release_staging_buffer(allocation)
     finally:
         handle.close()
         backend.close_driver()

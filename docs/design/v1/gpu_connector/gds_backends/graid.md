@@ -375,10 +375,25 @@ restart to pick up new geometry.
 
 A native restore reads into a bounded controller-GPU window. After checking
 completion, MP copies the logical bytes to the rank's ordinary CUDA
-workspace. TP=1/2/4/8 use the same routing. The first implementation
-serializes window use, with one 16 MiB controller read slot and up to one
-producer slot per participating CUDA device. An uncertain completion disables
-slab I/O until the context can be safely torn down.
+workspace. TP=1/2/4/8 use the same routing. MP leases up to the configured
+number of producer windows per participating CUDA device and one shared
+16 MiB controller read window. Set `--gds-l1-write-windows-per-rank` or the
+tagged GDS field `write_windows_per_rank` to an integer from 1 through 32.
+The default is 32. Windows are allocated on demand. Counts above one require
+`graid_gds_write_producer_sync` in `libgraid_gds`. Set the count to `1` to use
+the single-window producer path with an older library. Each Graid allocation
+packs several data windows and their separate parity sidecars under one BAR1
+registration. Thirty-two 1 MiB windows on five-member RAID5 use two registrations
+and 44 MiB of GPU allocation including parity and alignment.
+Different producer devices can write concurrently when their ranks have
+separate MP GPU workers. Set `--max-gpu-workers` high enough for the rank
+clients. Each window remains exclusive until its data and parity DMA complete.
+Concurrent producer writes fence their CUDA work before independent host
+workers issue direct writes. With the 1 MiB native library, each window
+submits up to 1 MiB per write, rounded down to a whole RAID stripe. MP drains
+all submitted windows in a batch before committing or aborting the object.
+Host-direct demotion keeps exclusive slab admission. An uncertain completion
+closes window admission until the context can be safely torn down.
 
 Host-direct demotion uses synchronous `O_DIRECT` writes from aligned RAM with
 separate aligned zero padding for the tail. The RAM copy stays valid until
@@ -397,7 +412,42 @@ LMCACHE_GRAID_TEST_DIRECTORY=/mnt/graid LMCACHE_GRAID_TEST_TP=2 \
 
 On the five-drive RAID5 test VD, GDS-only and RAM+GDS stores and restores
 passed at TP=1 and TP=2, including host-direct demotion under RAM pressure.
-A Qwen3.8 Flash Next FP8 TP=2 replay with a 6,729-token prompt restored
-4,800 tokens into each rank after resetting vLLM's local prefix cache.
-The Graid slab trace recorded 20 reads totaling 254,214,144 bytes.
+On `172.17.2.24`, a two-H100 MP data-path benchmark wrote 32 MiB per rank
+per trial. Both builds used the same 1 MiB Graid library and producer-only
+parity. Independent windows increased traced peak VD write depth from 1 to 2
+and median throughput over ten warm trials from 326.5 to 618.7 MiB/s. Both
+ranks restored their original bytes. Fresh runs included first-use CUDA and
+Graid buffer registration and were measured separately.
+
+A separate single-rank benchmark on the peer H100 used 32 MiB per trial.
+The 1, 2, and 32 window settings reached peak VD queue depths of 1, 2, and 20.
+Median warm throughput over five trials was 332.0, 615.1, and 1,696.3 MiB/s,
+respectively. All three settings passed byte-exact disk readback.
+
+#### Qwen TP=2 with 32 windows per rank
+
+On December 2, 2026, Qwen3.8 Flash Next FP8 ran with TP=2 across the two H100s
+at `172.17.2.24`. LMCache used a GDS-only slab on the five-member RAID5 XFS
+VD at `/mnt/graid`, with producer-only parity and 32 write windows per rank.
+The cold store used one 6,729-token prompt. The burst used four concurrent
+6,737-token prompts with distinct prefixes after the producer windows were warm.
+
+| Workload | VD data | Peak VD QD | I/O-span throughput | Throughput while writes were outstanding |
+| --- | ---: | ---: | ---: | ---: |
+| Single cold prompt writes | 511.7 MiB | 34 | 1,462.9 MiB/s | 1,694.5 MiB/s |
+| Four concurrent cold prompt writes | 2,046.6 MiB | 64 | 817.0 MiB/s | 1,760.7 MiB/s |
+| Prefix-cache replay reads | 242.4 MiB | 13 | 2,758.9 MiB/s | — |
+
+The XFS extent map scoped the block trace to the slab. I/O-span throughput
+uses the interval from the first VD request issue to the last completion. In the
+four-prompt burst, this interval was 2.5052 s, with writes outstanding for
+1.1624 s and no slab write outstanding for the other 1.3428 s. Average VD write
+depth was 5.47 over the full I/O span and 11.80 while writes were outstanding.
+The trace captured 2,016 writes of exactly 1 MiB and 56 smaller tail writes.
+
+After resetting vLLM's local prefix cache and replaying the 6,729-token
+prompt, both ranks restored 4,800 tokens from the Graid slab. TP0 on `cuda:0`
+took 97 ms, and TP1 on `cuda:1` took 115 ms. vLLM recorded 4,800 external hit
+tokens and zero local hit tokens. The native trace recorded 20 successful
+slab reads totaling 254,214,144 bytes. Both responses were `Blue`.
 Cross-node P2P testing remains deferred.
