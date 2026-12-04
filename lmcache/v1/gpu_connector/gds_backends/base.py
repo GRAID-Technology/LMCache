@@ -103,19 +103,38 @@ class GDSBackend(ABC):
         """Return eligible (offset, length) slab ranges, or None for the whole slab."""
         return None
 
-    def configure_foreground_write_policy(
-        self, policy: str, *, write_windows_per_rank: int = 1
+    @classmethod
+    def validate_config(
+        cls, options: dict[str, object], *, use_direct_io: bool
     ) -> None:
-        """Validate the requested foreground policy before opening the slab.
+        """Validate backend-owned options without opening the slab.
 
         Args:
-            policy: The configured foreground write behavior.
-            write_windows_per_rank: Number of caller-thread windows if supported.
+            options: Decoded GDS backend settings.
+            use_direct_io: Whether the slab uses direct I/O.
         Raises:
-            ValueError: The backend does not support the policy.
+            ValueError: This backend accepts no options by default.
         """
-        if policy != "default":
-            raise ValueError(f"{self.name} does not support foreground policy {policy}")
+        if options:
+            raise ValueError(
+                f"GDS backend {cls.name!r} does not accept backend options"
+            )
+
+    def configure(self, options: dict[str, object], *, use_direct_io: bool) -> None:
+        """Apply backend-owned options before opening the slab.
+
+        Args:
+            options: Decoded GDS backend settings.
+            use_direct_io: Whether the slab uses direct I/O.
+        Raises:
+            ValueError: The options are invalid for the backend.
+        """
+        self.validate_config(options, use_direct_io=use_direct_io)
+
+    @property
+    def concurrent_write_windows(self) -> int:
+        """Return the maximum number of write windows per producer."""
+        return 1
 
     def validate_foreground_device(self, device: torch.device) -> None:
         """Raise ValueError if the device cannot serve foreground writes and reads."""

@@ -34,6 +34,7 @@ _PAGE = 4096
 _MAX_WINDOW_PAYLOAD = 1 << 20
 _MAX_STAGING_PAYLOAD = 16 << 20
 _MAX_STAGING_WITH_PARITY = 30 << 20
+_MAX_WRITE_WINDOWS = 32
 _PEER_WRITE = 16
 _PRODUCER_ONLY = 512
 _PRODUCER_UNCERTAIN = -(1 << 63)
@@ -187,7 +188,7 @@ class Backend(GDSBackend):
         self._staging_allocations: dict[int, torch.Tensor] = {}
         self._parity_sidecars: dict[int, _ParitySidecar] = {}
         self._producer_only = False
-        self._parallel_producer_writes = False
+        self._concurrent_write_windows = 1
         self._foreground_allocations: dict[int, tuple[int, ...]] = {}
         self._geometry: _NativeGeometry | None = None
         self._foreground_submit: Callable[..., int] | None = None
@@ -284,16 +285,51 @@ class Backend(GDSBackend):
         """Return logical slab ranges with full-stripe physical placement."""
         return self._allocation_ranges
 
-    def configure_foreground_write_policy(
-        self, policy: str, *, write_windows_per_rank: int = 1
+    @classmethod
+    def validate_config(
+        cls, options: dict[str, object], *, use_direct_io: bool
     ) -> None:
-        """Select strict and caller-thread producer writes before opening the slab."""
+        """Validate the foreground policy and producer window count.
+
+        Args:
+            options: Optional foreground_write_policy and write_windows_per_rank.
+            use_direct_io: Whether the slab uses direct I/O.
+        Raises:
+            ValueError: The options are unknown, out of range, or incompatible.
+        """
+        unknown = options.keys() - {"foreground_write_policy", "write_windows_per_rank"}
+        if unknown:
+            raise ValueError(f"Graid backend_config has unknown options: {unknown}")
+        policy = options.get("foreground_write_policy", "default")
         if policy not in ("default", "producer_only"):
-            raise ValueError(f"Unsupported Graid foreground write policy {policy}")
-        self._producer_only = policy == "producer_only"
-        self._parallel_producer_writes = (
-            self._producer_only and write_windows_per_rank > 1
-        )
+            raise ValueError("Invalid Graid foreground_write_policy")
+        if policy == "producer_only" and not use_direct_io:
+            raise ValueError("Graid producer_only requires O_DIRECT")
+        windows = options.get("write_windows_per_rank", _MAX_WRITE_WINDOWS)
+        if type(windows) is not int or not 1 <= windows <= _MAX_WRITE_WINDOWS:
+            raise ValueError(
+                f"Graid write_windows_per_rank must be an integer from 1 to "
+                f"{_MAX_WRITE_WINDOWS}"
+            )
+
+    def configure(self, options: dict[str, object], *, use_direct_io: bool) -> None:
+        """Apply the validated Graid settings before opening the slab.
+
+        Args:
+            options: Optional foreground_write_policy and write_windows_per_rank.
+            use_direct_io: Whether the slab uses direct I/O.
+        Raises:
+            ValueError: The options are invalid for Graid.
+        """
+        self.validate_config(options, use_direct_io=use_direct_io)
+        self._producer_only = options.get("foreground_write_policy") == "producer_only"
+        windows = cast(int, options.get("write_windows_per_rank", _MAX_WRITE_WINDOWS))
+        self._concurrent_write_windows = windows if self._producer_only else 1
+
+    @property
+    def concurrent_write_windows(self) -> int:
+        """Return the configured producer count, or one for ordinary writes."""
+        return self._concurrent_write_windows
 
     def validate_foreground_device(self, device: torch.device) -> None:
         """Check that the rank can restore via the controller and produce locally."""
@@ -461,11 +497,11 @@ class Backend(GDSBackend):
         query = getattr(library, "graid_gds_query_geometry", None)
         submit_name = (
             "graid_gds_write_producer_sync"
-            if self._parallel_producer_writes
+            if self._concurrent_write_windows > 1
             else "graid_gds_write_producer_async"
         )
         submit = getattr(library, submit_name, None)
-        if submit is None and self._parallel_producer_writes:
+        if submit is None and self._concurrent_write_windows > 1:
             raise RuntimeError(
                 "Graid concurrent producer writes require an updated libgraid_gds "
                 "or one write window per rank"

@@ -39,8 +39,8 @@ def windowed(
     """Use CPU byte tensors and a native-style memory DMA for contract tests."""
     backend = Mock(spec=GDSBackend)
     backend.name = "test"
-    backend.configure_foreground_write_policy = Mock()
     backend.uses_windowed_transfers = True
+    backend.concurrent_write_windows = getattr(request, "param", 1)
     backend.restore_device = torch.device("cpu")
     backend.foreground_transfer_alignment = 12288
     backend.allocate_staging_buffer.side_effect = lambda n, d: torch.empty(
@@ -60,8 +60,7 @@ def windowed(
             size_in_bytes=64 << 20,
             file_location="fake",
             use_direct_io=True,
-            foreground_write_policy="producer_only",
-            write_windows_per_rank=getattr(request, "param", 1),
+            backend_config=None,
         )
     )
     monkeypatch.setattr(gds_context.platform_stream, "current_stream", lambda d: 7)

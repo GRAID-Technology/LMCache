@@ -28,6 +28,9 @@ def test_server_help_lists_graid_backend() -> None:
     assert choices, result.stdout
     assert any("graid" in choice.split(",") for choice in choices)
     assert "graid_producer_parity" not in result.stdout
+    assert "--gds-l1-backend-config" in result.stdout
+    assert "--gds-l1-write-policy" not in result.stdout
+    assert "--gds-l1-write-windows-per-rank" not in result.stdout
 
 
 @pytest.mark.parametrize("mode", ["off", "raid5", "raid6"])
@@ -82,7 +85,8 @@ def test_producer_only_foreground_is_independent_of_demotion(with_ram: bool) -> 
             '{"type":"DRAM","tag":"ram","size_gb":1}',
             "--l1-manager",
             '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
-            '"backend":"graid","foreground_write_policy":"producer_only"}',
+            '"backend":"graid","backend_config":'
+            '{"foreground_write_policy":"producer_only"}}',
             "--local-hierarchy",
             '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0}',
         ]
@@ -94,13 +98,13 @@ def test_producer_only_foreground_is_independent_of_demotion(with_ram: bool) -> 
             "/mnt/graid",
             "--gds-l1-backend",
             "graid",
-            "--gds-l1-write-policy",
-            "producer_only",
+            "--gds-l1-backend-config",
+            '{"foreground_write_policy":"producer_only"}',
         ]
     config = parse_args(args)
     gds = config.l1_manager_configs[-1].gds_l1_config
     assert gds is not None
-    assert gds.foreground_write_policy == "producer_only"
+    assert gds.backend_config == {"foreground_write_policy": "producer_only"}
 
 
 @pytest.mark.parametrize("write_path", ["", ',"demotion_write_path":"host_direct"'])
@@ -114,7 +118,8 @@ def test_host_direct_demotion_policy(write_path: str) -> None:
             '{"type":"DRAM","tag":"ram","size_gb":1}',
             "--l1-manager",
             '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
-            '"backend":"graid","foreground_write_policy":"producer_only"}',
+            '"backend":"graid","backend_config":'
+            '{"foreground_write_policy":"producer_only"}}',
             "--local-hierarchy",
             '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
             f'"demotion":true{write_path}}}',
@@ -124,7 +129,7 @@ def test_host_direct_demotion_policy(write_path: str) -> None:
     assert config.local_hierarchy.demotion_write_path == "host_direct"
     gds = config.l1_manager_configs[-1].gds_l1_config
     assert gds is not None
-    assert gds.foreground_write_policy == "producer_only"
+    assert gds.backend_config == {"foreground_write_policy": "producer_only"}
 
 
 @pytest.mark.parametrize(

@@ -42,15 +42,39 @@ def create_backend(name: str) -> GDSBackend:
         else:
             raise ValueError("no default GDS backend for this environment")
     else:
-        if name not in names:
-            choices = ", ".join(("auto", *names))
-            raise ValueError(
-                f"unsupported GDS L1 backend: {name!r}. Choose from: {choices}"
-            )
-        backend_class = _load_backend_class(name)
+        backend_class = _explicit_backend_class(name, names)
     backend = backend_class()
     backend.validate_environment()
     return backend
+
+
+def validate_backend_config(
+    name: str, options: dict[str, object], *, use_direct_io: bool
+) -> None:
+    """Validate explicit backend options without accessing the native driver.
+
+    Args:
+        name: Explicit GDS backend name.
+        options: Backend-owned JSON settings.
+        use_direct_io: Whether the slab uses direct I/O.
+
+    Raises:
+        ValueError: The backend or its options are invalid.
+    """
+    if name == "auto":
+        raise ValueError("GDS backend_config requires an explicit backend")
+    _explicit_backend_class(name, available_backends()).validate_config(
+        options, use_direct_io=use_direct_io
+    )
+
+
+def _explicit_backend_class(name: str, names: tuple[str, ...]) -> type[GDSBackend]:
+    if name not in names:
+        choices = ", ".join(("auto", *names))
+        raise ValueError(
+            f"unsupported GDS L1 backend: {name!r}. Choose from: {choices}"
+        )
+    return _load_backend_class(name)
 
 
 def _load_backend_class(name: str) -> type[GDSBackend]:

@@ -413,10 +413,12 @@ def producer_only_config() -> Iterator[tuple[GdsL1Config, int]]:
                 # the deliberately smaller RAM tier still forces foreground spills.
                 size_in_bytes=max(_GDS_SLAB_BYTES, ranks * (48 << 20)),
                 backend="graid",
-                foreground_write_policy="producer_only",
-                write_windows_per_rank=int(
-                    os.environ.get("LMCACHE_GRAID_TEST_WRITE_WINDOWS", "32")
-                ),
+                backend_config={
+                    "foreground_write_policy": "producer_only",
+                    "write_windows_per_rank": int(
+                        os.environ.get("LMCACHE_GRAID_TEST_WRITE_WINDOWS", "32")
+                    ),
+                },
             ),
             ranks,
         )

@@ -298,7 +298,10 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
     )
     monkeypatch.setattr(fcntl, "ioctl", fiemap)
     backend = Backend()
-    backend.configure_foreground_write_policy("producer_only")
+    backend.configure(
+        {"foreground_write_policy": "producer_only", "write_windows_per_rank": 1},
+        use_direct_io=True,
+    )
     handle = backend.open_slab(str(tmp_path), size, True)
     try:
         assert backend.uses_windowed_transfers
@@ -359,15 +362,43 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
         backend.close_driver()
 
 
-def test_strict_unsupported_slab_is_not_truncated(native: Mock, tmp_path: Path) -> None:
+def test_graid_backend_config_defaults_to_32_producer_windows() -> None:
+    """Use 32 windows for producer-only writes and one for ordinary writes."""
+    backend = Backend()
+    backend.configure({"foreground_write_policy": "producer_only"}, use_direct_io=True)
+    assert backend.uses_windowed_transfers
+    assert backend.concurrent_write_windows == 32
+
+    backend.configure({}, use_direct_io=True)
+    assert not backend.uses_windowed_transfers
+    assert backend.concurrent_write_windows == 1
+
+
+@pytest.mark.parametrize(
+    ("windows", "diagnostic"),
+    [
+        (1, "producer-only native geometry or write ABI missing"),
+        (32, "concurrent producer writes require an updated libgraid_gds"),
+    ],
+)
+def test_strict_unsupported_slab_is_not_truncated(
+    native: Mock, tmp_path: Path, windows: int, diagnostic: str
+) -> None:
     """An older native stack cannot accidentally activate strict writes."""
     slab = tmp_path / "lmcache_gds_slab.bin"
     slab.write_bytes(b"existing-cache")
     del native.graid_gds_write_producer_async
+    del native.graid_gds_write_producer_sync
     backend = Backend()
     try:
-        with pytest.raises(RuntimeError, match="producer-only"):
-            backend.configure_foreground_write_policy("producer_only")
+        with pytest.raises(RuntimeError, match=diagnostic):
+            backend.configure(
+                {
+                    "foreground_write_policy": "producer_only",
+                    "write_windows_per_rank": windows,
+                },
+                use_direct_io=True,
+            )
             backend.open_slab(str(tmp_path), 4096, True)
         assert slab.read_bytes() == b"existing-cache"
     finally:

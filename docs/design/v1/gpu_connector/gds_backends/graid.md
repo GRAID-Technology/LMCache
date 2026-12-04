@@ -280,24 +280,28 @@ live geometry and strict write support. Enable
 ranks on peer GPUs, also enable `GRAID_GDS_EXPERIMENTAL_PEER_WRITE=1` and
 make the Graid controller GPU and the selected rank GPUs visible to MP.
 
-The standalone flags below reproduce the cache layout used in the long-context
-test. Provide an existing private XFS directory on the validated Graid VD.
+Put Graid write settings in the backend config JSON. Use
+`--gds-l1-backend-config` with standalone GDS flags or the `backend_config`
+field on a tagged GDS manager. Both require the explicit `graid` backend
+when using Graid options. `foreground_write_policy` defaults to `default`,
+and `producer_only` requires `O_DIRECT`. The commands below use an existing
+private XFS directory on the validated Graid VD.
 
 ```bash
 lmcache server --supported-transfer-mode lmcache_driven \
   --chunk-size 1600 --separate-object-groups --eviction-policy LRU \
   --l1-size-gb 2048 --gds-l1-path /mnt/graid/lmcache-slab \
-  --gds-l1-backend graid --gds-l1-write-policy producer_only \
-  --gds-l1-write-windows-per-rank 32
+  --gds-l1-backend graid \
+  --gds-l1-backend-config '{"foreground_write_policy":"producer_only","write_windows_per_rank":32}'
 ```
 
 Use tagged tiers for RAM-first placement, with foreground GDS spills and
 host-direct RAM demotion.
 
 ```bash
-lmcache server --eviction-policy LRU \
+lmcache server --supported-transfer-mode lmcache_driven --eviction-policy LRU \
   --l1-manager '{"type":"DRAM","tag":"ram","size_gb":16}' \
-  --l1-manager '{"type":"GDS","tag":"gds","size_gb":32,"path":"/mnt/graid","backend":"graid","foreground_write_policy":"producer_only"}' \
+  --l1-manager '{"type":"GDS","tag":"gds","size_gb":32,"path":"/mnt/graid","backend":"graid","backend_config":{"foreground_write_policy":"producer_only"}}' \
   --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,"demotion":true}'
 ```
 
@@ -318,10 +322,13 @@ MP holds the shared 16 MiB read window until the copy completes. This routing
 supports the local TP=1/2/4/8 design. The hardware results cover TP=1 and
 TP=2, with TP=4 and TP=8 hardware qualification remaining open.
 
-MP leases up to the configured number of producer windows per participating
-CUDA device. Set `--gds-l1-write-windows-per-rank` or the
-tagged GDS field `write_windows_per_rank` to an integer from 1 through 32.
-The default is 32. Windows are allocated on demand. Counts above one require
+Move values from the former `--gds-l1-write-policy` and
+`--gds-l1-write-windows-per-rank` flags into the backend config object.
+In tagged JSON, move the two former top-level fields into `backend_config`.
+
+In producer-only mode, MP leases up to `write_windows_per_rank` producer
+windows per participating CUDA device. The range is 1 through 32 and the
+default is 32. Windows are allocated on demand. Counts above one require
 `graid_gds_write_producer_sync` in `libgraid_gds`. Set the count to `1` to use
 the single-window producer path with an older library. Each Graid allocation
 packs several data windows and their separate parity sidecars under one BAR1

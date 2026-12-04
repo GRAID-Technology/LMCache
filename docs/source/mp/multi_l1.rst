@@ -78,7 +78,8 @@ TTLs must be positive integers. Unknown fields are rejected.
        device with disjoint ranges. The allocator checks that the range fits
        the device and that the offset is page aligned.
    * - ``GDS``
-     - Required ``path``; ``backend`` (``auto``), ``direct_io`` (true).
+     - Required ``path``. Optional ``backend`` (``auto``), ``direct_io`` (true),
+       and ``backend_config`` (a JSON object for the selected backend).
        See :doc:`configuration` for backend requirements and location semantics.
    * - ``SHADOW``
      - Required ``segment`` (``dram``, ``cxl`` or ``gds``): an index of a
@@ -227,9 +228,11 @@ them. Temporary receive objects are excluded from demotion. No GDS-to-RAM
 promotion or restart persistence is added.
 
 Remove ``graid_producer_parity`` from existing hierarchy JSON before upgrading.
-LMCache rejects the removed field at startup. The independent GDS manager
-setting ``"foreground_write_policy":"producer_only"`` applies to GPU-resident
-foreground writes.
+LMCache rejects the removed field at startup. For Graid GPU-resident
+foreground writes, set
+``"backend_config":{"foreground_write_policy":"producer_only"}`` on the GDS
+manager. Add ``"write_windows_per_rank"`` inside the same object to override
+the default of 32.
 
 Placement, affinity, and reads
 ------------------------------

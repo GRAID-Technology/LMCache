@@ -684,8 +684,14 @@ verify the installation.
    * - ``--gds-l1-backend``
      - ``auto``
      - GDS implementation: ``auto``, ``cufile``, ``hipfile``, ``mufile``,
-       ``ugds``, or ``phx``. ``auto`` selects cuFile on CUDA, hipFile on
+       ``ugds``, ``phx``, or ``graid``. ``auto`` selects cuFile on CUDA, hipFile on
        ROCm, and muFile on MUSA.
+   * - ``--gds-l1-backend-config JSON``
+     - Not set
+     - JSON object for an explicitly selected backend. For Graid, set
+       ``{"foreground_write_policy":"producer_only","write_windows_per_rank":32}``
+       to enable producer-only GPU writes. The window count ranges from 1
+       to 32 and defaults to 32. Producer-only writes require ``O_DIRECT``.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on

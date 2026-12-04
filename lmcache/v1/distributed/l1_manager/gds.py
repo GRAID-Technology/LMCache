@@ -50,11 +50,9 @@ class GdsL1Manager(BaseL1Manager):
         # the context fails, since the factory never sees this instance.
         try:
             initialize_l1_gds_context(self.l1_manager_id, config.gds_l1_config)
-            if config.gds_l1_config.foreground_write_policy == "producer_only":
-                backend = get_l1_gds_context(self.l1_manager_id).backend
-                ranges = backend.allocation_ranges
-                if ranges is None:
-                    raise RuntimeError("GDS producer-only placement is unavailable")
+            backend = get_l1_gds_context(self.l1_manager_id).backend
+            ranges = backend.allocation_ranges
+            if ranges is not None:
                 memory_manager.configure_allocation_ranges(
                     ranges, backend.foreground_transfer_alignment
                 )

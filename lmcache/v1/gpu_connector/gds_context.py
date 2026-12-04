@@ -289,16 +289,9 @@ class GDSContext:
         else:
             self._backend.validate_environment()
         try:
-            if config.foreground_write_policy == "producer_only":
-                self._write_windows_per_rank = config.write_windows_per_rank
-                self._backend.configure_foreground_write_policy(
-                    "producer_only",
-                    write_windows_per_rank=config.write_windows_per_rank,
-                )
-            else:
-                self._backend.configure_foreground_write_policy(
-                    config.foreground_write_policy
-                )
+            self._backend.configure(
+                config.backend_config or {}, use_direct_io=config.use_direct_io
+            )
             self._slab_handle = self._backend.open_slab(
                 config.file_location, self._slab_size, config.use_direct_io
             )
@@ -309,6 +302,8 @@ class GDSContext:
                 logger.warning("GDS driver cleanup failed: %s", cleanup_error)
             raise
         self._slab_path = self._slab_handle.path
+        if self._backend.uses_windowed_transfers is True:
+            self._write_windows_per_rank = self._backend.concurrent_write_windows
         if self._write_windows_per_rank > 1:
             self._write_executor = ThreadPoolExecutor(
                 max_workers=_MAX_PRODUCER_DEVICES * self._write_windows_per_rank,
