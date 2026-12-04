@@ -395,9 +395,6 @@ class GdsL1Config:
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
 
-    migration_write_mode: str = "off"
-    """Backend mode for demotion staging, derived from the hierarchy settings."""
-
     foreground_write_policy: Literal["default", "producer_only"] = "default"
     """Require producer parity for GPU-originated Graid stores when opted in."""
 
@@ -800,9 +797,9 @@ class LocalHierarchyConfig:
     gds_tag: str
     p2p_receive_reserve_gb: float
     demotion: bool = False
-    graid_producer_parity: str = "off"
     demotion_cuda_device: int = 0
-    demotion_write_path: Literal["gpu_staged", "host_direct"] = "gpu_staged"
+    demotion_write_path: Literal["gpu_staged", "host_direct"] | None = None
+    """Optional path, resolved from the GDS backend by StorageManagerConfig."""
 
     def __post_init__(self) -> None:
         if (
@@ -823,20 +820,16 @@ class LocalHierarchyConfig:
             raise ValueError("Peer receive reserve must be a finite nonnegative number")
         if not isinstance(self.demotion, bool):
             raise ValueError("Hierarchy demotion must be a boolean")
-        if self.graid_producer_parity not in ("off", "raid5", "raid6"):
-            raise ValueError("graid_producer_parity must be off, raid5, or raid6")
         if type(self.demotion_cuda_device) is not int or self.demotion_cuda_device < 0:
             raise ValueError("demotion_cuda_device must be a nonnegative CUDA index")
-        if not self.demotion and self.graid_producer_parity != "off":
-            raise ValueError("graid_producer_parity requires demotion")
         if not self.demotion and self.demotion_cuda_device != 0:
             raise ValueError("demotion_cuda_device requires demotion")
-        if self.demotion_write_path not in ("gpu_staged", "host_direct"):
+        if self.demotion_write_path not in (None, "gpu_staged", "host_direct"):
             raise ValueError("demotion_write_path must be gpu_staged or host_direct")
         if self.demotion_write_path == "host_direct":
             if not self.demotion:
                 raise ValueError("host_direct requires demotion")
-            if self.demotion_cuda_device != 0 or self.graid_producer_parity != "off":
+            if self.demotion_cuda_device != 0:
                 raise ValueError("host_direct cannot use GPU-staged demotion settings")
 
     @classmethod
@@ -855,12 +848,17 @@ class LocalHierarchyConfig:
         required = {"ram_tag", "gds_tag", "p2p_receive_reserve_gb"}
         optional = {
             "demotion",
-            "graid_producer_parity",
             "demotion_cuda_device",
             "demotion_write_path",
         }
         if not isinstance(values, dict):
             raise ValueError("--local-hierarchy requires a JSON object")
+        if "graid_producer_parity" in values:
+            raise ValueError(
+                "graid_producer_parity was removed. Omit the field. "
+                "Graid uses host_direct demotion automatically. "
+                "Omit demotion_cuda_device for Graid."
+            )
         if not required <= values.keys() or values.keys() - required - optional:
             raise ValueError("--local-hierarchy has missing or unknown fields")
         return cls(
@@ -868,9 +866,8 @@ class LocalHierarchyConfig:
             gds_tag=values["gds_tag"],
             p2p_receive_reserve_gb=values["p2p_receive_reserve_gb"],
             demotion=values.get("demotion", False),
-            graid_producer_parity=values.get("graid_producer_parity", "off"),
             demotion_cuda_device=values.get("demotion_cuda_device", 0),
-            demotion_write_path=values.get("demotion_write_path", "gpu_staged"),
+            demotion_write_path=values.get("demotion_write_path"),
         )
 
 
@@ -955,15 +952,17 @@ class StorageManagerConfig:
             if not 0 <= reserve_gb < get_configured_capacity_bytes(ram) / 1024**3:
                 raise ValueError("Peer receive reserve must fit within the RAM pool")
             ram.peer_receive_reserve_bytes = int(reserve_gb * 1024**3)
-            if hierarchy.graid_producer_parity != "off" and (
-                gds.gds_l1_config is None or gds.gds_l1_config.backend != "graid"
-            ):
-                raise ValueError("graid_producer_parity requires the graid GDS backend")
-            if hierarchy.demotion_write_path == "host_direct" and (
-                gds.gds_l1_config is None or gds.gds_l1_config.backend != "graid"
-            ):
+            assert gds.gds_l1_config is not None
+            is_graid = gds.gds_l1_config.backend == "graid"
+            if hierarchy.demotion_write_path == "host_direct" and not is_graid:
                 raise ValueError("host_direct demotion requires the graid GDS backend")
             if hierarchy.demotion:
+                if is_graid and hierarchy.demotion_write_path == "gpu_staged":
+                    raise ValueError(
+                        "Graid demotion requires host_direct. Omit demotion_write_path."
+                    )
+                if is_graid and hierarchy.demotion_cuda_device != 0:
+                    raise ValueError("Omit demotion_cuda_device for Graid demotion.")
                 eviction = ram.eviction
                 if eviction is None:
                     raise ValueError("Demotion requires RAM eviction settings")
@@ -973,6 +972,11 @@ class StorageManagerConfig:
                 ):
                     raise ValueError(
                         "Demotion requires RAM eviction and a positive eviction ratio"
+                    )
+                if hierarchy.demotion_write_path is None:
+                    self.local_hierarchy = replace(
+                        hierarchy,
+                        demotion_write_path="host_direct" if is_graid else "gpu_staged",
                     )
         validate_storage_manager_config(self)
         if self.prefetch_policy == "retain":
@@ -1118,8 +1122,9 @@ def add_storage_manager_args(
         "--local-hierarchy",
         metavar="JSON",
         help=(
-            "RAM/GDS tags, p2p_receive_reserve_gb and optional demotion settings "
-            "(demotion_write_path, graid_producer_parity, and demotion_cuda_device)"
+            "RAM/GDS tags, p2p_receive_reserve_gb and optional demotion settings. "
+            "Graid demotion always uses host_direct. Other GDS backends use gpu_staged "
+            "and may specify demotion_cuda_device."
         ),
     )
     # L1 Memory Manager Config

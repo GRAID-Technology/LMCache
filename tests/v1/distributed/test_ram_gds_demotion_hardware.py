@@ -6,17 +6,13 @@ Set LMCACHE_GRAID_TEST_DIRECTORY to an existing Graid XFS directory, such as
 directory under that mount; explicitly requested Graid runs fail on missing
 prerequisites rather than silently skipping native qualification.
 
-Set LMCACHE_GRAID_TEST_PRODUCER_PARITY=raid5 (or raid6) as well to qualify
-MP startup with demotion on cuda:1 and restore on cuda:0. Both visible GPUs
-must be H100s, with cuda:0 assigned to Graid. The fresh and initialized slab
-cases allow native traces to distinguish unwritten-extent fallback from actual
-producer parity selection; successful readback alone does not prove offload.
+Set LMCACHE_GRAID_TEST_TP to the number of visible CUDA devices to also
+qualify producer-only foreground writes and host-direct demotion.
 """
 
 # Standard
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier
 from typing import cast
 import ctypes
@@ -54,8 +50,6 @@ from lmcache.v1.gpu_connector.gds_context import (
     register_gds_gpu_buffer,
     release_gds_staging_buffer,
 )
-from lmcache.v1.gpu_connector.migration import GDSMigrationCopyProvider
-from lmcache.v1.memory_management import GDSMemoryObject
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.platform import torch_dev, torch_device_type
 
@@ -179,24 +173,6 @@ def _storage_config(
     )
 
 
-def _storage_manager(ram_bytes: int, gds_config: GdsL1Config) -> StorageManager:
-    """Start the baseline CUDA/GDS hierarchy with a bounded RAM pressure pool.
-
-    Args:
-        ram_bytes: Physical RAM pool size.
-        gds_config: Opted-in native backend and owned slab location.
-    Returns:
-        Active manager owning its automatically started demotion provider.
-    """
-    config = _storage_config(ram_bytes, gds_config)
-    provider = GDSMigrationCopyProvider(torch.device("cuda", 0))
-    try:
-        return StorageManager(config, migration_copy_provider=provider)
-    except Exception:
-        provider.close()
-        raise
-
-
 def _await_demotion(
     storage: StorageManager, prior_successes: int = 0
 ) -> dict[str, object]:
@@ -261,7 +237,6 @@ def _assert_gpu_readback(
     key: ObjectKey,
     layout: MemoryLayoutDesc,
     expected: int | torch.Tensor,
-    expected_slab_offset: int | None = None,
     device_index: int = 0,
 ) -> None:
     """Restore a GDS-owned object into the selected CUDA rank's workspace.
@@ -271,7 +246,6 @@ def _assert_gpu_readback(
         key: Key already published in GDS.
         layout: One contiguous uint8 tensor describing the object.
         expected: Exact byte value or CPU tensor used for the original store.
-        expected_slab_offset: If set, require this logical file offset in bytes.
         device_index: Visible CUDA ordinal to restore into.
     """
     gds = storage.get_l1_manager_by_tags(
@@ -302,9 +276,6 @@ def _assert_gpu_readback(
             read_deadline=result.read_deadline,
         ) as objects:
             assert objects is not None
-            if expected_slab_offset is not None:
-                assert isinstance(objects[0], GDSMemoryObject)
-                assert objects[0].slab_offset == expected_slab_offset
             completion = gpu_ops.lmcache_memcpy_async_h2d(objects[0], buffer)
             torch_dev.synchronize()
             if completion is not None:
@@ -327,7 +298,7 @@ def _assert_gpu_readback(
 def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches(
     gds_config: GdsL1Config,
 ) -> None:
-    """RAM pressure moves an aligned object across the 16 MiB staging boundary.
+    """RAM pressure moves a 24 MiB object through the backend's demotion path.
 
     Args:
         gds_config: Opted-in native backend and private slab location.
@@ -339,8 +310,9 @@ def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches(
     )
     key = _key(1)
     value = 0x5A
-    storage = _storage_manager(_RAM_BYTES, gds_config)
+    context = MPCacheServerContext(_storage_config(_RAM_BYTES, gds_config))
     try:
+        storage = context.storage_manager
         ram = storage.get_l1_manager_by_tags(
             MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
         )
@@ -365,24 +337,27 @@ def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches(
             flush=True,
         )
     finally:
-        storage.close()
+        context.close()
 
 
 def test_unaligned_demotion_failure_keeps_ram_and_hides_gds_destination(
     gds_config: GdsL1Config,
 ) -> None:
-    """The real provider rejects an unsupported logical size without publishing.
+    """CUDA-staged demotion rejects an unsupported logical size.
 
     Args:
         gds_config: Opted-in native backend and private slab location.
     """
+    if gds_config.backend == "graid":
+        pytest.skip("Graid host-direct demotion supports unaligned logical sizes")
     layout = MemoryLayoutDesc(
         shapes=[torch.Size([1])],
         dtypes=[torch.uint8],
     )
     key = _key(2)
-    storage = _storage_manager(4096, gds_config)
+    context = MPCacheServerContext(_storage_config(4096, gds_config))
     try:
+        storage = context.storage_manager
         ram = storage.get_l1_manager_by_tags(
             MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
         )
@@ -414,150 +389,7 @@ def test_unaligned_demotion_failure_keeps_ram_and_hides_gds_destination(
         assert int(raw_tensor[0]) == 0x6B
         ram.finish_read([key])
     finally:
-        storage.close()
-
-
-@pytest.mark.skipif(
-    not os.environ.get("LMCACHE_GRAID_TEST_PRODUCER_PARITY"),
-    reason="requires explicit LMCACHE_GRAID_TEST_PRODUCER_PARITY opt-in",
-)
-@pytest.mark.parametrize(
-    ("slab_state", "object_size"),
-    [
-        pytest.param("fresh", 24 << 20, id="fresh-24mib"),
-        pytest.param("initialized", 24 << 20, id="initialized-24mib"),
-        pytest.param("initialized", 120 << 10, id="initialized-120kib"),
-        pytest.param("initialized", 2 << 20, id="initialized-2mib"),
-    ],
-)
-def test_mp_producer_parity_pressure_demotes_and_restores_on_graid_h100(
-    slab_state: str,
-    object_size: int,
-) -> None:
-    """The live MP hierarchy demotes patterned RAM data from the peer H100.
-
-    Args:
-        slab_state: Fresh unwritten slab or a slab initialized before migration.
-        object_size: Aligned payload bytes for the pressure fixture.
-
-    Raises:
-        AssertionError: Explicit hardware prerequisites or migration fail.
-        ValueError: The requested parity mode or slab directory is invalid.
-
-    Note:
-        Trace actual route selection independently. The initialized case writes
-        the entire private slab before any cache store, so FIEMAP unwritten
-        extents cannot make every parity request fall back silently.
-    """
-    mode = os.environ["LMCACHE_GRAID_TEST_PRODUCER_PARITY"]
-    if mode not in ("raid5", "raid6"):
-        raise ValueError("LMCACHE_GRAID_TEST_PRODUCER_PARITY must be raid5 or raid6")
-    directory = os.environ.get("LMCACHE_GRAID_TEST_DIRECTORY", "")
-    if not directory:
-        raise ValueError("producer parity requires LMCACHE_GRAID_TEST_DIRECTORY")
-    hierarchy = LocalHierarchyConfig(
-        "ram",
-        "gds",
-        p2p_receive_reserve_gb=0,
-        demotion=True,
-        graid_producer_parity=mode,
-        demotion_cuda_device=1,
-    )
-    assert torch_device_type == "cuda" and torch_dev.is_available()
-    assert torch_dev.device_count() >= 2, "producer parity requires two visible H100s"
-    for index in (0, 1):
-        properties = torch_dev.get_device_properties(index)
-        assert "H100" in properties.name, properties
-        print(f"cuda:{index}: {properties}; UUID={properties.uuid}", flush=True)
-
-    layout = MemoryLayoutDesc(
-        shapes=[torch.Size([object_size])],
-        dtypes=[torch.uint8],
-    )
-    # A byte ramp changes at both staging boundaries and across RAID stripes.
-    expected = (
-        torch.arange(object_size, dtype=torch.int64).remainder_(251).to(torch.uint8)
-    )
-    key = _key(3)
-    with tempfile.TemporaryDirectory(
-        dir=directory, prefix=f"lmcache_mp_{mode}_{slab_state}_"
-    ) as private_directory:
-        config = _storage_config(
-            min(_RAM_BYTES, 2 * object_size - 4096),
-            GdsL1Config(
-                file_location=private_directory,
-                size_in_bytes=_GDS_SLAB_BYTES,
-                backend="graid",
-            ),
-            hierarchy,
-        )
-        with torch_dev.device(0):
-            context = MPCacheServerContext(config)
-            prefix_key = _key(4)
-            prefix_reserved = False
-            try:
-                storage = context.storage_manager
-                if slab_state == "initialized":
-                    slabs = list(Path(private_directory).iterdir())
-                    assert len(slabs) == 1, slabs
-                    with slabs[0].open("r+b", buffering=0) as slab:
-                        zeroes = bytes(1 << 20)
-                        for _ in range(_GDS_SLAB_BYTES // len(zeroes)):
-                            assert slab.write(zeroes) == len(zeroes)
-                        os.fsync(slab.fileno())
-                ram = storage.get_l1_manager_by_tags(
-                    MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-                )
-                gds = storage.get_l1_manager_by_tags(
-                    MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
-                )
-                if mode == "raid5" and object_size == 2 << 20:
-                    # Force a 4 KiB lead before the first complete RAID5 stripe.
-                    prefix_layout = MemoryLayoutDesc(
-                        shapes=[torch.Size([4096])], dtypes=[torch.uint8]
-                    )
-                    error, prefix = gds.reserve_write(
-                        [prefix_key], [False], prefix_layout
-                    )[prefix_key]
-                    assert error.name == "SUCCESS"
-                    prefix_reserved = True
-                    assert isinstance(prefix, GDSMemoryObject)
-                    assert prefix.slab_offset == 0
-                print(
-                    f"MP migration start: mode={mode}, slab={slab_state}, "
-                    f"directory={private_directory}, bytes={object_size}, "
-                    "demotion=cuda:1, restore=cuda:0",
-                    flush=True,
-                )
-                started = time.monotonic()
-                _store_pattern(storage, key, layout, expected)
-                status = _await_demotion(storage)
-                elapsed = time.monotonic() - started
-                assert status["successes"] == 1
-                assert status["retired_ram_bytes_total"] == object_size
-                assert status["failures"] == 0
-                assert not status["quarantined"]
-                provider_status = cast(dict[str, object], status["copy_provider"])
-                assert provider_status["device"] == "cuda:1"
-                assert provider_status["staging_capacity_bytes"] == (
-                    (16 if mode == "raid5" else 14) << 20
-                )
-                assert provider_status["validated_bytes"] == object_size
-                assert ram.contains_keys([key]) == set()
-                assert ram.get_memory_usage()[0] == 0
-                assert gds.contains_keys([key]) == {key}
-                _assert_gpu_readback(
-                    storage, key, layout, expected, 4096 if prefix_reserved else 0
-                )
-                print(
-                    f"MP migration complete: mode={mode}, slab={slab_state}, "
-                    f"elapsed={elapsed:.3f}s, status={status}",
-                    flush=True,
-                )
-            finally:
-                if prefix_reserved:
-                    gds.finish_write_and_delete([prefix_key])
-                context.close()
+        context.close()
 
 
 @pytest.fixture
@@ -668,17 +500,7 @@ def test_host_direct_demotes_under_pressure_and_restores_natively(
         shapes=[torch.Size([(24 << 20) + 17])],
         dtypes=[torch.uint8],
     )
-    config = _storage_config(
-        _RAM_BYTES,
-        slab,
-        LocalHierarchyConfig(
-            "ram",
-            "gds",
-            0,
-            demotion=True,
-            demotion_write_path="host_direct",
-        ),
-    )
+    config = _storage_config(_RAM_BYTES, slab)
     context = MPCacheServerContext(config)
     try:
         storage = context.storage_manager

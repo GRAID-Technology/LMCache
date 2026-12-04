@@ -19,13 +19,15 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.multiprocess import engine_context
 
 
-def _config(demotion: bool) -> StorageManagerConfig:
+def _config(demotion: bool, backend: str = "auto") -> StorageManagerConfig:
     """Build validated hierarchy metadata without constructing physical managers."""
     ram = L1ManagerConfig(L1MemoryManagerConfig(8192, False, shm_name=""), tag="ram")
     gds = L1ManagerConfig(
         L1MemoryManagerConfig(0, False),
         tag="gds",
-        gds_l1_config=GdsL1Config(file_location="/tmp/not-opened", size_in_bytes=8192),
+        gds_l1_config=GdsL1Config(
+            file_location="/tmp/not-opened", size_in_bytes=8192, backend=backend
+        ),
     )
     return StorageManagerConfig(
         ram,
@@ -37,19 +39,28 @@ def _config(demotion: bool) -> StorageManagerConfig:
     )
 
 
+@pytest.mark.parametrize("backend", ["graid", "ugds", "auto"])
 def test_demotion_startup_creates_and_injects_provider(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
+    """Use the Graid host provider and stage ordinary GDS writes on CUDA."""
     provider, storage = MagicMock(), MagicMock()
-    factory = MagicMock(return_value=provider)
+    gpu_factory = MagicMock(return_value=provider)
+    host_factory = MagicMock(return_value=provider)
     storage_constructor = MagicMock(return_value=storage)
-    monkeypatch.setattr(engine_context, "create_migration_copy_provider", factory)
+    monkeypatch.setattr(engine_context, "create_migration_copy_provider", gpu_factory)
+    monkeypatch.setattr(engine_context, "HostGDSMigrationCopyProvider", host_factory)
     monkeypatch.setattr(engine_context, "StorageManager", storage_constructor)
     monkeypatch.setattr(engine_context, "SessionManager", MagicMock())
-    config = _config(True)
+    config = _config(True, backend)
     context = engine_context.MPCacheServerContext(config)
     try:
-        factory.assert_called_once_with(0)
+        if backend == "graid":
+            host_factory.assert_called_once_with()
+            gpu_factory.assert_not_called()
+        else:
+            gpu_factory.assert_called_once_with(0)
+            host_factory.assert_not_called()
         storage_constructor.assert_called_once_with(
             config, migration_copy_provider=provider
         )

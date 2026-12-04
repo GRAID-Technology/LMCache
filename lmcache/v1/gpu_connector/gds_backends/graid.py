@@ -42,10 +42,6 @@ _FIEMAP_HEADER = struct.Struct("=QQIIII")
 _FIEMAP_EXTENT = struct.Struct("=5Q4I")
 _FIEMAP_LAST = 1
 _FIEMAP_UNWRITTEN = 0x800
-_PARITY_MODES = {
-    "raid5": ("graid_gds_write_parity_async", 32, 16 << 20),
-    "raid6": ("graid_gds_write_pq_async", 128, 14 << 20),
-}
 
 
 @dataclass(frozen=True)
@@ -53,7 +49,7 @@ class _ParitySidecar:
     submit: Callable[..., int]
     offset: int
     capacity: int
-    generation: int | None = None
+    generation: int
 
 
 class _NativeGeometry(ctypes.Structure):
@@ -111,22 +107,6 @@ def _stripe_ranges(fd: int, size: int, stripe: int) -> tuple[tuple[int, int], ..
     if not ranges:
         raise ValueError("Graid slab has no complete stripes in eligible XFS extents")
     return tuple(ranges)
-
-
-class _ProducerParitySubmission(Submission):
-    __slots__ = ()
-
-    @property
-    def bytes_done(self) -> int:
-        """Return completed bytes, or raise if the descriptor may still own DMA."""
-        result = super().bytes_done
-        if result < 0:
-            # ABI 1 returns a negative errno for both I/O and descriptor drain
-            # failures. Only a successful result proves that the lease drained.
-            raise GDSUncertainCompletionError(
-                f"Graid producer parity completion {result} cannot prove lease drain"
-            )
-        return result
 
 
 class _StrictProducerParitySubmission(Submission):
@@ -205,8 +185,6 @@ class Backend(GDSBackend):
         self._lib: ctypes.CDLL | None = None
         # Retain tensor views until the native allocation can be released.
         self._staging_allocations: dict[int, torch.Tensor] = {}
-        self._parity_mode = "off"
-        self._parity_submit: Callable[..., int] | None = None
         self._parity_sidecars: dict[int, _ParitySidecar] = {}
         self._producer_only = False
         self._parallel_producer_writes = False
@@ -283,7 +261,7 @@ class Backend(GDSBackend):
             "release staging buffer",
         )
         del self._staging_allocations[base]
-        for window_base in self._foreground_allocations.pop(base, (base,)):
+        for window_base in self._foreground_allocations.pop(base, ()):
             self._parity_sidecars.pop(window_base, None)
 
     @property
@@ -380,74 +358,6 @@ class Backend(GDSBackend):
             window.data_ptr() for window in windows
         )
         return allocation, windows
-
-    def configure_migration_write_mode(self, mode: str) -> None:
-        """Select and validate the native ABI for the demotion-only write mode.
-
-        Args:
-            mode: ``raid5`` for P, ``raid6`` for P/Q, or ``off``.
-        Raises:
-            RuntimeError: The selected optional ABI or capability is missing.
-        """
-        if mode == "off":
-            self._parity_mode = mode
-            self._parity_submit = None
-            return
-        if mode not in _PARITY_MODES:
-            raise ValueError(f"Unsupported Graid migration write mode {mode}")
-        symbol, capability, _ = _PARITY_MODES[mode]
-        library = self.library()
-        submit = getattr(library, symbol, None)
-        required = _PEER_WRITE | capability
-        if submit is None or library.graid_gds_capabilities() & required != required:
-            raise RuntimeError(
-                f"Graid {mode} producer parity ABI or capability missing"
-            )
-        submit.argtypes = [
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_int64,
-            ctypes.c_int64,
-            ctypes.c_size_t,
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_int64),
-            ctypes.c_void_p,
-        ]
-        submit.restype = ctypes.c_int
-        self._parity_mode = mode
-        self._parity_submit = submit
-        logger.info("Graid MP demotion requested producer parity mode %s", mode)
-
-    def allocate_migration_staging_buffer(
-        self, nbytes: int, device: torch.device
-    ) -> torch.Tensor:
-        """Return the writable data view of a demotion-only GPU window.
-
-        Args:
-            nbytes: Maximum logical data capacity.
-            device: CUDA device that owns the window.
-        Returns:
-            A byte tensor sized for the selected mode's data. An optional
-            sidecar is retained by the adapter in the same prepared window.
-        Raises:
-            OSError: Native allocation failed.
-        """
-        submit = self._parity_submit
-        if submit is None:
-            return self.allocate_staging_buffer(nbytes, device)
-        _, _, max_data = _PARITY_MODES[self._parity_mode]
-        data_bytes = min(nbytes, max_data) // _PAGE * _PAGE
-        parity_bytes = (
-            ((data_bytes // _PAGE + 1) // 2) * _PAGE
-            if self._parity_mode == "raid5"
-            else data_bytes
-        )
-        buffer = self._allocate_window(data_bytes, device, parity_bytes)
-        self._parity_sidecars[buffer.data_ptr()] = _ParitySidecar(
-            submit, data_bytes, parity_bytes
-        )
-        return buffer
 
     def open_slab(self, location: str, size: int, direct_io: bool) -> "AsyncHandle":
         """Validate opened directory/slab descriptors before truncating the slab.
@@ -750,15 +660,11 @@ class AsyncHandle(GDSHandle):
             else self._lib.graid_gds_write_async
         )
         parity_args: tuple[int, ...] = ()
-        strict = False
-        if operation == "write" and (sidecar := self._parity_sidecars.get(buf_base)):
-            submission_type = _ProducerParitySubmission
+        sidecar = self._parity_sidecars.get(buf_base) if operation == "write" else None
+        if sidecar is not None:
+            submission_type = _StrictProducerParitySubmission
             submit = sidecar.submit
-            parity_args = (sidecar.offset, sidecar.capacity)
-            if sidecar.generation is not None:
-                parity_args += (sidecar.generation,)
-                submission_type = _StrictProducerParitySubmission
-                strict = True
+            parity_args = (sidecar.offset, sidecar.capacity, sidecar.generation)
             logger.debug("Graid producer parity requested for %d bytes", size)
         sub = submission_type(size, file_offset, buf_offset)
         result = submit(
@@ -771,7 +677,7 @@ class AsyncHandle(GDSHandle):
             ctypes.byref(sub.result),
             ctypes.c_void_p(raw_stream),
         )
-        if strict and result == -errno.EIO:
+        if sidecar is not None and result == -errno.EIO:
             raise GDSUncertainCompletionError("Graid failed to prove CUDA work drained")
         _check(result, f"graid {operation}")
         return sub

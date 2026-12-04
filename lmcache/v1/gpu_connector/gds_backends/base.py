@@ -149,17 +149,6 @@ class GDSBackend(ABC):
         buffer = self.allocate_foreground_staging_buffer(nbytes, device)
         return buffer, (buffer,)
 
-    def configure_migration_write_mode(self, mode: str) -> None:
-        """Validate a backend-specific mode before opening the slab.
-
-        Args:
-            mode: Backend-specific mode for writes from demotion staging.
-        Raises:
-            ValueError: The backend does not support the requested mode.
-        """
-        if mode != "off":
-            raise ValueError(f"{self.name} does not support migration mode {mode}")
-
     def allocate_migration_staging_buffer(
         self, nbytes: int, device: torch.device
     ) -> torch.Tensor:

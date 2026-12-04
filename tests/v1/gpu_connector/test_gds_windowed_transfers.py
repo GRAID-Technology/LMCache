@@ -60,7 +60,6 @@ def windowed(
             size_in_bytes=64 << 20,
             file_location="fake",
             use_direct_io=True,
-            migration_write_mode="off",
             foreground_write_policy="producer_only",
             write_windows_per_rank=getattr(request, "param", 1),
         )

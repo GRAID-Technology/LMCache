@@ -289,7 +289,6 @@ class GDSContext:
         else:
             self._backend.validate_environment()
         try:
-            self._backend.configure_migration_write_mode(config.migration_write_mode)
             if config.foreground_write_policy == "producer_only":
                 self._write_windows_per_rank = config.write_windows_per_rank
                 self._backend.configure_foreground_write_policy(

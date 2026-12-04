@@ -223,103 +223,19 @@ def test_staging_oversized_window_rejected_before_cuda_allocation(native: Mock) 
     native.graid_gds_allocate_buffer.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("mode", "symbol", "capability", "data_mib", "sidecar_mib"),
-    [("raid5", "parity", 32, 16, 8), ("raid6", "pq", 128, 14, 14)],
-)
-def test_producer_write_uses_only_its_demotion_window(
-    native: Mock,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    symbol: str,
-    capability: int,
-    data_mib: int,
-    sidecar_mib: int,
+def test_standard_write_accepts_base_abi_without_optional_parity(
+    native: Mock, tmp_path: Path
 ) -> None:
-    """Pass exact data and sidecar offsets, retaining normal I/O elsewhere."""
-    data, sidecar = data_mib << 20, sidecar_mib << 20
-    memory = torch.empty(data + sidecar + 4096, dtype=torch.uint8)
-    start = (-memory.data_ptr()) % 4096
-    base = memory.data_ptr() + start
-    cupy = Mock()
-    cupy.ndarray.side_effect = lambda length, **kwargs: memory[start : start + length]
-    cupy.cuda.Device.return_value = nullcontext()
-    monkeypatch.setitem(sys.modules, "cupy", cupy)
-    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    native.graid_gds_capabilities.return_value = 3 | 16 | capability
-
-    def allocate(usable: int, out: object) -> int:
-        assert usable == data + sidecar
-        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = base
-        return 0
-
-    def complete(
-        fd: int,
-        buf: ctypes.c_void_p,
-        size: int,
-        file_offset: int,
-        buffer_offset: int,
-        parity_offset: int,
-        parity_capacity: int,
-        result: object,
-        stream: ctypes.c_void_p,
-    ) -> int:
-        assert ((buf.value, size, file_offset, buffer_offset), stream.value) == (
-            (base, 4096, 4096, 4096),
-            123,
-        )
-        assert (parity_offset, parity_capacity) == (data, sidecar)
-        ctypes.cast(result, ctypes.POINTER(ctypes.c_int64))[0] = size
-        return 0
-
-    native.graid_gds_allocate_buffer.side_effect = allocate
-    native.graid_gds_release_buffer.return_value = 0
-    offload = getattr(native, f"graid_gds_write_{symbol}_async")
-    offload.side_effect = complete
+    """Ordinary writes require only the base native Graid ABI."""
+    del native.graid_gds_write_parity_async
+    del native.graid_gds_write_pq_async
     backend = Backend()
-    backend.configure_migration_write_mode(mode)
-    with backend.open_slab(str(tmp_path), 8192, True) as slab:
-        buffer = backend.allocate_migration_staging_buffer(
-            16 << 20, torch.device("cuda", 1)
-        )
-        try:
-            assert buffer.nbytes == data
-            assert slab.write_async(base, 4096, 4096, 4096, 123).bytes_done == 4096
-            slab.read_async(base, 4096, 0, 0, 123)
-            slab.write_async(base + data + sidecar, 4096, 0, 0, 123)
-            offload.assert_called_once()
-            native.graid_gds_read_async.assert_called_once()
-            native.graid_gds_write_async.assert_called_once()
-            failed = slab.write_async(base, 4096, 4096, 4096, 123)
-            failed.result.value = -errno.EIO
-            with pytest.raises(GDSUncertainCompletionError, match="drain"):
-                _ = failed.bytes_done
-            offload.side_effect = None
-            offload.return_value = -errno.EIO
-            with pytest.raises(OSError, match="write"):
-                slab.write_async(base, 4096, 4096, 4096, 123)
-            native.graid_gds_write_async.assert_called_once()
-        finally:
-            backend.release_staging_buffer(buffer)
-    backend.close_driver()
-
-
-@pytest.mark.parametrize("missing_symbol", [False, True])
-def test_optional_symbol_and_capability_are_required_only_on_opt_in(
-    native: Mock, tmp_path: Path, missing_symbol: bool
-) -> None:
-    """Use old ABI-1 libraries by default and reject an unavailable parity mode."""
-    if missing_symbol:
-        del native.graid_gds_write_parity_async
-        native.graid_gds_capabilities.return_value = 3 | 16 | 32
-    backend = Backend()
-    backend.configure_migration_write_mode("off")
-    with backend.open_slab(str(tmp_path), 4096, True) as slab:
-        slab.write_async(4096, 4096, 0, 0, 123)
-    with pytest.raises(RuntimeError, match="producer parity"):
-        backend.configure_migration_write_mode("raid5")
-    backend.close_driver()
+    try:
+        with backend.open_slab(str(tmp_path), 4096, True) as slab:
+            slab.write_async(4096, 4096, 0, 0, 123)
+        native.graid_gds_write_async.assert_called_once()
+    finally:
+        backend.close_driver()
 
 
 @pytest.mark.parametrize(
@@ -418,14 +334,24 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
         try:
             assert len(windows) == 2 and all(w.nbytes == capacity for w in windows)
             native.graid_gds_allocate_buffer.assert_called_once()
-            for window in windows:
+            submissions = [
                 handle.write_async(window.data_ptr(), capacity, 0, 0, 123)
+                for window in windows
+            ]
             pbytes = (capacity // stripe) * parity_columns * 4096
             calls = native.graid_gds_write_producer_async.call_args_list
-            assert [call.args[5:7] for call in calls] == [
-                (2 * capacity, pbytes),
-                (2 * capacity + pbytes, pbytes),
+            assert [call.args[5:8] for call in calls] == [
+                (2 * capacity, pbytes, 42),
+                (2 * capacity + pbytes, pbytes, 42),
             ]
+            submissions[0].result.value = -errno.EIO
+            assert submissions[0].bytes_done == -errno.EIO
+            submissions[1].result.value = -(1 << 63)
+            with pytest.raises(
+                GDSUncertainCompletionError, match="lease did not drain"
+            ):
+                _ = submissions[1].bytes_done
+            native.graid_gds_write_async.assert_not_called()
         finally:
             backend.release_staging_buffer(allocation)
     finally:

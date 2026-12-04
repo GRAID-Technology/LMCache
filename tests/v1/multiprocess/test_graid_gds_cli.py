@@ -27,45 +27,15 @@ def test_server_help_lists_graid_backend() -> None:
     choices = re.findall(r"--gds-l1-backend\s+\{([^}]+)\}", result.stdout)
     assert choices, result.stdout
     assert any("graid" in choice.split(",") for choice in choices)
+    assert "graid_producer_parity" not in result.stdout
 
 
-def test_graid_producer_parity_hierarchy_options() -> None:
-    """Parse the planned profile and second visible CUDA device through the CLI."""
-    config = parse_args(
-        [
-            "--eviction-policy",
-            "LRU",
-            "--l1-manager",
-            '{"type":"DRAM","tag":"ram","size_gb":1}',
-            "--l1-manager",
-            '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
-            '"backend":"graid"}',
-            "--local-hierarchy",
-            '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
-            '"demotion":true,"graid_producer_parity":"raid6",'
-            '"demotion_cuda_device":1}',
-        ]
-    )
-    assert config.local_hierarchy is not None
-    assert config.local_hierarchy.graid_producer_parity == "raid6"
-    assert config.local_hierarchy.demotion_cuda_device == 1
-
-
-@pytest.mark.parametrize(
-    ("demotion", "backend", "mode", "device", "message"),
-    [
-        ("false", "graid", "raid5", "0", "requires demotion"),
-        ("true", "ugds", "raid5", "0", "requires.*graid"),
-        ("true", "graid", "raid10", "0", "graid_producer_parity"),
-        ("true", "graid", "off", "true", "demotion_cuda_device"),
-        ("true", "graid", "off", "-1", "demotion_cuda_device"),
-    ],
-)
-def test_misconfigured_producer_parity_hierarchy_is_rejected(
-    demotion: str, backend: str, mode: str, device: str, message: str
-) -> None:
-    """Report which prerequisite failed without trying to open the slab."""
-    with pytest.raises(ValueError, match=message):
+@pytest.mark.parametrize("mode", ["off", "raid5", "raid6"])
+def test_removed_demotion_parity_option_is_rejected(mode: str) -> None:
+    """Reject stale JSON and describe how to migrate it before opening the slab."""
+    with pytest.raises(
+        ValueError, match="graid_producer_parity was removed.*host_direct"
+    ):
         parse_args(
             [
                 "--eviction-policy",
@@ -74,11 +44,30 @@ def test_misconfigured_producer_parity_hierarchy_is_rejected(
                 '{"type":"DRAM","tag":"ram","size_gb":1}',
                 "--l1-manager",
                 '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
-                f'"backend":"{backend}"}}',
+                '"backend":"graid"}',
                 "--local-hierarchy",
                 '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
-                f'"demotion":{demotion},"graid_producer_parity":"{mode}",'
-                f'"demotion_cuda_device":{device}}}',
+                f'"demotion":true,"graid_producer_parity":"{mode}"}}',
+            ]
+        )
+
+
+@pytest.mark.parametrize("device", ["true", "-1"])
+def test_invalid_cuda_demotion_device_is_rejected(device: str) -> None:
+    """Keep validating the staging device for ordinary CUDA-staged demotion."""
+    with pytest.raises(ValueError, match="demotion_cuda_device"):
+        parse_args(
+            [
+                "--eviction-policy",
+                "LRU",
+                "--l1-manager",
+                '{"type":"DRAM","tag":"ram","size_gb":1}',
+                "--l1-manager",
+                '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
+                '"backend":"graid"}',
+                "--local-hierarchy",
+                '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
+                f'"demotion":true,"demotion_cuda_device":{device}}}',
             ]
         )
 
@@ -112,11 +101,11 @@ def test_producer_only_foreground_is_independent_of_demotion(with_ram: bool) -> 
     gds = config.l1_manager_configs[-1].gds_l1_config
     assert gds is not None
     assert gds.foreground_write_policy == "producer_only"
-    assert gds.migration_write_mode == "off"
 
 
-def test_host_direct_demotion_policy() -> None:
-    """Select synchronous host demotion without changing foreground writes."""
+@pytest.mark.parametrize("write_path", ["", ',"demotion_write_path":"host_direct"'])
+def test_host_direct_demotion_policy(write_path: str) -> None:
+    """Select host-direct demotion for Graid, including older explicit configs."""
     config = parse_args(
         [
             "--eviction-policy",
@@ -128,9 +117,37 @@ def test_host_direct_demotion_policy() -> None:
             '"backend":"graid","foreground_write_policy":"producer_only"}',
             "--local-hierarchy",
             '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
-            '"demotion":true,"demotion_write_path":"host_direct"}',
+            f'"demotion":true{write_path}}}',
         ]
     )
     assert config.local_hierarchy is not None
     assert config.local_hierarchy.demotion_write_path == "host_direct"
-    assert config.local_hierarchy.graid_producer_parity == "off"
+    gds = config.l1_manager_configs[-1].gds_l1_config
+    assert gds is not None
+    assert gds.foreground_write_policy == "producer_only"
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ('"demotion_write_path":"gpu_staged"', "Graid demotion requires host_direct"),
+        ('"demotion_cuda_device":1', "demotion_cuda_device.*Graid"),
+    ],
+)
+def test_graid_rejects_cuda_staging_for_demotion(override: str, message: str) -> None:
+    """Reject Graid settings that attempt to use CUDA staging."""
+    with pytest.raises(ValueError, match=message):
+        parse_args(
+            [
+                "--eviction-policy",
+                "LRU",
+                "--l1-manager",
+                '{"type":"DRAM","tag":"ram","size_gb":1}',
+                "--l1-manager",
+                '{"type":"GDS","tag":"gds","size_gb":1,"path":"/mnt/graid",'
+                '"backend":"graid"}',
+                "--local-hierarchy",
+                '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
+                f'"demotion":true,{override}}}',
+            ]
+        )

@@ -30,7 +30,7 @@ the driver and CUDA core in `docs/lmcache-gds-design.md`.
 | --- | --- | --- |
 | GPU store to GDS | Reserve an unpublished XFS slab range. Pack KV on the owning rank GPU. In producer-only mode, pad the range to complete stripes and provide the P or P/Q sidecar. | Validate the mapped range, select an eligible queue, retain DMA leases, and submit member writes and any journal I/O. |
 | GDS restore | Read through the controller-local GPU staging window, validate every receipt, then copy and scatter the logical bytes to the owning rank's KV pages. | Build member PRPs for direct SSD DMA to the registered read window. Reconstruct missing data on the Graid GPU when the RAID group is degraded. |
-| RAM-to-GDS demotion | Keep the RAM object readable until the full write succeeds and the GDS object is published. Select CUDA-staged or aligned host-direct writes. | Apply the appropriate parity, journaling, and member submission path for the source and live RAID state. |
+| RAM-to-GDS demotion | Write from aligned RAM and keep the source readable until the full write succeeds and the GDS object is published. | Apply the appropriate parity, journaling, and member submission path for the live RAID state. |
 
 GDS-only mode uses the slab as its L1 tier. In the tagged hierarchy, RAM is
 the first local tier and GDS serves capacity spills and demoted objects. See
@@ -213,131 +213,28 @@ match the original DMA attachments. Releasing and re-registering the staging
 allocation is required when the active group gains a peer absent from its
 DMA attachments.
 
-## Producer parity for MP demotion
+## RAM-to-GDS demotion
 
-LMCache MP defaults to `graid_gds_write_async`. The demotion worker can opt
-into producer-side P for RAID5 and P/Q for RAID6.
-Start with three-member RAID5 and five-member RAID6 with 4 KiB strips on a
-whole Graid VD. Graid continues to own stripe locks, partial-stripe parity,
-member submission, journaling, and completion.
+Set `"demotion":true` to enable RAM-to-GDS demotion. LMCache always writes
+from aligned RAM on Graid and lets Graid handle parity and journaling.
+It publishes the GDS object after validating the write and retires the RAM
+allocation after its readers release it.
 
-### Configuration and tests
+Existing Graid configurations with `"demotion_write_path":"host_direct"`
+continue to work. Remove `"demotion_write_path":"gpu_staged"` and any
+nonzero `demotion_cuda_device` from Graid configurations before upgrading.
 
-The `--local-hierarchy` JSON accepts two producer settings.
+Remove `graid_producer_parity` from existing hierarchy JSON before upgrading.
+LMCache rejects this removed field at startup. The native Graid demotion
+experiments used the library's `graid_gds_write_parity_async` and
+`graid_gds_write_pq_async` APIs. The
+[producer-only foreground policy](#producer-only-foreground-writes-and-local-tp-restores)
+continues to use live geometry for GPU-resident writes.
 
-| Field | Default | Behavior |
-| --- | --- | --- |
-| `graid_producer_parity` | `"off"` | `"raid5"` selects `graid_gds_write_parity_async`. `"raid6"` selects `graid_gds_write_pq_async`. The explicit profile selects one API for the slab. Graid validates live eligibility. |
-| `demotion_cuda_device` | `0` | Selects the visible CUDA device index for the demotion stream and staging. The foreground transfer device still comes from the CUDA cache context. |
+### Historical CUDA-staged producer-parity qualification
 
-Reject parity configuration unless demotion is enabled and the tagged GDS
-manager selects `graid`. Validate the CUDA index at startup. An explicitly
-selected parity mode requires its optional ABI symbol and advertised capability.
-Report missing prerequisites at startup. The `off` mode continues to accept
-existing ABI-1 libraries with the standard read and write symbols. Start
-the Graid core with `GRAID_GDS_EXPERIMENTAL_PEER_WRITE=1` and
-`GRAID_GDS_EXPERIMENTAL_FULL_STRIPE_PARITY=1`. Record the devices by PCI
-address or UUID because CUDA ordinals depend on process visibility.
-
-For example, when the MP process sees the Graid H100 as `cuda:0` and the
-producer H100 as `cuda:1`, use a GDS manager tagged `gds` with
-`"backend":"graid"` and the following hierarchy settings for RAID5.
-
-```json
-{
-  "ram_tag": "ram",
-  "gds_tag": "gds",
-  "p2p_receive_reserve_gb": 0,
-  "demotion": true,
-  "graid_producer_parity": "raid5",
-  "demotion_cuda_device": 1
-}
-```
-
-The focused tests cover configuration, native arguments, allocation ownership,
-unsupported extents, and failed or uncertain completion. Software tests use a
-fake ABI. Opt-in hardware tests use a supplied XFS directory and verify
-placement and exact restore under RAM pressure. The compatibility cases cover
-ABI-1 libraries, missing optional capabilities, and a failed final receipt in
-a multi-chunk write.
-
-### Native ABI and parity staging
-
-Keep the optional bindings and per-window metadata in the Graid adapter.
-Pass a migration staging request through `GDSContext` so the migration
-provider can keep using its existing transfer and receipt interface. Associate
-the parity mode and sidecar range only with registered demotion staging.
-Demand restores, foreground spills, and other GDS backends retain their
-existing paths.
-
-Allocate one shareable VMM window on the demotion CUDA device. Register the
-data region and reserve a disjoint 4 KiB-aligned sidecar in that same prepared
-window. A 16 MiB data region with 8 MiB of sidecar covers RAID5. For RAID6,
-start with 14 MiB of data and 14 MiB of sidecar, which covers up to two parity
-pages per two data pages. Both layouts fit the 30 MiB usable window after
-allowing for 2 MiB of native pin padding. Keep the whole window owned until
-all registered data regions and pending operations have retired.
-
-Use the registered data base and data-relative offset for the payload and the
-prepared-window-relative offset for the sidecar. Bound every copy to the
-registered data size. Large objects still migrate in successive chunks, and
-only the payload bytes occupy the XFS slab.
-
-### Ordering, fallback, and publication
-
-Queue RAM-to-GPU copy, the native parity call, and a completion event on the
-demotion stream. The native library runs its CUDA parity kernel, orders the
-payload and sidecar before direct I/O, and retains both through completion.
-Reuse the window only after the event and receipt validate. Publish GDS
-residency after every chunk succeeds, then retire the RAM allocation when its
-readers release it.
-
-Let the native library select ordinary Graid parity when a request has no
-eligible full stripes or FIEMAP cannot describe the range reliably. A fresh
-`posix_fallocate` slab can contain unwritten extents, so its first demotion
-can follow this path. Keep lazy slab initialization and qualify offload by
-reusing an initialized extent. A short or failed completion keeps the RAM
-object. The optional ABI reports both I/O errors and descriptor drain failures
-as negative errno values. Treat a negative parity receipt as uncertain even
-after the CUDA event completes, and retain the staging window and reservation
-pins under the existing quarantine policy. Reissuing an error as a standard
-write could replay a request that already reached the device.
-
-Record requested parity bytes separately from actual selected stripes. Use
-Graid trace evidence for actual selection, including fallback after XFS or
-block-layer splits. A successful call to an optional ABI alone can also mean
-that its ordinary-write fallback succeeded.
-
-### Demotion qualification procedure
-
-Use `172.17.2.24`, matching SIO driver/core/library builds, and a private test
-directory on whole-VD XFS at `/mnt/graid`. Use the approved three PASCARI
-drives for RAID5 and the approved Solidigm drives for RAID6. Verify drive
-identities by serial and PCI address before changing the disposable test
-array. Protect the filesystem mounted at `/mnt/kvcache`, the A2 serving
-vLLM, and the other drives. Record the
-initial RAID5 configuration and restore it after the matrix. Expose the two
-H100s to the MP test process and confirm the CUDA MPS partitions permit Graid
-and LMCache to use their assigned contexts. Qualify RAID5 first, then RAID6.
-
-| Run | Checks |
-| --- | --- |
-| Baseline | Run the existing Graid pressure and unaligned-object tests with ordinary writes. Use the Graid H100 for both demotion staging and direct restore in this control. |
-| Cross-GPU demotion and restore | Keep Graid and the MP restore buffer on one H100 and place demotion staging on the other. Store a patterned 24 MiB object in RAM, demote it under pressure, confirm GDS residency and RAM retirement, then restore through the same live MP configuration and compare every byte. Use a separate controller-local read registration because peer windows are write-only. |
-| First write, full stripes, and partial stripes | Exercise fresh slab fallback, then release and reuse an already-written range. Include an aligned 120 KiB case to prove offload and a mixed 2 MiB case to exercise controller parity on partial stripes. Use a 4 KiB lead on RAID5 and an aligned start on the five-drive RAID6 to exercise its 8 KiB tail. Confirm offsets and extent flags with FIEMAP. Record actual route selection for each block request. |
-| Stable degraded and journaled I/O | Repeat with one member offline on RAID5 and one and two offline on RAID6. Use `Degrade Only` for the degraded cases and `Always On` for an optimal journaled control. Keep optional SRAID producer writes and the CUDA-staged CPU tail disabled for the initial matrix so partial stripes run on the Graid GPU. |
-
-For traced runs, match data and producer P/Q PRPs to the producer H100 BAR1
-window and old-data or controller parity PRPs to Graid scratch. Check the
-journal payload, durable metadata, final member writes, and metadata clear
-in that order. Verify surviving member data and parity independently at the
-traced LBAs. Confirm the RAM copy stays visible until publication, the GDS
-restore is exact, all expected leases retire, and no window remains pinned
-after test shutdown. Time separate untraced runs with the same GPU placement,
-extent, and patterns in ordinary and producer modes. Report demotion
-throughput, latency, and the share of full stripes actually offloaded.
-
-### Hardware results on 172.17.2.24
+These results describe the former LMCache demotion option and the native
+Graid parity APIs.
 
 With Linux 6.8.0-139, PyTorch 2.13.0+cu130 and the SIO GDS candidate, the
 producer H100 at `0000:41:00.0` wrote to the test XFS VD at `/mnt/graid`.
@@ -401,7 +298,7 @@ host-direct RAM demotion.
 lmcache server --eviction-policy LRU \
   --l1-manager '{"type":"DRAM","tag":"ram","size_gb":16}' \
   --l1-manager '{"type":"GDS","tag":"gds","size_gb":32,"path":"/mnt/graid","backend":"graid","foreground_write_policy":"producer_only"}' \
-  --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,"demotion":true,"demotion_write_path":"host_direct"}'
+  --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,"demotion":true}'
 ```
 
 The server discovers the live data width and sizes each allocation in complete
@@ -442,8 +339,7 @@ closes window admission until the context can be safely torn down.
 
 Host-direct demotion uses synchronous `O_DIRECT` writes from aligned RAM with
 separate aligned zero padding for the tail. The RAM copy stays valid until
-the demotion controller publishes the checked GDS extent. The default
-`"demotion_write_path":"gpu_staged"` uses the existing CUDA-staged policy.
+the demotion controller publishes the checked GDS extent.
 
 After verifying live Graid geometry, set `LMCACHE_GRAID_TEST_DIRECTORY` to
 the Graid XFS mount and `LMCACHE_GRAID_TEST_TP` to the number of rank GPUs

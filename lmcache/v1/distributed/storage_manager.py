@@ -198,20 +198,7 @@ class StorageManager:
             self._event_bus = get_event_bus()
 
             # L1 Managers:
-            l1_configs = config.l1_manager_configs
-            hierarchy = config.local_hierarchy
-            if hierarchy is not None and hierarchy.graid_producer_parity != "off":
-                ram_config, gds_config = l1_configs
-                assert gds_config.gds_l1_config is not None  # Validated by config.
-                gds_config = replace(
-                    gds_config,
-                    gds_l1_config=replace(
-                        gds_config.gds_l1_config,
-                        migration_write_mode=hierarchy.graid_producer_parity,
-                    ),
-                )
-                l1_configs = [ram_config, gds_config]
-            self._l1_managers: list[L1ManagerInterface] = create_l1_managers(l1_configs)
+            self._l1_managers = create_l1_managers(config.l1_manager_configs)
             for manager in self._l1_managers:
                 cleanup.callback(manager.close)
 

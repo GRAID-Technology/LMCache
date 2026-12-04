@@ -1,7 +1,10 @@
 # Bounded RAM-to-GDS migration copy
 
-`GDSMigrationCopyProvider` implements the storage controller's
-`MigrationCopyProvider` protocol. It copies bytes only; selecting victims,
+`HostGDSMigrationCopyProvider` writes aligned RAM directly to Graid. The MP
+server selects it automatically whenever Graid demotion is enabled. Other
+GDS backends use the CUDA-staged `GDSMigrationCopyProvider` described below.
+Both implement the storage controller's `MigrationCopyProvider` protocol.
+The providers copy bytes only. Selecting victims,
 reserving source/destination allocation pins, publishing GDS residency, and
 retiring RAM belong to the demotion controller.
 
@@ -16,8 +19,7 @@ read-pinned RAM allocation
 
 The provider requests up to 16 MiB of GPU data staging. Its registered view
 starts at a 4 KiB-aligned address and uses the actual aligned capacity the
-backend returns. A Graid RAID6 producer window exposes 14 MiB of payload and
-reserves a separate 14 MiB sidecar. Larger objects use successive chunks
+backend returns. Larger objects use successive chunks
 without allocating a full-object GPU copy. Each chunk's receipt is validated
 before staging is reused.
 
@@ -63,5 +65,5 @@ StorageManager. An ExitStack closes an unadopted provider if manager startup
 fails. After adoption, StorageManager shuts down the worker and provider before
 closing L1 managers.
 
-The [Graid producer-parity design](gds_backends/graid.md#producer-parity-for-mp-demotion)
-covers backend-owned parity staging and two-H100 validation.
+The [Graid demotion design](gds_backends/graid.md#ram-to-gds-demotion)
+covers host-direct configuration and two-H100 validation.
