@@ -37,7 +37,7 @@ _MAX_STAGING_WITH_PARITY = 30 << 20
 _MAX_WRITE_WINDOWS = 32
 _PEER_WRITE = 16
 _PRODUCER_ONLY = 512
-_PRODUCER_UNCERTAIN = -(1 << 63)
+_LEASE_UNCERTAIN = -(1 << 63)
 _FIEMAP = 0xC020660B
 _FIEMAP_HEADER = struct.Struct("=QQIIII")
 _FIEMAP_EXTENT = struct.Struct("=5Q4I")
@@ -110,15 +110,15 @@ def _stripe_ranges(fd: int, size: int, stripe: int) -> tuple[tuple[int, int], ..
     return tuple(ranges)
 
 
-class _StrictProducerParitySubmission(Submission):
+class _GraidLeaseSubmission(Submission):
     __slots__ = ()
 
     @property
     def bytes_done(self) -> int:
         """Distinguish a terminal I/O error from uncertain lease retirement."""
         result = super().bytes_done
-        if result == _PRODUCER_UNCERTAIN:
-            raise GDSUncertainCompletionError("Graid producer DMA lease did not drain")
+        if result == _LEASE_UNCERTAIN:
+            raise GDSUncertainCompletionError("Graid DMA lease did not drain")
         return result
 
 
@@ -166,6 +166,10 @@ def _declare_signatures(lib: ctypes.CDLL) -> None:
     )
     lib.graid_gds_read_async.argtypes = io_args
     lib.graid_gds_read_async.restype = ctypes.c_int
+    read_sync = getattr(lib, "graid_gds_read_sync", None)
+    if read_sync is not None:
+        read_sync.argtypes = io_args
+        read_sync.restype = ctypes.c_int
     lib.graid_gds_write_async.argtypes = io_args
     lib.graid_gds_write_async.restype = ctypes.c_int
 
@@ -615,6 +619,7 @@ class AsyncHandle(GDSHandle):
         self._lib = library
         self._fd = fd
         self._parity_sidecars = parity_sidecars
+        self._read_sync = getattr(library, "graid_gds_read_sync", None)
 
     @property
     def fd(self) -> int:
@@ -631,6 +636,25 @@ class AsyncHandle(GDSHandle):
     ) -> Submission:
         """Enqueue aligned slab-to-GPU I/O; expose terminal bytes or negative errno."""
         return self._submit("read", buf_base, size, file_offset, buf_offset, raw_stream)
+
+    def read_window(
+        self,
+        buf_base: int,
+        size: int,
+        file_offset: int,
+        buf_offset: int,
+        raw_stream: int,
+    ) -> Submission:
+        """Read into the leased window, using caller-thread I/O when available."""
+        return self._submit(
+            "read",
+            buf_base,
+            size,
+            file_offset,
+            buf_offset,
+            raw_stream,
+            read_sync=self._read_sync,
+        )
 
     def write_async(
         self,
@@ -682,6 +706,8 @@ class AsyncHandle(GDSHandle):
         file_offset: int,
         buf_offset: int,
         raw_stream: int,
+        *,
+        read_sync: Callable[..., int] | None = None,
     ) -> Submission:
         if (
             size <= 0
@@ -697,8 +723,11 @@ class AsyncHandle(GDSHandle):
         )
         parity_args: tuple[int, ...] = ()
         sidecar = self._parity_sidecars.get(buf_base) if operation == "write" else None
-        if sidecar is not None:
-            submission_type = _StrictProducerParitySubmission
+        if read_sync is not None:
+            submission_type = _GraidLeaseSubmission
+            submit = read_sync
+        elif sidecar is not None:
+            submission_type = _GraidLeaseSubmission
             submit = sidecar.submit
             parity_args = (sidecar.offset, sidecar.capacity, sidecar.generation)
             logger.debug("Graid producer parity requested for %d bytes", size)

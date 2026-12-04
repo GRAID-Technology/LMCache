@@ -268,6 +268,33 @@ class GDSHandle(ABC):
     ) -> Submission:
         """Enqueue a slab-to-GPU read and return its in-flight Submission."""
 
+    def read_window(
+        self,
+        buf_base: int,
+        size: int,
+        file_offset: int,
+        buf_offset: int,
+        raw_stream: int,
+    ) -> Submission:
+        """Read into a leased window on its caller-owned stream.
+
+        A backend may perform I/O on the calling thread. The caller must
+        synchronize the stream and validate the receipt before reusing the
+        registered destination.
+
+        Args:
+            buf_base: Registered buffer base address.
+            size: Number of bytes to read.
+            file_offset: Starting byte within the slab.
+            buf_offset: Starting byte within the registered buffer.
+            raw_stream: Native handle of the window's stream.
+        Returns:
+            A receipt for the storage I/O.
+        Raises:
+            OSError: The read is rejected before submission.
+        """
+        return self.read_async(buf_base, size, file_offset, buf_offset, raw_stream)
+
     @abstractmethod
     def write_async(
         self,

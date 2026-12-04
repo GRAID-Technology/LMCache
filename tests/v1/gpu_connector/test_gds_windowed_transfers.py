@@ -4,7 +4,9 @@
 # Standard
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import count
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -63,11 +65,29 @@ def windowed(
             backend_config=None,
         )
     )
-    monkeypatch.setattr(gds_context.platform_stream, "current_stream", lambda d: 7)
-    monkeypatch.setattr(gds_context.platform_stream, "stream_handle", lambda d, s: s)
+    current_streams: ContextVar[dict[torch.device, int]] = ContextVar("current_streams")
+
+    @contextmanager
+    def stream_context(device: torch.device, stream: int) -> Iterator[None]:
+        token = current_streams.set({**current_streams.get({}), device: stream})
+        try:
+            yield
+        finally:
+            current_streams.reset(token)
+
+    stream_ids = count(1000)
     monkeypatch.setattr(
-        gds_context.platform_stream, "stream_context", lambda d, s: nullcontext()
+        gds_context,
+        "torch_dev",
+        SimpleNamespace(Stream=lambda device: next(stream_ids)),
     )
+    monkeypatch.setattr(
+        gds_context.platform_stream,
+        "current_stream",
+        lambda d: current_streams.get({}).get(d, 7),
+    )
+    monkeypatch.setattr(gds_context.platform_stream, "stream_handle", lambda d, s: s)
+    monkeypatch.setattr(gds_context.platform_stream, "stream_context", stream_context)
     synchronized: list[torch.device] = []
     monkeypatch.setattr(
         gds_context.platform_stream,
@@ -79,13 +99,16 @@ def windowed(
     )
     storage = bytearray(64 << 20)
     operations: list[tuple[str, int, int]] = []
-    settings = SimpleNamespace(fail_offset=None, before_write=lambda: None)
+    settings = SimpleNamespace(
+        fail_offset=None, before_read=lambda: None, before_write=lambda: None
+    )
 
     def transfer(
         kind: str, base: int, size: int, offset: int, buf_offset: int, stream: int
     ) -> Submission:
         operations.append((kind, offset, size))
         if kind == "read":
+            settings.before_read()
             ctypes.memmove(
                 base + buf_offset, bytes(storage[offset : offset + size]), size
             )
@@ -98,7 +121,7 @@ def windowed(
         )
         return submission
 
-    handle.read_async.side_effect = lambda *args: transfer("read", *args)
+    handle.read_window.side_effect = lambda *args: transfer("read", *args)
     handle.write_async.side_effect = lambda *args: transfer("write", *args)
     yield SimpleNamespace(
         context=context,
@@ -148,7 +171,7 @@ def slab_object(logical: int, physical: int, offset: int = 0) -> GDSMemoryObject
 
 
 @pytest.mark.parametrize("ranks", [1, 2, 4, 8])
-def test_restore_large_padded_objects_reuses_bounded_read_pool(
+def test_restore_large_padded_objects_reuses_one_read_window_per_rank(
     windowed: SimpleNamespace, ranks: int
 ) -> None:
     """All rank workspaces receive logical bytes, including a partial final page."""
@@ -163,7 +186,11 @@ def test_restore_large_padded_objects_reuses_bounded_read_pool(
         ).validate()
         assert torch.all(workspace.as_subclass(torch.Tensor) == 0x63)
         assert windowed.synchronized[-1] == torch.device("cuda", rank)
-    assert windowed.backend.allocate_staging_buffer.call_count == 1
+    assert windowed.backend.allocate_staging_buffer.call_count == ranks
+    assert all(
+        call.args == (16 << 20, torch.device("cpu"))
+        for call in windowed.backend.allocate_staging_buffer.call_args_list
+    )
     assert all(
         size <= 16 << 20 and size % 4096 == 0 for _, _, size in windowed.operations
     )
@@ -224,10 +251,11 @@ def test_two_producers_write_concurrently_without_overwriting_windows(
     assert windowed.storage[: 2 * nbytes] == b"\x49" * nbytes + b"\x4a" * nbytes
 
 
+@pytest.mark.parametrize("direction", [SlabDirection.READ, SlabDirection.WRITE])
 def test_close_drains_an_active_window_before_releasing_it(
-    windowed: SimpleNamespace,
+    windowed: SimpleNamespace, direction: SlabDirection
 ) -> None:
-    """Shutdown waits for the active writer before closing its slab."""
+    """Shutdown waits for an active transfer before freeing registered staging."""
     submitted, release, closing = Event(), Event(), Event()
 
     def wait_for_release() -> None:
@@ -238,13 +266,14 @@ def test_close_drains_an_active_window_before_releasing_it(
         closing.set()
         windowed.context.close()
 
-    windowed.settings.before_write = wait_for_release
+    if direction is SlabDirection.READ:
+        windowed.settings.before_read = wait_for_release
+    else:
+        windowed.settings.before_write = wait_for_release
     obj = slab_object(12288, 12288)
     source = torch.full((12288,), 0x49, dtype=torch.uint8)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        write = pool.submit(
-            windowed.context.transfer_async, obj, source, SlabDirection.WRITE
-        )
+        transfer = pool.submit(windowed.context.transfer_async, obj, source, direction)
         try:
             assert submitted.wait(timeout=3)
             shutdown = pool.submit(close)
@@ -252,29 +281,62 @@ def test_close_drains_an_active_window_before_releasing_it(
             with pytest.raises(TimeoutError):
                 shutdown.result(timeout=0.1)
             windowed.handle.close.assert_not_called()
+            windowed.backend.deregister_buffer.assert_not_called()
         finally:
             release.set()
-        write.result(timeout=3).validate()
+        transfer.result(timeout=3).validate()
         shutdown.result(timeout=3)
 
     windowed.handle.close.assert_called_once()
+    windowed.backend.deregister_buffer.assert_called_once()
 
 
-def test_restore_registers_new_stream_for_existing_controller_window(
+def test_rank_reuses_its_read_window_across_caller_streams(
     windowed: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A shared controller slot works for ranks served on different CUDA streams."""
-    stream = 7
-    monkeypatch.setattr(gds_context.platform_stream, "current_stream", lambda d: stream)
+    """The native read uses a retained controller stream for its rank."""
     obj = slab_object(4096, 12288)
     workspace = torch.empty(4096, dtype=torch.uint8)
     for stream in (7, 8):
-        windowed.context.transfer_async(obj, workspace, SlabDirection.READ).validate()
-    assert [
-        call.args[0] for call in windowed.backend.register_stream.call_args_list
-    ] == [7, 8]
+        with gds_context.platform_stream.stream_context(workspace.device, stream):
+            windowed.context.transfer_async(
+                obj, workspace, SlabDirection.READ
+            ).validate()
+    first, second = windowed.handle.read_window.call_args_list
+    assert first.args[0] == second.args[0]
+    assert first.args[-1] == second.args[-1]
+    assert first.args[-1] not in (7, 8)
+    windowed.backend.register_stream.assert_called_once_with(first.args[-1])
     assert windowed.backend.allocate_staging_buffer.call_count == 1
+
+
+def test_two_ranks_restore_concurrently_into_separate_windows(
+    windowed: SimpleNamespace,
+) -> None:
+    """Both readers can reach storage concurrently and receive their own data."""
+    nbytes = 4096
+    for rank in range(2):
+        windowed.storage[rank * nbytes : (rank + 1) * nbytes] = (
+            bytes([0x49 + rank]) * nbytes
+        )
+    both_submitted = Barrier(2, timeout=3)
+    windowed.settings.before_read = both_submitted.wait
+
+    def restore(rank: int) -> None:
+        workspace = torch.empty(nbytes, dtype=torch.uint8).as_subclass(RankWorkspace)
+        workspace.rank_device = torch.device("cuda", rank)
+        obj = slab_object(nbytes, nbytes, rank * nbytes)
+        windowed.context.transfer_async(obj, workspace, SlabDirection.READ).validate()
+        assert torch.all(workspace.as_subclass(torch.Tensor) == 0x49 + rank)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        restores = [pool.submit(restore, rank) for rank in range(2)]
+        for restore_future in restores:
+            restore_future.result(timeout=5)
+
+    calls = windowed.handle.read_window.call_args_list
+    assert len({call.args[0] for call in calls}) == 2
+    assert len({call.args[-1] for call in calls}) == 2
 
 
 def test_uncertain_windowed_write_quarantines_foreground_and_host_io(

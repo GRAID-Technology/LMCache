@@ -26,6 +26,7 @@ import threading
 import torch
 
 # First Party
+from lmcache import torch_dev
 from lmcache.logging import init_logger
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.gpu_connector._gds_backends import create_backend
@@ -45,7 +46,7 @@ _GDS_ALIGNMENT = 4096
 # hipFile); larger buffers and chunks are registered and transferred in
 # <=16 MiB regions.
 _MAX_GDS_REGION = 16 * 1024 * 1024
-_MAX_PRODUCER_DEVICES = 8
+_MAX_WINDOW_DEVICES = 8
 # GDS submissions to accumulate before recording a completion event and
 # draining finished ones (keeps the live submission set bounded).
 _SUBMISSION_CHECKPOINT_EVERY = 64
@@ -226,6 +227,14 @@ class _StreamSubmissions:
     ops_since_checkpoint: int = 0
 
 
+@dataclass(frozen=True)
+class _ReadWindow:
+    """A rank's registered staging buffer and stream on the controller GPU."""
+
+    buffer: torch.Tensor
+    stream: object
+
+
 class GDSContext:
     """Per-process GDS context owning the slab file and its DMA path.
 
@@ -255,12 +264,11 @@ class GDSContext:
         self._base_ptrs: list[int] = []
         self._nbytes: list[int] = []
         self._registered_streams: set[int] = set()  # maintained for close()
-        # A read window and bounded producer windows retain their registrations
-        # through terminal DMA and copy completion.
+        # Rank-local window leases retain registrations through DMA and copy.
         self._window_condition = threading.Condition()
-        self._active_windows: set[torch.device | SlabDirection | None] = set()
+        self._active_windows: set[tuple[SlabDirection, torch.device] | None] = set()
         self._window_closing = False
-        self._read_window: torch.Tensor | None = None
+        self._read_windows: dict[torch.device, _ReadWindow] = {}
         self._write_windows: dict[torch.device, list[torch.Tensor]] = {}
         self._write_windows_per_rank = 1
         self._write_executor: ThreadPoolExecutor | None = None
@@ -306,7 +314,7 @@ class GDSContext:
             self._write_windows_per_rank = self._backend.concurrent_write_windows
         if self._write_windows_per_rank > 1:
             self._write_executor = ThreadPoolExecutor(
-                max_workers=_MAX_PRODUCER_DEVICES * self._write_windows_per_rank,
+                max_workers=_MAX_WINDOW_DEVICES * self._write_windows_per_rank,
                 thread_name_prefix="gds-write",
             )
         logger.info(
@@ -548,6 +556,7 @@ class GDSContext:
             self._write_executor.shutdown()
             self._write_executor = None
         devices = {str(buffer.device): buffer.device for buffer in self._buffers}
+        devices.update((str(device), device) for device in self._read_windows)
         for device in devices.values():
             platform_stream.synchronize_device(device)
         with self._submissions_lock:
@@ -577,7 +586,7 @@ class GDSContext:
                 self.backend.close_driver()
             except Exception as e:
                 logger.warning("GDSContext.close: driver close failed: %s", e)
-        self._read_window = None
+        self._read_windows.clear()
         self._write_windows.clear()
         self._write_windows_per_rank = 1
         self._window_failed = False
@@ -589,8 +598,10 @@ class GDSContext:
             raise OSError("GDS slab is quarantined after uncertain I/O")
 
     @contextmanager
-    def _lease_window(self, key: torch.device | SlabDirection | None) -> Iterator[None]:
-        """Hold one producer or read window, or exclusive admission for host I/O."""
+    def _lease_window(
+        self, key: tuple[SlabDirection, torch.device] | None
+    ) -> Iterator[None]:
+        """Hold one rank's read or write windows, or exclusive host I/O admission."""
         with self._window_condition:
             self._window_condition.wait_for(
                 lambda: (
@@ -643,25 +654,29 @@ class GDSContext:
         # The logical slab offset only has to meet direct-I/O alignment.
         if physical < extent or memory_obj.slab_offset % _GDS_ALIGNMENT:
             raise ValueError("GDS object extent does not satisfy transfer alignment")
-        key = (
-            SlabDirection.READ if direction is SlabDirection.READ else gpu_buffer.device
-        )
-        with self._lease_window(key):
+        device = gpu_buffer.device
+        with self._lease_window((direction, device)):
             with self._window_condition:
                 self._check_window_health()
-                window = self._get_transfer_window(gpu_buffer.device, direction)
+                if direction is SlabDirection.READ:
+                    read_window = self._get_read_window(device)
+                    window, io_stream = read_window.buffer, read_window.stream
+                else:
+                    window = self._get_write_window(device)
+                    io_stream = platform_stream.current_stream(window.device)
             capacity = min(window.nbytes, _MAX_GDS_REGION) // alignment * alignment
             if capacity == 0:
                 raise ValueError("GDS transfer window cannot hold one aligned segment")
-            io_stream = platform_stream.current_stream(window.device)
             raw_stream = platform_stream.stream_handle(window.device, io_stream)
             with self._registry_lock:
                 self._register_stream_locked(raw_stream)
-            rank_stream = platform_stream.current_stream(gpu_buffer.device)
+            rank_stream = platform_stream.current_stream(device)
             workspace = gpu_buffer.view(torch.uint8).reshape(-1)
             receipts: list[tuple[Submission, int]] = []
             slab_op = (
-                self._slab_read if direction is SlabDirection.READ else self._slab_write
+                functools.partial(self._slab_read, windowed=True)
+                if direction is SlabDirection.READ
+                else self._slab_write
             )
             try:
                 if (
@@ -671,7 +686,7 @@ class GDSContext:
                     return self._transfer_pipelined_write(
                         memory_obj.slab_offset,
                         workspace,
-                        gpu_buffer.device,
+                        device,
                         rank_stream,
                         extent,
                         capacity,
@@ -706,15 +721,14 @@ class GDSContext:
                     platform_stream.synchronize_stream(window.device, io_stream)
                     GDSCompletion(((submission, size),)).validate()
                     if direction is SlabDirection.READ:
-                        with platform_stream.stream_context(
-                            gpu_buffer.device, rank_stream
+                        with (
+                            platform_stream.stream_context(window.device, io_stream),
+                            platform_stream.stream_context(device, rank_stream),
                         ):
                             workspace[offset : offset + payload].copy_(
                                 window[:payload], non_blocking=True
                             )
-                        platform_stream.synchronize_stream(
-                            gpu_buffer.device, rank_stream
-                        )
+                        platform_stream.synchronize_stream(device, rank_stream)
                 return GDSCompletion(tuple(receipts))
             except RuntimeError as error:
                 with self._window_condition:
@@ -738,10 +752,7 @@ class GDSContext:
         count = min(self._write_windows_per_rank, (extent + capacity - 1) // capacity)
         with self._window_condition:
             self._check_window_health()
-            windows = [
-                self._get_transfer_window(device, SlabDirection.WRITE, i)
-                for i in range(count)
-            ]
+            windows = [self._get_write_window(device, i) for i in range(count)]
         raw_stream = platform_stream.stream_handle(device, stream)
         receipts: list[tuple[Submission, int]] = []
         batch_size = count * capacity
@@ -801,47 +812,51 @@ class GDSContext:
         GDSCompletion(((submission, size),)).validate()
         return submission, size
 
-    def _get_transfer_window(
-        self, device: torch.device, direction: SlabDirection, index: int = 0
-    ) -> torch.Tensor:
-        """Return a retained slot with its lease and the condition lock held."""
-        if direction is SlabDirection.READ:
-            if self._read_window is not None:
-                return self._read_window
-            restore_device = self.backend.restore_device
-            if restore_device is None:
-                raise ValueError("Windowed GDS backend requires a restore device")
-            window = self.allocate_staging_buffer(_MAX_GDS_REGION, restore_device)
-        else:
-            if (
-                device not in self._write_windows
-                and len(self._write_windows) == _MAX_PRODUCER_DEVICES
-            ):
-                raise ValueError("Windowed GDS supports at most eight producer devices")
-            producer_windows = self._write_windows.setdefault(device, [])
-            if index < len(producer_windows):
-                return producer_windows[index]
-            allocation, windows = self.backend.allocate_foreground_staging_group(
-                _MAX_GDS_REGION,
-                device,
-                self._write_windows_per_rank - len(producer_windows),
-            )
-            self._staging_allocations[allocation.data_ptr()] = allocation
-            try:
-                for window in windows:
-                    self.register_gpu_buffer(window)
-            except (OSError, RuntimeError, ValueError):
-                self._window_failed = True
-                raise
-            producer_windows.extend(windows)
-            return producer_windows[index]
+    def _get_read_window(self, device: torch.device) -> _ReadWindow:
+        """Return the rank's controller window while holding its lease and lock."""
+        if device in self._read_windows:
+            return self._read_windows[device]
+        if len(self._read_windows) == _MAX_WINDOW_DEVICES:
+            raise ValueError("Windowed GDS supports at most eight restore devices")
+        restore_device = self.backend.restore_device
+        if restore_device is None:
+            raise ValueError("Windowed GDS backend requires a restore device")
+        stream = torch_dev.Stream(device=restore_device)
+        buffer = self.allocate_staging_buffer(_MAX_GDS_REGION, restore_device)
+        window = _ReadWindow(buffer, stream)
+        self._read_windows[device] = window
         try:
-            self.register_gpu_buffer(window)
+            with platform_stream.stream_context(restore_device, stream):
+                self.register_gpu_buffer(buffer)
         except (OSError, RuntimeError, ValueError):
             self._window_failed = True
             raise
-        self._read_window = window
         return window
+
+    def _get_write_window(self, device: torch.device, index: int = 0) -> torch.Tensor:
+        """Return a producer window while holding its rank lease and lock."""
+        if (
+            device not in self._write_windows
+            and len(self._write_windows) == _MAX_WINDOW_DEVICES
+        ):
+            raise ValueError("Windowed GDS supports at most eight producer devices")
+        producer_windows = self._write_windows.setdefault(device, [])
+        if index < len(producer_windows):
+            return producer_windows[index]
+        allocation, windows = self.backend.allocate_foreground_staging_group(
+            _MAX_GDS_REGION,
+            device,
+            self._write_windows_per_rank - len(producer_windows),
+        )
+        self._staging_allocations[allocation.data_ptr()] = allocation
+        try:
+            for window in windows:
+                self.register_gpu_buffer(window)
+        except (OSError, RuntimeError, ValueError):
+            self._window_failed = True
+            raise
+        producer_windows.extend(windows)
+        return producer_windows[index]
 
     def _register_stream_locked(self, raw_stream: int) -> bool:
         """Register a stream once and report whether this call registered it."""
@@ -913,13 +928,16 @@ class GDSContext:
         dev_offset: int,
         buf_base: int,
         stream_handle: int,
+        *,
+        windowed: bool = False,
     ) -> Submission:
-        """Submit one async GDS read against the slab handle (stream-ordered)."""
+        """Submit one GDS read against the slab handle, ordered on its stream."""
         if self._slab_handle is None:
             raise RuntimeError("GDSContext._slab_read: slab handle not open")
-        return self._slab_handle.read_async(
-            buf_base, size, slab_offset, dev_offset, stream_handle
+        read = (
+            self._slab_handle.read_window if windowed else self._slab_handle.read_async
         )
+        return read(buf_base, size, slab_offset, dev_offset, stream_handle)
 
     def _slab_write(
         self,

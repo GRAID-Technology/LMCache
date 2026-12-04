@@ -179,6 +179,36 @@ def test_submission_reports_native_byte_count_and_alignment(
         os.fstat(fd)
 
 
+@pytest.mark.parametrize("native_status", [4096, -errno.EIO, -(1 << 63), None])
+def test_window_read_supports_terminal_status_and_older_libraries(
+    native: Mock, tmp_path: Path, native_status: int | None
+) -> None:
+    """Use caller-thread reads when present and keep legacy callback reads usable."""
+    if native_status is None:
+        del native.graid_gds_read_sync
+
+    def complete(*args: object) -> int:
+        ctypes.cast(args[-2], ctypes.POINTER(ctypes.c_int64))[0] = native_status
+        return 0
+
+    if native_status is not None:
+        native.graid_gds_read_sync.side_effect = complete
+    backend = Backend()
+    try:
+        with backend.open_slab(str(tmp_path), 8192, True) as slab:
+            receipt = slab.read_window(4096, 4096, 0, 0, 123)
+            if native_status is None:
+                native.graid_gds_read_async.assert_called_once()
+            elif native_status == -(1 << 63):
+                with pytest.raises(GDSUncertainCompletionError, match="lease"):
+                    _ = receipt.bytes_done
+            else:
+                assert receipt.bytes_done == native_status
+                native.graid_gds_read_async.assert_not_called()
+    finally:
+        backend.close_driver()
+
+
 def test_staging_vmm_and_failed_release_retains_owner(
     native: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

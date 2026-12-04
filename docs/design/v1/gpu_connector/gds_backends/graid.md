@@ -29,7 +29,7 @@ the driver and CUDA core in `docs/lmcache-gds-design.md`.
 | Operation | LMCache responsibility | Graid responsibility |
 | --- | --- | --- |
 | GPU store to GDS | Reserve an unpublished XFS slab range. Pack KV on the owning rank GPU. In producer-only mode, pad the range to complete stripes and provide the P or P/Q sidecar. | Validate the mapped range, select an eligible queue, retain DMA leases, and submit member writes and any journal I/O. |
-| GDS restore | Read through the controller-local GPU staging window, validate every receipt, then copy and scatter the logical bytes to the owning rank's KV pages. | Build member PRPs for direct SSD DMA to the registered read window. Reconstruct missing data on the Graid GPU when the RAID group is degraded. |
+| GDS restore | Read through the owning rank's window on the controller GPU, validate every receipt, then copy and scatter the logical bytes to the rank's KV pages. | Build member PRPs for direct SSD DMA to the registered read window. Reconstruct missing data on the Graid GPU when the RAID group is degraded. |
 | RAM-to-GDS demotion | Write from aligned RAM and keep the source readable until the full write succeeds and the GDS object is published. | Apply the appropriate parity, journaling, and member submission path for the live RAID state. |
 
 GDS-only mode uses the slab as its L1 tier. In the tagged hierarchy, RAM is
@@ -315,12 +315,22 @@ parity from that producer window. A rejected or short write leaves the
 GDS object unpublished. A controller or DG generation change requires an MP
 restart to pick up new geometry.
 
-A native restore reads into a bounded controller-GPU window. After checking
-completion, MP copies the logical bytes to the rank's ordinary CUDA
-workspace. A peer rank uses a same-node CUDA copy from the controller GPU.
-MP holds the shared 16 MiB read window until the copy completes. This routing
-supports the local TP=1/2/4/8 design. The hardware results cover TP=1 and
-TP=2, with TP=4 and TP=8 hardware qualification remaining open.
+A native restore reads into a 16 MiB window on the controller GPU. MP
+allocates one window and CUDA stream on demand per destination CUDA device
+(one device per local TP rank). Ranks can submit reads concurrently against
+the same slab. Each rank serializes reuse of its window through native
+completion and the copy into its ordinary CUDA workspace. A peer rank uses
+a same-node CUDA copy from the controller GPU. Slab shutdown drains all active
+window leases before releasing their registrations. This routing supports
+local TP=1/2/4/8. The hardware results cover TP=1 and TP=2, with TP=4 and TP=8
+hardware qualification remaining open.
+
+When the library exports `graid_gds_read_sync`, each windowed restore
+submits direct I/O from its rank's MP worker after fencing the window's
+controller stream. This lets native reads overlap across ranks. The registered
+buffer and stream stay leased through the terminal byte count and the CUDA
+copy into the rank workspace. Older ABI 1 libraries use the CUDA host callback
+for the same windowed path. Ordinary stream-ordered reads keep the async ABI.
 
 Move values from the former `--gds-l1-write-policy` and
 `--gds-l1-write-windows-per-rank` flags into the backend config object.
@@ -399,6 +409,40 @@ took 97 ms, and TP1 on `cuda:1` took 115 ms. vLLM recorded 4,800 external hit
 tokens and zero local hit tokens. The native trace recorded 20 successful
 slab reads totaling 254,214,144 bytes. Both responses were `Blue`.
 Cross-node P2P testing remains deferred.
+
+### Four concurrent 1M-token Qwen4 replays at TP=2
+
+On December 4, 2026, Qwen4-35B-A3B FP8 replayed the same four distinct
+1,000,000-token prompts concurrently on the two H100s at `172.17.2.24`.
+One LMCache MP server used a shared 4 TiB GDS-only slab on XFS at
+`/mnt/graid`, with MPS enabled. vLLM used a 9,216-token batch budget and a
+2,176-token long-prefill threshold. Each configuration seeded the same four
+prefixes and cleared only vLLM's local prefix cache before replay.
+
+| Measurement | Shared window, CUDA callbacks | Per-rank windows, CUDA callbacks | Per-rank windows, caller-thread reads |
+| --- | ---: | ---: | ---: |
+| Four warm replays, wall time without tracing | 9.54 s | 4.52 s | 3.89 s |
+| Graid VD read throughput over I/O span | 2,802 MiB/s | 6,119 MiB/s | 8,373 MiB/s |
+| Mean Graid VD read queue depth | 0.56 | 1.93 | 2.85 |
+| Peak Graid VD read queue depth | 11 | 13 | 19 |
+| Peak concurrent native `pread` calls | 1 | 1 | 2 |
+
+Both ranks restored 998,784 tokens per prompt in each configuration. Each
+traced burst read 28,394,815,488 bytes (26.45 GiB) in 3,696 native reads.
+With per-rank windows, the CUDA callback path could overlap staging and
+copy work across ranks while its `pread` calls remained serialized. The
+caller-thread path recorded 1.20 s of overlap between the ranks' native
+reads. Compared with per-rank windows using callbacks, caller-thread reads
+raised traced VD throughput by 37% and reduced uninstrumented replay wall
+time by 14%.
+
+The I/O span runs from the first slab block request issue to the final
+completion. The three configurations used separate replay bursts for wall
+time and tracing. The two per-rank traces lacked 22 and 9 block completion
+records, respectively. VD counters accounted for all bytes and requests.
+Using each direct-read return as the latest possible completion gave the
+same peak depths as counting the matched events alone. Cross-node P2P
+testing remains deferred.
 
 ### Long-context validation with and without CUDA MPS
 
