@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # Standard
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 # Third Party
 from sglang.srt.configs.model_config import AttentionArch, is_deepseek_v4
@@ -16,6 +16,10 @@ import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     SGLangKVComponentGroup,
 )
+
+if TYPE_CHECKING:
+    # Third Party
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
 
 class SGLangUnifiedKVAdapter:
@@ -66,12 +70,22 @@ class SGLangUnifiedKVAdapter:
                 value[indices] = 0
 
     def resolve_registered_groups(self) -> list[SGLangKVComponentGroup]:
-        """Map Unified tree components to LMCache engine KV groups."""
+        """Map Unified tree components and their page-owned index buffers.
+
+        Returns:
+            LMCache groups in tree component order, with QSA compressed keys
+            sharing the FULL group's block IDs.
+
+        Raises:
+            ValueError: A QSA buffer cannot cover the FULL page address space.
+            NotImplementedError: A pool layout cannot be shared with LMCache.
+        """
         kv_pool = self.token_to_kv_pool_allocator.get_kvcache()
         # Third Party
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DeepSeekV4TokenToKVPool,
         )
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
         if isinstance(kv_pool, DeepSeekV4TokenToKVPool):
             return self._resolve_dsv4_registered_groups(kv_pool)
@@ -82,18 +96,22 @@ class SGLangUnifiedKVAdapter:
                 component_pool = getattr(kv_pool, "full_kv_pool", kv_pool)
                 tensors = self._resolve_pool_tensors(component_pool)
                 tensor_rows_per_block = (self.page_size,) * len(tensors)
-                dsa_tensors = self._resolve_dsa_indexer_tensors(component_pool)
-                if dsa_tensors:
-                    tensors = (*tensors, *dsa_tensors)
-                    tensor_rows_per_block += (1,) * len(dsa_tensors)
+                if isinstance(kv_pool, QSATokenToKVPool):
+                    indexer_tensors = self._resolve_qsa_indexer_tensors(
+                        kv_pool, tensors[0].shape[0]
+                    )
+                else:
+                    indexer_tensors = self._resolve_dsa_indexer_tensors(component_pool)
                 groups.append(
                     SGLangKVComponentGroup(
                         name=component_type.name.lower(),
-                        kv_tensors=tensors,
+                        kv_tensors=(*tensors, *indexer_tensors),
                         sliding_window_size=-1,
                         tokens_per_block=self.page_size,
                         slots_per_block=self.page_size,
-                        tensor_rows_per_block=tensor_rows_per_block,
+                        tensor_rows_per_block=(
+                            tensor_rows_per_block + (1,) * len(indexer_tensors)
+                        ),
                         recurrent_state=False,
                     )
                 )
@@ -234,6 +252,41 @@ class SGLangUnifiedKVAdapter:
                 f"LMCache MP expects page-native 2-D DSA indexer buffers, got {shapes}"
             )
         return tensors
+
+    def _resolve_qsa_indexer_tensors(
+        self, pool: QSATokenToKVPool, full_slots: int
+    ) -> tuple[torch.Tensor, ...]:
+        """Expose one aliasing byte row of compressed keys per FULL page."""
+        block_count, extra_slots = divmod(full_slots, self.page_size)
+        compressed_rows = pool.qsa_compressed_page_size
+        if (
+            not block_count
+            or extra_slots
+            or compressed_rows <= 0
+            or compressed_rows * pool.qsa_compress_ratio != self.page_size
+        ):
+            raise ValueError("QSA compressed rows must tile each FULL page")
+
+        buffers = pool.qsa_compressed_k_buffer_pool
+        if not buffers:
+            raise NotImplementedError("QSA pool has no locally owned compressed keys")
+        expected_rows = block_count * compressed_rows
+        for tensor in buffers:
+            if tensor.ndim != 3 or not tensor.is_contiguous():
+                raise NotImplementedError(
+                    "LMCache MP requires contiguous QSA [slots, heads, dim] buffers"
+                )
+            if tensor.shape[0] != expected_rows:
+                raise ValueError(
+                    f"QSA compressed key buffer has {tensor.shape[0]} rows, "
+                    f"expected {expected_rows} for the FULL page address space"
+                )
+
+        # A FULL-page boundary ends a compression group. The pending key and
+        # RoPE rings belong to the next request, not to the cached prefix.
+        return tuple(
+            tensor.view(torch.uint8).view(block_count, -1) for tensor in buffers
+        )
 
     def _validate_page_native_tensors(
         self, pool_name: str, tensors: tuple[torch.Tensor, ...]

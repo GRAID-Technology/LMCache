@@ -48,6 +48,23 @@ class _DeepSeekV4TokenToKVPool:
     indexer_compress_state_pools: tuple[Any, ...]
 
 
+class _QSATokenToKVPool:
+    """Qwen FULL pages and the separately allocated compressed index keys."""
+
+    def __init__(self, compressed_rows: int = 6) -> None:
+        self.full_kv_pool = SimpleNamespace(
+            k_buffer=[torch.zeros(12, 2, 3)],
+            v_buffer=[torch.zeros(12, 2, 3)],
+        )
+        self.qsa_compress_ratio = 2
+        self.qsa_compressed_page_size = 2
+        self.qsa_compressed_k_buffer_pool = [
+            torch.arange(compressed_rows * 6, dtype=torch.bfloat16).view(-1, 2, 3)
+        ]
+        self.qsa_key_state_buffer_pool = [torch.zeros(4, 2, 3)]
+        self.qsa_rope_position_buffer = torch.zeros(4, 3, dtype=torch.int64)
+
+
 class _IndexerPool:
     """Expose page-native indexer buffers like SGLang's index pools."""
 
@@ -94,6 +111,10 @@ def _fake_sglang_modules() -> dict[str, ModuleType]:
         _DeepSeekV4TokenToKVPool
     )
     modules[dsv4_pool.__name__] = dsv4_pool
+
+    qsa_pool = ModuleType("sglang.srt.mem_cache.qsa_kv_pool")
+    qsa_pool.QSATokenToKVPool = _QSATokenToKVPool  # type: ignore[attr-defined]
+    modules[qsa_pool.__name__] = qsa_pool
     return modules
 
 
@@ -231,6 +252,34 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
         self.assertIs(groups[0].kv_tensors[0], full)
         self.assertIs(groups[0].kv_tensors[1], indexer)
         self.assertEqual(groups[0].tensor_rows_per_block, (4, 1))
+
+    def test_resolve_registered_groups_keeps_qsa_in_full_group(self) -> None:
+        """Each FULL page owns its compressed keys, excluding request-local rings."""
+        pool = _QSATokenToKVPool()
+        adapter = self._make_adapter(
+            kv_pool=pool, tree_components=(_ComponentType.FULL,)
+        )
+
+        (group,) = adapter.resolve_registered_groups()
+        self.assertEqual(group.tokens_per_block, 4)
+        self.assertEqual(group.tensor_rows_per_block, (4, 4, 1))
+        self.assertEqual(len(group.kv_tensors), 3)
+        keys = pool.qsa_compressed_k_buffer_pool[0]
+        pages = group.kv_tensors[2]
+        self.assertEqual(pages.shape, (3, 24))
+        self.assertEqual(pages.dtype, torch.uint8)
+        self.assertEqual(pages.data_ptr(), keys.data_ptr())
+        torch.testing.assert_close(pages[1], keys[2:4].view(torch.uint8).flatten())
+
+    def test_resolve_registered_groups_rejects_short_qsa_pool(self) -> None:
+        """Every FULL page must have all of its compressed rows."""
+        adapter = self._make_adapter(
+            kv_pool=_QSATokenToKVPool(compressed_rows=5),
+            tree_components=(_ComponentType.FULL,),
+        )
+
+        with self.assertRaisesRegex(ValueError, "QSA.*rows"):
+            adapter.resolve_registered_groups()
 
     def test_resolve_registered_groups_accepts_kimi_conv_slice_axis(self) -> None:
         """Kimi conv state uses one complete slot despite TP slice_axis=1."""

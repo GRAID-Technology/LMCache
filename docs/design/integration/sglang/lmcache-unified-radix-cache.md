@@ -212,6 +212,16 @@ engine group may be split into separate copy-kernel groups while retaining the
 same block-ID space. For example, a DSA indexer and FULL KV may use different
 kernels but refer to the same FULL pages.
 
+Qwen3.8-Flash-Next uses the same FULL block IDs for its compressed QSA keys.
+The adapter registers one opaque row of compressed keys per logical FULL page,
+using the SGLang pool's compressed rows per page. These rows alias SGLang's
+original GPU allocation and travel with FULL K/V on store and restore. The
+Mamba group still carries recurrent checkpoints separately. Stored prefixes
+end on FULL page boundaries, which also end a QSA compression group. The
+request-local pending key and RoPE rings therefore have no unfinished group to
+restore at that boundary. SGLang populates them during the next extend or
+decode. QSA uses the existing LMCache flags and MP configuration.
+
 The LMCache bridge currently accepts only contiguous, page-native buffers, as
 validated by `_validate_page_native_tensors` and `_fold_dsv4_full_page_rows` in
 `unified_kv_adapter.py`; shared or padded KV pools are unsupported. The

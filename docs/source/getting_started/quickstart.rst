@@ -249,6 +249,10 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
       LMCache server for external lookup, retrieve, and store operations. The
       server independently manages its CPU and remote cache tiers.
 
+      For Qwen3.8-Flash-Next, use LMCache-driven transfer and keep object-group
+      separation enabled. Choose an LMCache chunk size divisible by both the
+      SGLang attention page size and the Mamba checkpoint interval.
+
       **Test** -- open a new terminal and send two requests whose prompts
       share a prefix. Clear SGLang's local radix cache between them so the
       second request must retrieve the shared prefix from LMCache.

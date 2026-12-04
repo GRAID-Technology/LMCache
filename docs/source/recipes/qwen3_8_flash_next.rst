@@ -87,7 +87,17 @@ Validated models
 
    .. tab-item:: SGLang
 
-      **Status:** Not validated with LMCache.
+      **Status:** Validated for text generation with SGLang 0.5.23 and the
+      Qwen3.8-Flash-Next FP8 checkpoint at TP=2 on two H100s. After flushing
+      SGLang's radix cache, both ranks restored a 4,096-token prefix from a
+      Graid-backed LMCache server.
+
+      Follow the SGLang setup in :doc:`../getting_started/quickstart`. Select
+      ``lmcache_driven`` transfer, keep object-group separation enabled, and
+      use ``--chunk-size 256`` on the LMCache server for SGLang's default
+      64-token QSA pages and 256-token Mamba tracking interval. The connector
+      stores compressed QSA keys with their attention pages and stores GDN
+      checkpoints in a separate object group.
 
    .. tab-item:: TRT-LLM
 
@@ -121,11 +131,11 @@ The checkpoint ships multi-token-prediction layers (``mtp``,
 Caveats
 -------
 
-- **QSA scratch state is not cached.** The per-request QSA compressor ring
-  (``CircularBufferSpec``) is marked non-prefix-cacheable by vLLM and is
-  skipped by LMCache end to end, so it is recomputed rather than restored. It
-  shows up as a ``0`` entry in the connector's logged
-  ``group_tokens_per_block``, which is expected.
+- The QSA compressor's per-request scratch ring is recomputed after a
+  restore. In vLLM, its ``CircularBufferSpec`` shows up as a ``0`` entry in
+  the connector's logged ``group_tokens_per_block``. In SGLang, each restored
+  attention page ends at a complete compression group, so only the compressed
+  keys are included with the page.
 - Cached pages for the linear-attention and full-attention groups are
   byte-opaque views, so content-aware processing does not apply, and cache
   entries must not be shared across engines with different attention backends
