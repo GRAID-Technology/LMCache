@@ -192,6 +192,18 @@ object and preserved the RAM entry on an unaligned request. The abort and
 failed-reset ownership rules were tested in software. Hardware fault injection
 and per-member write-command traces were deferred.
 
+### Cooperative shutdown recovery
+
+With a matching SIO driver, core, service, and native library, cooperative
+shutdown can reclaim quarantined registrations after both original CUDA
+owners acknowledge quiescence, every published request completes, and the
+driver verifies shutdown of each original SSD. Stop LMCache cleanly before
+stopping Graid so the library can drain its submissions and seal its pins.
+Graid retains the mappings when it cannot verify quiescence. A fatal CUDA
+fault that prevents the original core from acknowledging shutdown still
+requires a reboot on the tested hardware. Cooperative recovery has local
+test coverage and awaits hardware qualification.
+
 ## Single-member degraded RAID5
 
 The SIO 2.1.0 driver and GPU core admit native I/O to a stable RAID5 group

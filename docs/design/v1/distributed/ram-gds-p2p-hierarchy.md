@@ -253,25 +253,20 @@ completion cannot decrement a replacement copy's lifetime or free a buffer
 still being read remotely. Invalidation and shutdown must also drain or cancel
 migrations before freeing their resources.
 
-The GDS context provides GPU-to-slab transfers, not a generic RAM-to-storage
-copy interface. Demotion therefore uses
-`RAM -> bounded GPU migration buffer -> GDS slab`, with explicit completion
-ordering between the two transfers. One background worker uses a 16 MiB GPU
-buffer and validates each chunk before reusing it. Its dedicated stream uses
-the platform's lowest priority. Existing demand streams can have the same
-priority, so this is not a strict foreground-latency or bandwidth guarantee.
-A host-write optimization may be
-added only for a backend that explicitly supports coherent writes to the
-same slab; do not assume POSIX writes work for every GDS backend.
+The demotion copy provider depends on the selected GDS backend.
 
-Demotion initially requires logical object lengths divisible by 4096 bytes.
-The demand GDS path reads the logical length, so padding only the migration
-write would create an object that the demand path cannot reliably retrieve.
-An unaligned object stays in RAM; migration does not change its layout or
-silently round its logical length.
+- Graid writes from aligned RAM directly to its XFS slab using `O_DIRECT`.
+  The provider pads an unaligned tail independently of the RAM object.
+  Graid handles RAID parity and journaling. The logical byte length stays
+  unchanged for restore.
+- Other backends use `RAM -> bounded GPU staging -> GDS slab`. One
+  background worker uses a 16 MiB buffer and validates each transfer before
+  reusing it. Its stream uses the lowest supported priority. Unaligned
+  logical lengths remain in RAM.
 
-See the [copy provider contract](../gpu_connector/migration.md) for chunk
-ordering, completion receipts, GPU registration, and quarantine behavior.
+See the [copy provider contract](../gpu_connector/migration.md) for
+completion receipts and quarantine behavior, and the [Graid design](../gpu_connector/gds_backends/graid.md#ram-to-gds-demotion)
+for host-direct configuration.
 
 If GDS is full, first attempt to evict eligible GDS victims. If no space is
 available or I/O fails, retain the RAM source, retry with bounded backoff,
@@ -341,24 +336,21 @@ only defines the local hierarchy. Set `demotion:true` to replace the RAM
 discard controller with demotion. A deployment without peers can set
 `p2p_receive_reserve_gb` to zero.
 
-Retain backend discovery and platform validation: `auto`, `cufile`, `hipfile`,
-`ugds`, and `phx` select the same implementations as pure GDS L1. For uGDS,
-use `"backend":"ugds"` and `"path":"/dev/ugds_drv0"` in the GDS manager
-object, with capacity no greater than the dedicated device range. There is
-one GDS slab/backend per process. Demotion uses the common GPU transfer
-interface, so it does not require POSIX access to a backend's storage.
+Backend selection follows the GDS manager configuration. For uGDS, set
+`"backend":"ugds"` and `"path":"/dev/ugds_drv0"` and size the slab within
+the dedicated device range. For Graid, set `"backend":"graid"` and point
+the path at its XFS mount. Use the GDS manager's `backend_config` for
+Graid foreground write settings. `"demotion":true` selects host-direct
+demotion automatically on Graid. There is one GDS slab per process.
 
-Existing pure-tier options are unchanged. Demotion uses the RAM eviction
-policy and watermark against capacity excluding the receive reserve; `noop`
-and a zero eviction ratio are rejected for RAM. GDS retains its independent
-policy. Initial migration limits are fixed: one operation, at most 16 MiB GPU
-staging, a 30-second copy deadline, five seconds waiting for logical readers,
-and one second between failed attempts. Failed candidates rotate to the recent
-end of the policy so an unsupported object cannot starve later candidates.
-The MP server creates the provider on visible accelerator index zero. Direct
-Python users enabling demotion must inject a `MigrationCopyProvider` into
-`StorageManager`; production orchestration stays independent of the concrete
-GPU copy implementation.
+Demotion uses the RAM eviction policy and watermark against capacity
+excluding the receive reserve. The RAM tier rejects `noop` and a zero
+eviction ratio. GDS keeps its independent policy. Limits are one operation,
+a 30-second copy deadline, five seconds waiting for logical readers, and
+one second between failed attempts. Failed candidates rotate to the recent
+end of the policy. The GPU-staged provider uses up to 16 MiB and defaults
+to visible accelerator index zero. Direct Python users enabling demotion
+must inject a `MigrationCopyProvider` into `StorageManager`.
 
 Expose RAM and GDS used/capacity bytes, RAM receive-reserve occupancy, hit counts
 and bytes by source, P2P lookup/load failures, allocation failures by intent,
@@ -398,7 +390,7 @@ pressure against the corresponding single-tier paths.
 
 ### Phase two
 
-Implement required RAM-to-GDS demotion with bounded GPU staging, source-copy
+Implement required RAM-to-GDS demotion with backend-specific copying, source-copy
 reservations, atomic publication, delayed RAM retirement, and independent
 pressure handling. Test concurrent local/remote reads, duplicate stores,
 invalidation, copy failure, GDS exhaustion, and shutdown during migration.
