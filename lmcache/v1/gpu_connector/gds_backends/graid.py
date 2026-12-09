@@ -34,8 +34,13 @@ _PAGE = 4096
 _MAX_WINDOW_PAYLOAD = 1 << 20
 _MAX_STAGING_PAYLOAD = 16 << 20
 _MAX_STAGING_WITH_PARITY = 30 << 20
+_DEFAULT_READ_WORKSPACE_LIMIT = 30 << 20
+_PIN_LIMIT = 1 << 30
+_BAR_ALIGNMENT = 2 << 20
 _MAX_WRITE_WINDOWS = 32
 _PEER_WRITE = 16
+_PEER_READ = 1024
+_RAID5_GPU_READ = 2048
 _PRODUCER_ONLY = 512
 _LEASE_UNCERTAIN = -(1 << 63)
 _FIEMAP = 0xC020660B
@@ -170,6 +175,10 @@ def _declare_signatures(lib: ctypes.CDLL) -> None:
     if read_sync is not None:
         read_sync.argtypes = io_args
         read_sync.restype = ctypes.c_int
+    prepare_peer_read = getattr(lib, "graid_gds_prepare_peer_read", None)
+    if prepare_peer_read is not None:
+        prepare_peer_read.argtypes = (ctypes.c_int, ctypes.c_void_p)
+        prepare_peer_read.restype = ctypes.c_int
     lib.graid_gds_write_async.argtypes = io_args
     lib.graid_gds_write_async.restype = ctypes.c_int
 
@@ -193,6 +202,8 @@ class Backend(GDSBackend):
         self._parity_sidecars: dict[int, _ParitySidecar] = {}
         self._producer_only = False
         self._concurrent_write_windows = 1
+        self._read_max_bytes_in_flight = 0
+        self._read_workspace_bytes = 0
         self._foreground_allocations: dict[int, tuple[int, ...]] = {}
         self._geometry: _NativeGeometry | None = None
         self._foreground_submit: Callable[..., int] | None = None
@@ -245,7 +256,7 @@ class Backend(GDSBackend):
         Returns:
             Contiguous torch view of a retained, BAR-aligned VMM allocation.
         Raises:
-            ValueError: Capacity plus 2 MiB padding exceeds the 32 MiB pin limit.
+            ValueError: Capacity plus 2 MiB padding exceeds the 1 GiB pin limit.
             OSError: Native pin preparation fails.
         """
         return self._allocate_window(nbytes, device)
@@ -280,6 +291,46 @@ class Backend(GDSBackend):
         return self._restore_device
 
     @property
+    def direct_read_workspace_limit(self) -> int:
+        """Keep the per-object budget unless a shared workspace is requested."""
+        return self._read_workspace_bytes or _DEFAULT_READ_WORKSPACE_LIMIT
+
+    @property
+    def read_workspace_bytes(self) -> int:
+        """Return the configured shared read workspace capacity per rank."""
+        return self._read_workspace_bytes
+
+    @property
+    def direct_read_max_bytes_in_flight(self) -> int:
+        """Allow more direct reads when Graid supports healthy RAID5 overflow."""
+        geometry = self._geometry
+        if (
+            not self._read_workspace_bytes
+            or geometry is None
+            or geometry.raid_level != 5
+            or not geometry.capabilities & _RAID5_GPU_READ
+        ):
+            return 0
+        return min(self._read_workspace_bytes, self._read_max_bytes_in_flight)
+
+    @property
+    def read_max_bytes_in_flight(self) -> int:
+        """Return the configured per-rank read prefetch budget in bytes."""
+        return self._read_max_bytes_in_flight
+
+    def supports_direct_read_workspace(self, device: torch.device) -> bool:
+        """Offer peer workspace qualification only on the advertised native path."""
+        if device == self._restore_device:
+            return True
+        return (
+            device.type == "cuda"
+            and device.index is not None
+            and self._geometry is not None
+            and bool(self._geometry.capabilities & _PEER_READ)
+            and getattr(self.library(), "graid_gds_prepare_peer_read", None) is not None
+        )
+
+    @property
     def foreground_transfer_alignment(self) -> int:
         """Return the negotiated RAID data-stripe size in bytes."""
         return self._geometry.stripe_bytes if self._geometry is not None else _PAGE
@@ -293,15 +344,20 @@ class Backend(GDSBackend):
     def validate_config(
         cls, options: dict[str, object], *, use_direct_io: bool
     ) -> None:
-        """Validate the foreground policy and producer window count.
+        """Validate the foreground policy, write windows, and read budget.
 
         Args:
-            options: Optional foreground_write_policy and write_windows_per_rank.
+            options: Optional write policy, producer windows, and read byte budget.
             use_direct_io: Whether the slab uses direct I/O.
         Raises:
             ValueError: The options are unknown, out of range, or incompatible.
         """
-        unknown = options.keys() - {"foreground_write_policy", "write_windows_per_rank"}
+        unknown = options.keys() - {
+            "foreground_write_policy",
+            "write_windows_per_rank",
+            "read_max_bytes_in_flight",
+            "read_workspace_bytes",
+        }
         if unknown:
             raise ValueError(f"Graid backend_config has unknown options: {unknown}")
         policy = options.get("foreground_write_policy", "default")
@@ -315,12 +371,31 @@ class Backend(GDSBackend):
                 f"Graid write_windows_per_rank must be an integer from 1 to "
                 f"{_MAX_WRITE_WINDOWS}"
             )
+        read_budget = options.get("read_max_bytes_in_flight", 0)
+        if type(read_budget) is not int or read_budget < 0 or read_budget % _PAGE:
+            raise ValueError(
+                "Graid read_max_bytes_in_flight must be a 4 KiB-aligned byte count"
+            )
+        if read_budget and policy != "producer_only":
+            raise ValueError("Graid read_max_bytes_in_flight requires producer_only")
+
+        workspace = options.get("read_workspace_bytes", 0)
+        if (
+            type(workspace) is not int
+            or not 0 <= workspace <= _PIN_LIMIT - _BAR_ALIGNMENT
+            or workspace % _PAGE
+        ):
+            raise ValueError(
+                "Graid read_workspace_bytes must be 4 KiB-aligned and at most 1022 MiB"
+            )
+        if workspace and policy != "producer_only":
+            raise ValueError("Graid read_workspace_bytes requires producer_only")
 
     def configure(self, options: dict[str, object], *, use_direct_io: bool) -> None:
         """Apply the validated Graid settings before opening the slab.
 
         Args:
-            options: Optional foreground_write_policy and write_windows_per_rank.
+            options: Optional write policy, producer windows, and read byte budget.
             use_direct_io: Whether the slab uses direct I/O.
         Raises:
             ValueError: The options are invalid for Graid.
@@ -329,6 +404,10 @@ class Backend(GDSBackend):
         self._producer_only = options.get("foreground_write_policy") == "producer_only"
         windows = cast(int, options.get("write_windows_per_rank", _MAX_WRITE_WINDOWS))
         self._concurrent_write_windows = windows if self._producer_only else 1
+        self._read_max_bytes_in_flight = cast(
+            int, options.get("read_max_bytes_in_flight", 0)
+        )
+        self._read_workspace_bytes = cast(int, options.get("read_workspace_bytes", 0))
 
     @property
     def concurrent_write_windows(self) -> int:
@@ -421,6 +500,11 @@ class Backend(GDSBackend):
         if size <= 0 or size % 4096:
             raise ValueError("graid slab size must be positive and 4096-byte aligned")
         lib = self.library()
+        if (
+            self._read_max_bytes_in_flight
+            and getattr(lib, "graid_gds_read_sync", None) is None
+        ):
+            raise RuntimeError("Graid read prefetch requires graid_gds_read_sync")
         self._ensure_driver_open()
         with ExitStack() as directory_cleanup:
             directory = os.open(location, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -564,10 +648,11 @@ class Backend(GDSBackend):
         self, nbytes: int, device: torch.device, sidecar_bytes: int = 0
     ) -> torch.Tensor:
         self.validate_environment()
-        window = 2 << 20
-        usable = ((nbytes + sidecar_bytes + window - 1) // window) * window
-        if nbytes <= 0 or usable + window > 32 << 20:
-            raise ValueError("graid staging plus padding must fit the 32 MiB pin limit")
+        usable = (
+            (nbytes + sidecar_bytes + _BAR_ALIGNMENT - 1) // _BAR_ALIGNMENT
+        ) * _BAR_ALIGNMENT
+        if nbytes <= 0 or usable + _BAR_ALIGNMENT > _PIN_LIMIT:
+            raise ValueError("graid staging plus padding must fit the 1 GiB pin limit")
 
         # Third Party
         import cupy
@@ -625,6 +710,22 @@ class AsyncHandle(GDSHandle):
     def fd(self) -> int:
         """Return the owned descriptor, or -1 after close."""
         return self._fd
+
+    @property
+    def concurrent_read_windows(self) -> int:
+        """Double-buffer synchronous reads and keep legacy callbacks serial."""
+        return 2 if self._read_sync is not None else 1
+
+    def prepare_peer_read_workspace(self, buffer: torch.Tensor) -> bool:
+        """Attach the peer buffer to this VD before publishing the workspace."""
+        prepare = getattr(self._lib, "graid_gds_prepare_peer_read", None)
+        if prepare is None:
+            return False
+        result = prepare(self.fd, ctypes.c_void_p(buffer.data_ptr()))
+        if result in (-errno.EOPNOTSUPP, -errno.EXDEV, -errno.ENOTTY, -errno.ENODEV):
+            return False
+        _check(result, "qualify peer read workspace")
+        return True
 
     def read_async(
         self,

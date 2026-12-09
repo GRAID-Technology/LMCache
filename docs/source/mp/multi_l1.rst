@@ -232,7 +232,11 @@ LMCache rejects the removed field at startup. For Graid GPU-resident
 foreground writes, set
 ``"backend_config":{"foreground_write_policy":"producer_only"}`` on the GDS
 manager. Add ``"write_windows_per_rank"`` inside the same object to override
-the default of 32.
+the default of 32. Set ``"read_max_bytes_in_flight"`` to a 4 KiB-aligned
+byte budget to overlap native reads across objects in each rank's batch.
+Zero keeps per-object reads. Staged reads are capped at 16 MiB per rank.
+For a shared pin within each rank, set ``"read_workspace_bytes":167772160``
+to reserve 160 MiB of that rank's GPU memory for direct restores.
 
 Placement, affinity, and reads
 ------------------------------

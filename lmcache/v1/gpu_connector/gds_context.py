@@ -12,10 +12,12 @@ Construction fails if the requested GDS backend is unavailable.
 """
 
 # Standard
-from collections.abc import Iterator
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from collections import deque
+from collections.abc import Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Optional
 import bisect
 import enum
@@ -47,6 +49,8 @@ _GDS_ALIGNMENT = 4096
 # <=16 MiB regions.
 _MAX_GDS_REGION = 16 * 1024 * 1024
 _MAX_WINDOW_DEVICES = 8
+_MAX_PREFETCH_READS_PER_RANK = 8
+_MAX_DIRECT_PREFETCH_READS_PER_RANK = 22
 # GDS submissions to accumulate before recording a completion event and
 # draining finished ones (keeps the live submission set bounded).
 _SUBMISSION_CHECKPOINT_EVERY = 64
@@ -164,6 +168,49 @@ def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
         context.register_gpu_buffer(buffer)
 
 
+def allocate_gds_read_workspace(
+    nbytes: int, device: torch.device
+) -> torch.Tensor | None:
+    """Register a direct read workspace on the current stream when eligible."""
+    with _owner_contexts_lock:
+        contexts = [get_gds_context(), *_owner_contexts.values()]
+    for context in contexts:
+        if context.initialized:
+            return context.allocate_direct_read_workspace(nbytes, device)
+    return None
+
+
+def allocate_shared_gds_read_workspace(device: torch.device) -> torch.Tensor | None:
+    """Allocate one rank's configured direct-read workspace on its current stream.
+
+    Args:
+        device: Accelerator device that owns the workspace.
+    Returns:
+        The registered workspace, or None when disabled or ineligible.
+    Raises:
+        OSError: Native allocation or registration fails.
+    """
+    with _owner_contexts_lock:
+        contexts = [get_gds_context(), *_owner_contexts.values()]
+    for context in contexts:
+        if context.initialized:
+            capacity = context.backend.read_workspace_bytes
+            return (
+                context.allocate_direct_read_workspace(capacity, device)
+                if capacity
+                else None
+            )
+    return None
+
+
+def release_gds_read_workspace(workspace: torch.Tensor) -> None:
+    """Release an eligible read workspace after its rank stream drains."""
+    with _owner_contexts_lock:
+        contexts = [get_gds_context(), *_owner_contexts.values()]
+    for context in contexts:
+        context.release_direct_read_workspace(workspace)
+
+
 def deregister_gds_gpu_buffer(buffer: torch.Tensor) -> None:
     """Drain registered rank staging; bounded-window workspaces need no unpin.
 
@@ -235,6 +282,16 @@ class _ReadWindow:
     stream: object
 
 
+@dataclass(frozen=True)
+class _PrefetchTarget:
+    """One object and its logical or padded direct read destination."""
+
+    file_offset: int
+    extent: int
+    workspace: torch.Tensor
+    direct: torch.Tensor | None
+
+
 class GDSContext:
     """Per-process GDS context owning the slab file and its DMA path.
 
@@ -268,7 +325,9 @@ class GDSContext:
         self._window_condition = threading.Condition()
         self._active_windows: set[tuple[SlabDirection, torch.device] | None] = set()
         self._window_closing = False
-        self._read_windows: dict[torch.device, _ReadWindow] = {}
+        self._read_windows: dict[torch.device, list[_ReadWindow]] = {}
+        self._direct_read_workspaces: dict[int, torch.Tensor] = {}
+        self._read_executor: ThreadPoolExecutor | None = None
         self._write_windows: dict[torch.device, list[torch.Tensor]] = {}
         self._write_windows_per_rank = 1
         self._write_executor: ThreadPoolExecutor | None = None
@@ -311,6 +370,19 @@ class GDSContext:
             raise
         self._slab_path = self._slab_handle.path
         if self._backend.uses_windowed_transfers is True:
+            read_windows = self._slab_handle.concurrent_read_windows
+            if read_windows > 1:
+                prefetch_reads = (
+                    _MAX_DIRECT_PREFETCH_READS_PER_RANK
+                    if self._backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+                    else _MAX_PREFETCH_READS_PER_RANK
+                    if self._backend.read_max_bytes_in_flight
+                    else read_windows
+                )
+                self._read_executor = ThreadPoolExecutor(
+                    max_workers=_MAX_WINDOW_DEVICES * prefetch_reads,
+                    thread_name_prefix="gds-read",
+                )
             self._write_windows_per_rank = self._backend.concurrent_write_windows
         if self._write_windows_per_rank > 1:
             self._write_executor = ThreadPoolExecutor(
@@ -387,6 +459,57 @@ class GDSContext:
         if base in self._staging_allocations:
             self.backend.release_staging_buffer(buffer)
             del self._staging_allocations[base]
+
+    def allocate_direct_read_workspace(
+        self, nbytes: int, device: torch.device
+    ) -> torch.Tensor | None:
+        """Allocate an aligned, exclusively owned read destination on this stream.
+
+        The returned slice holds ``nbytes`` of logical data. Its registered
+        backing also owns the last page's padding. An ineligible device or
+        object size returns None. Native allocation failures propagate.
+        """
+        handle = self._slab_handle
+        if handle is None or not self.backend.uses_windowed_transfers:
+            return None
+        extent = (nbytes + _GDS_ALIGNMENT - 1) // _GDS_ALIGNMENT * _GDS_ALIGNMENT
+        if (
+            not 0 < extent <= self.backend.direct_read_workspace_limit
+            or not self.backend.supports_direct_read_workspace(device)
+            or handle.concurrent_read_windows <= 1
+        ):
+            return None
+        with self._lease_window((SlabDirection.READ, device)):
+            allocation = self.allocate_staging_buffer(extent, device)
+            self.register_gpu_buffer(allocation)
+            if device != self.backend.restore_device:
+                qualified = False
+                try:
+                    qualified = handle.prepare_peer_read_workspace(allocation)
+                finally:
+                    if not qualified:
+                        self.deregister_gpu_buffer(allocation)
+                        self.release_staging_buffer(allocation)
+                if not qualified:
+                    return None
+            self._direct_read_workspaces[allocation.data_ptr()] = allocation
+        logger.info(
+            "GDSContext: direct read workspace on %s, %d bytes at %#x",
+            device,
+            nbytes,
+            allocation.data_ptr(),
+        )
+        return allocation[:nbytes]
+
+    def release_direct_read_workspace(self, workspace: torch.Tensor) -> None:
+        """Deregister and release an idle workspace allocated by this context."""
+        base = workspace.data_ptr()
+        if base in self._direct_read_workspaces:
+            with self._lease_window((SlabDirection.READ, workspace.device)):
+                allocation = self._direct_read_workspaces[base]
+                self.deregister_gpu_buffer(allocation)
+                self.release_staging_buffer(allocation)
+                del self._direct_read_workspaces[base]
 
     def register_gpu_buffer(self, buffer: torch.Tensor) -> None:
         """Register a staging buffer (and its stream) with the GDS library.
@@ -539,6 +662,79 @@ class GDSContext:
             pos += seg_len
         return GDSCompletion(tuple(submissions))
 
+    def can_combine_direct_reads(self, buffers: Sequence[torch.Tensor]) -> bool:
+        """Check whether each destination is eligible for a combined direct batch.
+
+        Args:
+            buffers: Logical destination views with their own final-page padding.
+        Returns:
+            True when elevated prefetch is enabled and every view is registered.
+        """
+        return self.backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION and all(
+            self._direct_read_view(
+                buffer, (buffer.nbytes + _GDS_ALIGNMENT - 1) & -_GDS_ALIGNMENT
+            )
+            is not None
+            for buffer in buffers
+        )
+
+    def prefetch_reads(
+        self, pairs: Sequence[tuple[GDSMemoryObject, torch.Tensor]]
+    ) -> list[GDSCompletion]:
+        """Fill one rank's object batch within the configured read byte budget.
+
+        Args:
+            pairs: Objects and distinct workspaces on this slab and one rank GPU.
+                Batch prefetch must already be enabled for the slab.
+        Returns:
+            Terminal receipts in object order. Buffers may be read on the
+            current stream after return.
+        Raises:
+            ValueError: A destination overlaps or an extent is invalid.
+            OSError: Native read is rejected or completes short.
+            GDSUncertainCompletionError: I/O or GPU copy may still be active.
+        """
+        if not pairs:
+            return []
+        if not self.backend.read_max_bytes_in_flight:
+            raise ValueError("GDS read prefetch is disabled")
+        device = pairs[0][1].device
+        with self._lease_window((SlabDirection.READ, device)):
+            targets = []
+            ranges = []
+            for obj, buffer in pairs:
+                if buffer.device != device:
+                    raise ValueError("GDS prefetch requires workspaces on the same GPU")
+                extent = self._windowed_extent(obj, buffer, _GDS_ALIGNMENT)
+                address = buffer.data_ptr()
+                direct = self._direct_read_view(buffer, extent)
+                ranges.append(
+                    (
+                        address,
+                        address + (extent if direct is not None else buffer.nbytes),
+                    )
+                )
+                targets.append(
+                    _PrefetchTarget(
+                        obj.slab_offset,
+                        extent,
+                        buffer.view(torch.uint8).flatten(),
+                        direct,
+                    )
+                )
+            ranges.sort()
+            if any(end > following for (_, end), (following, _) in pairwise(ranges)):
+                raise ValueError("GDS prefetch workspaces overlap")
+            try:
+                return self._prefetch_windowed(device, targets)
+            except RuntimeError as error:
+                with self._window_condition:
+                    self._window_failed = True
+                    self._window_condition.notify_all()
+                raise GDSUncertainCompletionError(
+                    "GDS prefetch completion is uncertain"
+                ) from error
+
     def close(self) -> None:
         """Close window admission, drain active transfers, and release GDS state."""
         with self._window_condition:
@@ -552,6 +748,9 @@ class GDSContext:
 
     def _close_drained(self) -> None:
         """Release the slab while admission is closed and window leases are idle."""
+        if self._read_executor is not None:
+            self._read_executor.shutdown()
+            self._read_executor = None
         if self._write_executor is not None:
             self._write_executor.shutdown()
             self._write_executor = None
@@ -587,6 +786,7 @@ class GDSContext:
             except Exception as e:
                 logger.warning("GDSContext.close: driver close failed: %s", e)
         self._read_windows.clear()
+        self._direct_read_workspaces.clear()
         self._write_windows.clear()
         self._write_windows_per_rank = 1
         self._window_failed = False
@@ -640,22 +840,21 @@ class GDSContext:
         Uncertain DMA or copy completion poisons the pool until context teardown,
         retaining its registered storage. Terminal short IO remains retryable.
         """
-        logical = memory_obj.get_size()
-        physical = memory_obj.get_physical_size()
-        if not gpu_buffer.is_contiguous() or gpu_buffer.nbytes != logical:
-            raise ValueError("GDS object requires a contiguous logical-byte workspace")
         alignment = (
             _GDS_ALIGNMENT
             if direction is SlabDirection.READ
             else self.backend.foreground_transfer_alignment
         )
-        extent = (logical + alignment - 1) // alignment * alignment
-        # Extent qualification accounts for XFS's logical to physical phase.
-        # The logical slab offset only has to meet direct-I/O alignment.
-        if physical < extent or memory_obj.slab_offset % _GDS_ALIGNMENT:
-            raise ValueError("GDS object extent does not satisfy transfer alignment")
+        extent = self._windowed_extent(memory_obj, gpu_buffer, alignment)
+        logical = gpu_buffer.nbytes
         device = gpu_buffer.device
         with self._lease_window((direction, device)):
+            if direction is SlabDirection.READ:
+                direct = self._direct_read_view(gpu_buffer, extent)
+                if direct is not None:
+                    return self._transfer_direct_read(
+                        memory_obj.slab_offset, direct, extent
+                    )
             with self._window_condition:
                 self._check_window_health()
                 if direction is SlabDirection.READ:
@@ -679,6 +878,17 @@ class GDSContext:
                 else self._slab_write
             )
             try:
+                if direction is SlabDirection.READ and extent > capacity:
+                    if self._read_executor is not None:
+                        return self._transfer_pipelined_read(
+                            memory_obj.slab_offset,
+                            workspace,
+                            device,
+                            rank_stream,
+                            extent,
+                            capacity,
+                            self._read_executor,
+                        )
                 if (
                     direction is SlabDirection.WRITE
                     and self._write_executor is not None
@@ -737,6 +947,296 @@ class GDSContext:
                 raise GDSUncertainCompletionError(
                     "GDS windowed transfer completion is uncertain"
                 ) from error
+
+    def _windowed_extent(
+        self, obj: GDSMemoryObject, buffer: torch.Tensor, alignment: int
+    ) -> int:
+        """Check the workspace and round the native transfer to slab alignment."""
+        logical = obj.get_size()
+        if not buffer.is_contiguous() or buffer.nbytes != logical:
+            raise ValueError("GDS object requires a contiguous logical-byte workspace")
+        extent = (logical + alignment - 1) // alignment * alignment
+        # XFS extent qualification accounts for logical to physical stripe phase.
+        if obj.get_physical_size() < extent or obj.slab_offset % _GDS_ALIGNMENT:
+            raise ValueError("GDS object extent does not satisfy transfer alignment")
+        return extent
+
+    def _direct_read_view(
+        self, buffer: torch.Tensor, extent: int
+    ) -> torch.Tensor | None:
+        """Resolve a logical object view and its tail padding inside one pin."""
+        base = buffer.untyped_storage().data_ptr()
+        allocation = self._direct_read_workspaces.get(base)
+        if allocation is None:
+            return None
+        offset = buffer.data_ptr() - base
+        if offset % _GDS_ALIGNMENT or offset + extent > allocation.nbytes:
+            return None
+        return allocation[offset : offset + extent]
+
+    def _prefetch_windowed(
+        self, device: torch.device, targets: Sequence[_PrefetchTarget]
+    ) -> list[GDSCompletion]:
+        """Refill the rank budget as reads and any staging copies complete."""
+        assert self._slab_handle is not None and self._read_executor is not None
+        budget = min(self.backend.read_max_bytes_in_flight, _MAX_GDS_REGION)
+        max_pending = _MAX_PREFETCH_READS_PER_RANK
+        direct_budget = self.backend.direct_read_max_bytes_in_flight
+        if direct_budget > budget and all(
+            target.direct is not None for target in targets
+        ):
+            budget = direct_budget
+            max_pending = _MAX_DIRECT_PREFETCH_READS_PER_RANK
+        capacity = _MAX_GDS_REGION // self._slab_handle.concurrent_read_windows
+        stream = platform_stream.current_stream(device)
+        raw_stream = platform_stream.stream_handle(device, stream)
+        # Scatter from a previous batch must finish before we overwrite any slot.
+        platform_stream.synchronize_stream(device, stream)
+        if any(target.direct is not None for target in targets):
+            with self._registry_lock:
+                self._register_stream_locked(raw_stream)
+        remaining = deque(
+            (idx, 0) for idx, target in enumerate(targets) if target.extent
+        )
+        receipts: list[list[tuple[int, Submission, int]]] = [[] for _ in targets]
+        pending: dict[
+            Future[Submission], tuple[int, int, int, tuple[int, _ReadWindow] | None]
+        ] = {}
+        free_slots = list(reversed(range(_MAX_PREFETCH_READS_PER_RANK)))
+        available = budget
+        try:
+            while remaining or pending:
+                while remaining and available and len(pending) < max_pending:
+                    idx, offset = remaining[0]
+                    target = targets[idx]
+                    size = min(capacity, target.extent - offset, budget)
+                    direct_address = None
+                    if target.direct is not None:
+                        base, buffer_offset, region_size = self._resolve_buffer(
+                            target.direct[offset:]
+                        )
+                        direct_address = base, buffer_offset
+                        size = min(size, region_size - buffer_offset)
+                    # Wait for the planned segment to fit so small completions
+                    # do not fragment the remaining I/O into smaller requests.
+                    if size > available:
+                        break
+                    staged = None
+                    with self._window_condition:
+                        self._check_window_health()
+                        if direct_address is None:
+                            slot = free_slots.pop()
+                            window = self._get_read_window(device, slot)
+                            staged = slot, window
+                    file_offset = target.file_offset + offset
+                    if staged is None:
+                        assert direct_address is not None
+                        base, buffer_offset = direct_address
+                        future = self._read_executor.submit(
+                            self._read_validated_segment,
+                            file_offset,
+                            size,
+                            buffer_offset,
+                            base,
+                            raw_stream,
+                        )
+                    else:
+                        future = self._read_executor.submit(
+                            self._read_pipelined_segment, staged[1], file_offset, size
+                        )
+                    pending[future] = idx, offset, size, staged
+                    available -= size
+                    remaining.popleft()
+                    if offset + size < target.extent:
+                        remaining.append((idx, offset + size))
+
+                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                finished = [(future, future.result()) for future in completed]
+                copied = False
+                for future, submission in finished:
+                    idx, offset, size, staged = pending[future]
+                    receipts[idx].append((offset, submission, size))
+                    if staged is not None:
+                        _, window = staged
+                        workspace = targets[idx].workspace
+                        payload = min(size, workspace.numel() - offset)
+                        with (
+                            platform_stream.stream_context(
+                                window.buffer.device, window.stream
+                            ),
+                            platform_stream.stream_context(device, stream),
+                        ):
+                            workspace[offset : offset + payload].copy_(
+                                window.buffer[:payload], non_blocking=True
+                            )
+                        copied = True
+                if copied:
+                    platform_stream.synchronize_stream(device, stream)
+                for future, _ in finished:
+                    _, _, size, staged = pending.pop(future)
+                    available += size
+                    if staged is not None:
+                        free_slots.append(staged[0])
+        finally:
+            wait(pending)
+            # An uncertain sibling takes precedence over a terminal error.
+            for future in pending:
+                if isinstance(error := future.exception(), RuntimeError):
+                    raise error
+        return [
+            GDSCompletion(
+                tuple(
+                    (submission, size)
+                    for _, submission, size in sorted(
+                        segments, key=lambda entry: entry[0]
+                    )
+                )
+            )
+            for segments in receipts
+        ]
+
+    def _transfer_direct_read(
+        self, file_offset: int, workspace: torch.Tensor, extent: int
+    ) -> GDSCompletion:
+        """Fill disjoint workspace ranges concurrently within the rank's DMA budget."""
+        assert self._slab_handle is not None and self._read_executor is not None
+        device = workspace.device
+        stream = platform_stream.current_stream(device)
+        raw_stream = platform_stream.stream_handle(device, stream)
+        capacity = _MAX_GDS_REGION // self._slab_handle.concurrent_read_windows
+        receipts: list[tuple[Submission, int]] = []
+
+        def read_segment(
+            offset: int, size: int, base: int, buffer_offset: int
+        ) -> tuple[Submission, int]:
+            submission = self._read_validated_segment(
+                file_offset + offset,
+                size,
+                buffer_offset,
+                base,
+                raw_stream,
+            )
+            return submission, size
+
+        try:
+            # This slot may still be the source of a previous batch's scatter.
+            platform_stream.synchronize_stream(device, stream)
+            with self._registry_lock:
+                self._register_stream_locked(raw_stream)
+            for start in range(0, extent, _MAX_GDS_REGION):
+                end = min(start + _MAX_GDS_REGION, extent)
+                futures: list[Future[tuple[Submission, int]]] = []
+                try:
+                    offset = start
+                    while offset < end:
+                        base, buffer_offset, region_size = self._resolve_buffer(
+                            workspace[offset:]
+                        )
+                        size = min(capacity, end - offset, region_size - buffer_offset)
+                        futures.append(
+                            self._read_executor.submit(
+                                read_segment, offset, size, base, buffer_offset
+                            )
+                        )
+                        offset += size
+                    receipts.extend(future.result() for future in futures)
+                finally:
+                    wait(futures)
+                    # Uncertain completion keeps the allocation quarantined,
+                    # even if an earlier read reported a terminal short I/O.
+                    for future in futures:
+                        if isinstance(error := future.exception(), RuntimeError):
+                            raise error
+        except RuntimeError as error:
+            with self._window_condition:
+                self._window_failed = True
+                self._window_condition.notify_all()
+            raise GDSUncertainCompletionError(
+                "GDS direct read completion is uncertain"
+            ) from error
+        return GDSCompletion(tuple(receipts))
+
+    def _transfer_pipelined_read(
+        self,
+        file_offset: int,
+        workspace: torch.Tensor,
+        device: torch.device,
+        stream: object,
+        extent: int,
+        capacity: int,
+        executor: ThreadPoolExecutor,
+    ) -> GDSCompletion:
+        """Keep reads in flight while validated windows copy into the rank workspace."""
+        assert self._slab_handle is not None
+        count = min(
+            self._slab_handle.concurrent_read_windows,
+            (extent + capacity - 1) // capacity,
+        )
+        with self._window_condition:
+            self._check_window_health()
+            windows = [self._get_read_window(device, i) for i in range(count)]
+        offsets = iter(range(0, extent, capacity))
+        pending: deque[tuple[_ReadWindow, int, Future[Submission]]] = deque()
+        receipts: list[tuple[Submission, int]] = []
+
+        def submit(window: _ReadWindow, offset: int) -> None:
+            with self._window_condition:
+                self._check_window_health()
+            size = min(capacity, extent - offset)
+            future = executor.submit(
+                self._read_pipelined_segment, window, file_offset + offset, size
+            )
+            pending.append((window, offset, future))
+
+        try:
+            for window, offset in zip(windows, offsets, strict=False):
+                submit(window, offset)
+            while pending:
+                window, offset, future = pending.popleft()
+                receipt = future.result()
+                size = min(capacity, extent - offset)
+                payload = min(size, workspace.numel() - offset)
+                with (
+                    platform_stream.stream_context(window.buffer.device, window.stream),
+                    platform_stream.stream_context(device, stream),
+                ):
+                    workspace[offset : offset + payload].copy_(
+                        window.buffer[:payload], non_blocking=True
+                    )
+                platform_stream.synchronize_stream(device, stream)
+                receipts.append((receipt, size))
+                next_offset = next(offsets, None)
+                if next_offset is not None:
+                    submit(window, next_offset)
+        finally:
+            outstanding = [future for _, _, future in pending]
+            wait(outstanding)
+            # A sibling's uncertain DMA takes precedence over a terminal error.
+            for future in outstanding:
+                if isinstance(error := future.exception(), RuntimeError):
+                    raise error
+        return GDSCompletion(tuple(receipts))
+
+    def _read_pipelined_segment(
+        self, window: _ReadWindow, offset: int, size: int
+    ) -> Submission:
+        """Read on an independent stream and validate the terminal receipt."""
+        device = window.buffer.device
+        raw_stream = platform_stream.stream_handle(device, window.stream)
+        with platform_stream.stream_context(device, window.stream):
+            return self._read_validated_segment(
+                offset, size, 0, window.buffer.data_ptr(), raw_stream
+            )
+
+    def _read_validated_segment(
+        self, offset: int, size: int, buffer_offset: int, base: int, raw_stream: int
+    ) -> Submission:
+        """Issue one native read and validate its terminal receipt on the worker."""
+        submission = self._slab_read(
+            offset, size, buffer_offset, base, raw_stream, windowed=True
+        )
+        GDSCompletion(((submission, size),)).validate()
+        return submission
 
     def _transfer_pipelined_write(
         self,
@@ -812,19 +1312,27 @@ class GDSContext:
         GDSCompletion(((submission, size),)).validate()
         return submission, size
 
-    def _get_read_window(self, device: torch.device) -> _ReadWindow:
-        """Return the rank's controller window while holding its lease and lock."""
-        if device in self._read_windows:
-            return self._read_windows[device]
-        if len(self._read_windows) == _MAX_WINDOW_DEVICES:
+    def _get_read_window(self, device: torch.device, index: int = 0) -> _ReadWindow:
+        """Return a rank's controller window while holding its lease and lock."""
+        if (
+            device not in self._read_windows
+            and len(self._read_windows) == _MAX_WINDOW_DEVICES
+        ):
             raise ValueError("Windowed GDS supports at most eight restore devices")
+        windows = self._read_windows.setdefault(device, [])
+        if index < len(windows):
+            return windows[index]
         restore_device = self.backend.restore_device
         if restore_device is None:
             raise ValueError("Windowed GDS backend requires a restore device")
+        assert self._slab_handle is not None
+        # Partition one DMA region across the backend's parallel reads.
+        capacity = _MAX_GDS_REGION // self._slab_handle.concurrent_read_windows
+        capacity -= capacity % _GDS_ALIGNMENT
         stream = torch_dev.Stream(device=restore_device)
-        buffer = self.allocate_staging_buffer(_MAX_GDS_REGION, restore_device)
+        buffer = self.allocate_staging_buffer(capacity, restore_device)
         window = _ReadWindow(buffer, stream)
-        self._read_windows[device] = window
+        windows.append(window)
         try:
             with platform_stream.stream_context(restore_device, stream):
                 self.register_gpu_buffer(buffer)

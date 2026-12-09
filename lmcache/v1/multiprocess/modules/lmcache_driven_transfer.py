@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cache, partial
 from itertools import count
 from typing import Any, Sequence
 import threading
@@ -55,6 +56,10 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     split_unfull_chunk_block_ids,
     transfer_unfull_chunk,
     trim_and_stage_unfull_chunk_block_ids,
+)
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
+    get_direct_read_batch,
+    scope_direct_read_batch,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.rocm_host_event_wait import (
@@ -1457,66 +1462,74 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             raise ValueError(
                                 "Some retained keys are missing during retrieve"
                             )
-                    for obj_group_id in range(num_object_groups):
-                        if obj_group_id in skipped_groups:
-                            continue
-                        skip = group_skips[obj_group_id]
-                        in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
-                        # Only an unfull chunk: no full chunk to read.
-                        if unfull_obj_keys and (not in_window_keys):
-                            continue
-                        if pinned_operation:
-                            found_keys = in_window_keys
-                            window_objs = [pinned_objects[k] for k in in_window_keys]
-                        else:
-                            found_keys, window_objs = (
-                                self._ctx.storage_manager.unsafe_read(
-                                    in_window_keys, l1_owners=read_owners
+                    with scope_direct_read_batch(
+                        receipts, pinned_operation
+                    ) as read_batch:
+                        for obj_group_id in range(num_object_groups):
+                            if obj_group_id in skipped_groups:
+                                continue
+                            skip = group_skips[obj_group_id]
+                            in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
+                            # Only an unfull chunk: no full chunk to read.
+                            if unfull_obj_keys and (not in_window_keys):
+                                continue
+                            if pinned_operation:
+                                found_keys = in_window_keys
+                                window_objs = [
+                                    pinned_objects[k] for k in in_window_keys
+                                ]
+                            else:
+                                found_keys, window_objs = (
+                                    self._ctx.storage_manager.unsafe_read(
+                                        in_window_keys, l1_owners=read_owners
+                                    )
                                 )
-                            )
-                        if not window_objs or found_keys != in_window_keys:
-                            logger.error("Some keys not found during retrieve!")
-                            retrieve_succeeded = False
-                            break
+                            if not window_objs or found_keys != in_window_keys:
+                                logger.error("Some keys not found during retrieve!")
+                                retrieve_succeeded = False
+                                break
 
-                        total_bytes += sum(mo.get_size() for mo in window_objs)
-                        # None-pad the skipped prefix so block-id slicing is unchanged.
-                        memory_objs: list[MemoryObj | None] = [
-                            None
-                        ] * skip + window_objs
-                        receipts.extend(
-                            cache_context.transfer_object_group(
-                                block_ids_per_group_gpu,
-                                memory_objs,
-                                object_group_id=obj_group_id,
-                                batch_size=cache_context.max_batch_size,
-                                skip_first_n_tokens=skip_first_n_tokens,
-                                direction=lmcache_native.TransferDirection.H2D,
-                                transfer_key=transfer_key,
-                                block_ids_host=gpu_block_ids,
+                            total_bytes += sum(mo.get_size() for mo in window_objs)
+                            # Pad the skipped prefix to preserve block-ID positions.
+                            memory_objs: list[MemoryObj | None] = [
+                                None
+                            ] * skip + window_objs
+                            receipts.extend(
+                                cache_context.transfer_object_group(
+                                    block_ids_per_group_gpu,
+                                    memory_objs,
+                                    object_group_id=obj_group_id,
+                                    batch_size=cache_context.max_batch_size,
+                                    skip_first_n_tokens=skip_first_n_tokens,
+                                    direction=lmcache_native.TransferDirection.H2D,
+                                    transfer_key=transfer_key,
+                                    block_ids_host=gpu_block_ids,
+                                )
+                                or ()
                             )
-                            or ()
-                        )
-                        prefetched_keys.extend(in_window_keys)
-                    if retrieve_succeeded and unfull_retained_keys:
-                        total_bytes += self._retrieve_unfull_chunk_objects(
-                            cache_context,
-                            key,
-                            unfull_retained_keys,
-                            [
-                                group
-                                for group in range(num_object_groups)
-                                if group not in skipped_groups
-                            ],
-                            unfull_block_ids,
-                            max(
-                                0,
-                                skip_first_n_tokens - num_chunks * self._ctx.chunk_size,
-                            ),
-                            receipts,
-                            pinned_objects if pinned_operation else None,
-                        )
-                        prefetched_keys.extend(unfull_retained_keys)
+                            prefetched_keys.extend(in_window_keys)
+                        if retrieve_succeeded and unfull_retained_keys:
+                            total_bytes += self._retrieve_unfull_chunk_objects(
+                                cache_context,
+                                key,
+                                unfull_retained_keys,
+                                [
+                                    group
+                                    for group in range(num_object_groups)
+                                    if group not in skipped_groups
+                                ],
+                                unfull_block_ids,
+                                max(
+                                    0,
+                                    skip_first_n_tokens
+                                    - num_chunks * self._ctx.chunk_size,
+                                ),
+                                receipts,
+                                pinned_objects if pinned_operation else None,
+                            )
+                            prefetched_keys.extend(unfull_retained_keys)
+                        if retrieve_succeeded and read_batch is not None:
+                            read_batch.flush()
                 except Exception:
                     logger.exception("Cannot retrieve keys due to exception")
                     retrieve_succeeded = False
@@ -1795,6 +1808,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             block_ids: The unfull chunk's block IDs per kernel group.
             skip_first_n_tokens: Leading tokens of the unfull chunk not to
                 write: the engine's prefix cache holds them in shared blocks.
+            receipts: Terminal I/O receipts retained by the request.
+            pinned_objects: Objects already pinned by the transaction, if any.
 
         Returns:
             The bytes copied.
@@ -1804,12 +1819,42 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 buffer (a store never keeps one that does not), or a kernel
                 group has no block for the unfull chunk.
         """
-        block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
-            cache_context,
-            block_ids,
-            key.end % self._ctx.chunk_size,
-            skip_first_n_tokens,
-        )
+
+        read_batch = get_direct_read_batch()
+
+        @cache
+        def stage_tail_block_ids() -> tuple[list[torch.Tensor], list[int], list[int]]:
+            # Reuse the shared block-ID buffer after the regular scatters enqueue.
+            return trim_and_stage_unfull_chunk_block_ids(
+                cache_context,
+                block_ids,
+                key.end % self._ctx.chunk_size,
+                skip_first_n_tokens,
+            )
+
+        def scatter(
+            obj_group_id: int,
+            memory_obj: MemoryObj,
+            object_buffer: torch.Tensor,
+            *,
+            prestaged: bool = False,
+        ) -> None:
+            block_ids_gpu, skip_blocks, lead_blocks = stage_tail_block_ids()
+            receipts.extend(
+                transfer_unfull_chunk(
+                    cache_context,
+                    block_ids_gpu,
+                    skip_blocks,
+                    lead_blocks,
+                    memory_obj,
+                    obj_group_id,
+                    object_buffer,
+                    lmcache_native.TransferDirection.H2D,
+                    **({"prestaged": True} if prestaged else {}),
+                )
+                or ()
+            )
+
         if pinned_objects is None:
             found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
                 obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
@@ -1829,19 +1874,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for obj_group_id, memory_obj, object_buffer in zip(
             obj_group_ids, memory_objs, object_buffers, strict=True
         ):
-            receipts.extend(
-                transfer_unfull_chunk(
-                    cache_context,
-                    block_ids_gpu,
-                    skip_blocks,
-                    lead_blocks,
-                    memory_obj,
-                    obj_group_id,
-                    object_buffer,
-                    lmcache_native.TransferDirection.H2D,
-                )
-                or ()
-            )
+            if read_batch is not None:
+                if read_batch.enqueue(
+                    [memory_obj],
+                    [object_buffer],
+                    partial(
+                        scatter, obj_group_id, memory_obj, object_buffer, prestaged=True
+                    ),
+                ):
+                    continue
+                read_batch.flush()
+            scatter(obj_group_id, memory_obj, object_buffer)
         return sum(memory_obj.get_size() for memory_obj in memory_objs)
 
     def _requires_io_pins(self) -> bool:

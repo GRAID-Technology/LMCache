@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 # First Party
 from lmcache import torch_dev
 from lmcache.logging import init_logger
-from lmcache.utils import EngineType
+from lmcache.utils import EngineType, round_up
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
     engine_group_layer_indices,
@@ -34,9 +34,12 @@ from lmcache.v1.common.utils import (
     normalize_and_discover_per_layer_formats,
 )
 from lmcache.v1.gpu_connector.gds_context import (
+    allocate_gds_read_workspace,
     allocate_gds_staging_buffer,
+    allocate_shared_gds_read_workspace,
     deregister_gds_gpu_buffer,
     register_gds_gpu_buffer,
+    release_gds_read_workspace,
     release_gds_staging_buffer,
 )
 from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
@@ -116,46 +119,13 @@ class _TempGPUBuffer:
         self._lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
         self._max_batch_size = max_batch_size
 
-        self._temp_buffer = allocate_gds_staging_buffer(
-            self._get_size_for_single_batch() * max_batch_size, device
-        )
-
-        # Offset map: (batch_idx, object_group_idx, kernel_group_idx) ->
-        # (byte offset in the temp buffer, size of the buffer in bytes)
-        self._offset_map: dict[tuple[int, int, int], tuple[int, int]] = {}
-
-        # (batch_idx, kernel_group_idx) -> (byte offset for the kernel group,
-        # size of the buffer in bytes).
-        self._offset_map_kernel_group_only: dict[tuple[int, int], tuple[int, int]] = {}
-
-        # (batch_idx, object_group_idx) -> (byte offset for the object group,
-        # size of the buffer in bytes)
-        self._offset_map_object_group_only: dict[tuple[int, int], tuple[int, int]] = {}
-
-        offset = 0
-        for batch_idx in range(max_batch_size):
-            for object_group_idx in range(self._kv_groups_manager.num_object_groups):
-                object_group_size = 0
-                object_group_start_offset = offset
-
-                for kernel_group_idx in self._kv_groups_manager.object_groups[
-                    object_group_idx
-                ].kernel_group_indices:
-                    key = (batch_idx, object_group_idx, kernel_group_idx)
-                    key2 = (batch_idx, kernel_group_idx)
-
-                    size = self._get_size_for_kernel_group(kernel_group_idx)
-                    self._offset_map[key] = (offset, size)
-                    self._offset_map_kernel_group_only[key2] = (offset, size)
-
-                    offset += size
-                    object_group_size += size
-
-                key3 = (batch_idx, object_group_idx)
-                self._offset_map_object_group_only[key3] = (
-                    object_group_start_offset,
-                    object_group_size,
-                )
+        # Kernel slices are relative to their object slot, regardless of its backing.
+        self._kernel_slices: dict[int, tuple[int, int, int]] = {}
+        self._object_sizes: list[int] = []
+        self._flat_offsets: dict[tuple[int, int], int] = {}
+        self._read_workspaces: dict[tuple[int, int], torch.Tensor] = {}
+        self._shared_read_workspace: torch.Tensor | None = None
+        self._unfull_read_workspace: torch.Tensor | None = None
 
         # Shape/dtype cache for kernel groups
         self._shape_cache_kernel_group: dict[int, tuple[torch.Size, torch.dtype]] = {}
@@ -167,6 +137,54 @@ class _TempGPUBuffer:
             dtype = group.dtype
             self._shape_cache_kernel_group[kernel_group_idx] = (shape, dtype)
 
+        for object_idx, group in enumerate(self._kv_groups_manager.object_groups):
+            offset = 0
+            for kernel_idx in group.kernel_group_indices:
+                shape, dtype = self._shape_cache_kernel_group[kernel_idx]
+                size = shape.numel() * dtype.itemsize
+                self._kernel_slices[kernel_idx] = (object_idx, offset, size)
+                offset += size
+            self._object_sizes.append(offset)
+
+        flat_bytes = 0
+        try:
+            self._shared_read_workspace = allocate_shared_gds_read_workspace(device)
+            shared = self._shared_read_workspace
+            unfull_bytes = self._max_unfull_chunk_bytes()
+            cursor = 0
+            if shared is not None and 0 < unfull_bytes <= shared.nbytes:
+                self._unfull_read_workspace = shared[:unfull_bytes]
+                cursor = round_up(unfull_bytes, 4096)
+            slots = [
+                (batch_idx, object_idx)
+                for batch_idx in range(max_batch_size)
+                for object_idx in range(len(self._object_sizes))
+            ]
+            if shared is not None:
+                # Fit as many object slots as possible in the remaining capacity.
+                slots.sort(key=lambda key: self._object_sizes[key[1]])
+            for key in slots:
+                size = self._object_sizes[key[1]]
+                workspace = None
+                if shared is None:
+                    workspace = allocate_gds_read_workspace(size, device)
+                else:
+                    end = cursor + round_up(size, 4096)
+                    if end <= shared.nbytes:
+                        workspace = shared[cursor : cursor + size]
+                        cursor = end
+                if workspace is None:
+                    self._flat_offsets[key] = flat_bytes
+                    flat_bytes += size
+                else:
+                    self._read_workspaces[key] = workspace
+            if self._read_workspaces and self._unfull_read_workspace is None:
+                flat_bytes = max(flat_bytes, unfull_bytes)
+            self._temp_buffer = allocate_gds_staging_buffer(flat_bytes, device)
+        except (OSError, RuntimeError, ValueError):
+            self.release_direct_read_workspaces()
+            raise
+
     # Public APIs
     @property
     def max_batch_size(self) -> int:
@@ -176,6 +194,24 @@ class _TempGPUBuffer:
     @property
     def buffer(self) -> torch.Tensor:
         """The flat staging tensor (for GDS cuFile registration)."""
+        return self._temp_buffer
+
+    def release_direct_read_workspaces(self) -> None:
+        """Release registered object slots after the context stream drains."""
+        if self._shared_read_workspace is not None:
+            release_gds_read_workspace(self._shared_read_workspace)
+            self._shared_read_workspace = None
+            self._unfull_read_workspace = None
+        else:
+            for workspace in self._read_workspaces.values():
+                release_gds_read_workspace(workspace)
+        self._read_workspaces.clear()
+
+    @property
+    def unfull_buffer(self) -> torch.Tensor:
+        """Return the staging area for an object containing lead blocks."""
+        if self._unfull_read_workspace is not None:
+            return self._unfull_read_workspace
         return self._temp_buffer
 
     def get_temp_kernel_group_buffer(
@@ -195,15 +231,17 @@ class _TempGPUBuffer:
         Raises:
             ValueError: If the batch_idx or kernel_group_idx is out of range.
         """
-        key = (batch_idx, kernel_group_idx)
-        if key not in self._offset_map_kernel_group_only:
+        if not 0 <= batch_idx < self._max_batch_size or (
+            kernel_group_idx not in self._kernel_slices
+        ):
             raise ValueError(
                 f"Invalid batch_idx {batch_idx} or kernel_group_idx {kernel_group_idx}"
             )
 
-        offset, size = self._offset_map_kernel_group_only[key]
+        object_idx, offset, size = self._kernel_slices[kernel_group_idx]
         shape, dtype = self._shape_cache_kernel_group[kernel_group_idx]
-        return self._temp_buffer[offset : offset + size].view(dtype).view(shape)
+        backing = self.get_temp_object_group_buffer(batch_idx, object_idx)
+        return backing[offset : offset + size].view(dtype).view(shape)
 
     def get_temp_object_group_buffer(
         self, batch_idx: int, object_group_idx: int
@@ -220,12 +258,17 @@ class _TempGPUBuffer:
             The temp GPU buffer for the given batch index and object group index.
         """
         key = (batch_idx, object_group_idx)
-        if key not in self._offset_map_object_group_only:
+        if not 0 <= batch_idx < self._max_batch_size or (
+            not 0 <= object_group_idx < len(self._object_sizes)
+        ):
             raise ValueError(
                 f"Invalid batch_idx {batch_idx} or object_group_idx {object_group_idx}"
             )
 
-        offset, size = self._offset_map_object_group_only[key]
+        if key in self._read_workspaces:
+            return self._read_workspaces[key]
+        offset = self._flat_offsets[key]
+        size = self._object_sizes[object_group_idx]
         return self._temp_buffer[offset : offset + size]
 
     def get_kernel_group_shape_dtype(
@@ -261,6 +304,24 @@ class _TempGPUBuffer:
         return self._get_size_for_single_batch() // self._lmcache_tokens_per_chunk
 
     # Helper functions
+    def _max_unfull_chunk_bytes(self) -> int:
+        """Size the shared flat span for objects with extra sliding-window blocks."""
+        largest = 0
+        for idx, group in enumerate(self._kv_groups_manager.object_groups):
+            lead_bytes = 0
+            for kernel_idx in group.kernel_group_indices:
+                window = self._kv_groups_manager.get_subchunk_sw_size_tokens(kernel_idx)
+                if window < self._lmcache_tokens_per_chunk:
+                    shape, dtype = self._shape_cache_kernel_group[kernel_idx]
+                    slots = self._kv_groups_manager.kernel_groups[
+                        kernel_idx
+                    ].slots_per_block
+                    lead_shape = torch.Size((*shape[:-2], slots, shape[-1]))
+                    lead_bytes += lead_shape.numel() * dtype.itemsize
+            if lead_bytes:
+                largest = max(largest, self._object_sizes[idx] + lead_bytes)
+        return min(largest, sum(self._object_sizes) * self._max_batch_size)
+
     def _get_shape_for_kernel_group(
         self,
         num_tokens: int,
@@ -440,21 +501,16 @@ class GPUCacheContext(BaseCacheContext):
             self._group_kv_pointer_lists.append(list(ptrs))
             self.group_kv_pointers_.append(list_to_gpu_tensor(ptrs, self.device_))
 
-        # Temporary GPU buffer for transfers — a single flat uint8 buffer
-        self._temp_buffer = self._make_temp_buffer(
-            kv_layer_groups_manager=self.kv_layer_groups_manager_,
-            lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
-            device=self.device_,
-            max_batch_size=4,
-            full_sw_kv=full_sw_kv,
-        )
-
-        # GPU streams
+        # Allocate and register all staging on the stream that will consume it.
         self.cuda_stream_ = torch_dev.Stream(device=self.device_)
-
-        # Register the staging buffer with the GDS cuFile context on the
-        # context's CUDA stream.
         with torch_dev.stream(self.cuda_stream_):
+            self._temp_buffer = self._make_temp_buffer(
+                kv_layer_groups_manager=self.kv_layer_groups_manager_,
+                lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
+                device=self.device_,
+                max_batch_size=4,
+                full_sw_kv=full_sw_kv,
+            )
             register_gds_gpu_buffer(self._temp_buffer.buffer)
 
         # Third Party
@@ -509,6 +565,7 @@ class GPUCacheContext(BaseCacheContext):
         """
         self.cuda_stream_.synchronize()
         with torch_dev.stream(self.cuda_stream_):
+            self._temp_buffer.release_direct_read_workspaces()
             deregister_gds_gpu_buffer(self._temp_buffer.buffer)
             release_gds_staging_buffer(self._temp_buffer.buffer)
         self._close_kv_wrappers()
@@ -595,7 +652,7 @@ class GPUCacheContext(BaseCacheContext):
             A flat uint8 view of the buffer's first ``num_bytes`` bytes, or
             None when the staging buffer is smaller than ``num_bytes``.
         """
-        staging_buffer = self._temp_buffer.buffer
+        staging_buffer = self._temp_buffer.unfull_buffer
         if num_bytes > staging_buffer.numel():
             return None
         return staging_buffer[:num_bytes]

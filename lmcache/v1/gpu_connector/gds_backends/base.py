@@ -94,6 +94,30 @@ class GDSBackend(ABC):
         return None
 
     @property
+    def direct_read_workspace_limit(self) -> int:
+        """Return the eligible read workspace size in bytes, or zero."""
+        return 0
+
+    @property
+    def read_workspace_bytes(self) -> int:
+        """Return the shared read workspace capacity per rank, or zero."""
+        return 0
+
+    @property
+    def direct_read_max_bytes_in_flight(self) -> int:
+        """Return the higher budget for batches of direct destinations, or zero."""
+        return 0
+
+    @property
+    def read_max_bytes_in_flight(self) -> int:
+        """Return the per-rank prefetch byte budget, or zero when disabled."""
+        return 0
+
+    def supports_direct_read_workspace(self, device: torch.device) -> bool:
+        """Check whether a rank can register its workspace for direct reads."""
+        return device == self.restore_device
+
+    @property
     def foreground_transfer_alignment(self) -> int:
         """Return the byte alignment of foreground write segments."""
         return 4096
@@ -244,6 +268,27 @@ class GDSHandle(ABC):
 
     def __init__(self, path: str) -> None:
         self.path = path
+
+    @property
+    def concurrent_read_windows(self) -> int:
+        """Return the number of read windows that can run concurrently per rank.
+
+        Counts above one require ``read_window`` to return a terminal receipt
+        when called from a host worker on a separately registered stream.
+        """
+        return 1
+
+    def prepare_peer_read_workspace(self, buffer: torch.Tensor) -> bool:
+        """Qualify a registered peer buffer for direct reads into this rank.
+
+        Args:
+            buffer: Registered buffer owned by a peer GPU of this slab.
+        Returns:
+            True if the storage path can retain the peer destination for DMA.
+        Raises:
+            OSError: Native registration failed unexpectedly.
+        """
+        return False
 
     def write_from_host(self, data: memoryview, offset: int, extent: int) -> None:
         """Complete a synchronous host write and initialize the extent's padding.

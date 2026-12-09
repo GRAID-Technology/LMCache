@@ -29,7 +29,7 @@ the driver and CUDA core in `docs/lmcache-gds-design.md`.
 | Operation | LMCache responsibility | Graid responsibility |
 | --- | --- | --- |
 | GPU store to GDS | Reserve an unpublished XFS slab range. Pack KV on the owning rank GPU. In producer-only mode, pad the range to complete stripes and provide the P or P/Q sidecar. | Validate the mapped range, select an eligible queue, retain DMA leases, and submit member writes and any journal I/O. |
-| GDS restore | Read through the owning rank's window on the controller GPU, validate every receipt, then copy and scatter the logical bytes to the rank's KV pages. | Build member PRPs for direct SSD DMA to the registered read window. Reconstruct missing data on the Graid GPU when the RAID group is degraded. |
+| GDS restore | Read through the owning rank's windows on the controller GPU, validate every receipt, then copy and scatter the logical bytes to the rank's KV pages. | Build member PRPs for direct SSD DMA to each registered read window. Reconstruct missing data on the Graid GPU when the RAID group is degraded. |
 | RAM-to-GDS demotion | Write from aligned RAM and keep the source readable until the full write succeeds and the GDS object is published. | Apply the appropriate parity, journaling, and member submission path for the live RAID state. |
 
 GDS-only mode uses the slab as its L1 tier. In the tagged hierarchy, RAM is
@@ -107,7 +107,7 @@ Staging allocation goes through the active GDS backend. Graid allocates a
 shareable CUDA VMM range through `graid_gds_allocate_buffer` and uses CuPy
 and DLPack to expose a torch view. The native library pads the range to
 find a physically aligned BAR window covering the request rounded to 2 MiB.
-The padded native pin is at most 32 MiB. Logical tensors retain their
+The padded native pin is at most 1 GiB. Logical tensors retain their
 requested byte length. The common context transfers slices of at most 16 MiB.
 
 After stream completion, unregister every logical slice, then call
@@ -122,8 +122,8 @@ contract.
 The SIO native library queries the driver's capability bits before opening a
 GDS context. It checks the XFS file descriptor and resolves its actual block
 device through sysfs. A prepared CUDA allocation can contain multiple
-registered logical regions. The current pin limit is 32 MiB, which allows
-up to 30 MiB of logical staging plus the 2 MiB alignment window.
+registered logical regions. The pin limit is 1 GiB, which allows
+up to 1022 MiB of logical staging plus the 2 MiB alignment window.
 
 The hardware ABI test read 24 MiB from `/mnt/graid` into a prepared CUDA buffer
 across 16 MiB and 8 MiB native regions. Both completions reported the expected
@@ -327,22 +327,126 @@ parity from that producer window. A rejected or short write leaves the
 GDS object unpublished. A controller or DG generation change requires an MP
 restart to pick up new geometry.
 
-A native restore reads into a 16 MiB window on the controller GPU. MP
-allocates one window and CUDA stream on demand per destination CUDA device
-(one device per local TP rank). Ranks can submit reads concurrently against
-the same slab. Each rank serializes reuse of its window through native
-completion and the copy into its ordinary CUDA workspace. A peer rank uses
-a same-node CUDA copy from the controller GPU. Slab shutdown drains all active
-window leases before releasing their registrations. This routing supports
-local TP=1/2/4/8. The hardware results cover TP=1 and TP=2, with TP=4 and TP=8
-hardware qualification remaining open.
+Native restores keep up to 16 MiB of native read payload in flight per rank.
+With `graid_gds_read_sync`, MP allocates up to two independently registered
+8 MiB windows and streams on demand per destination device. Large-object
+restores submit both segments to native I/O workers. Each completed segment
+is validated and copied into the rank workspace while the other window can
+service storage I/O. A peer rank uses a same-node CUDA copy from the controller
+GPU. A window can be reused after its copy completes. Different ranks retain
+separate windows.
 
-When the library exports `graid_gds_read_sync`, each windowed restore
-submits direct I/O from its rank's MP worker after fencing the window's
-controller stream. This lets native reads overlap across ranks. The registered
-buffer and stream stay leased through the terminal byte count and the CUDA
-copy into the rank workspace. Older ABI 1 libraries use the CUDA host callback
-for the same windowed path. Ordinary stream-ordered reads keep the async ABI.
+On failure, drain the outstanding native reads before releasing the rank lease.
+A terminal short read fails the restore before that segment is copied. An
+uncertain completion quarantines the slab. Shutdown drains all active leases
+before releasing registrations. Older ABI 1 libraries use one window per rank
+with a 16 MiB window and the CUDA host callback. Ordinary stream-ordered reads
+keep the async ABI.
+This routing supports local TP=1/2/4/8.
+
+Controller-local object groups that fit the default 30 MiB per-object budget
+can use an independently allocated, registered LMCache workspace as the
+read destination. A rank reads the object directly into this workspace and
+validates every aligned segment before scattering KV into the engine pages.
+The workspace owns its last-page padding. Each pinned slot replaces the
+corresponding region in the flat allocation. The remaining flat workspace
+holds all unpinned slots and has room for the largest supported unfull chunk
+with lead blocks. On healthy RAID5, the native library can also attach a
+peer rank's eligible workspace as a direct SSD DMA destination. The driver
+validates the registered VD and member topology and retains the mapping through
+member completion. A compatible Graid core can also submit healthy RAID5 reads
+through its GPU queue when SRAID runs out of resources before member commands
+are published. Both executors use the rank's pinned BAR1 destination. The rank
+uses staging when peer-read qualification is unavailable. Under the default
+per-object policy, larger groups use the windowed restore path.
+The direct path issues up to two 8 MiB reads into disjoint workspace ranges.
+It drains the rank stream before reusing a slot and joins both reads before
+the scatter can consume it.
+
+Set `read_workspace_bytes` in the Graid backend config to pin one workspace
+per TP rank in producer-only mode. For example, `167772160` reserves 160 MiB
+of DMA-usable space per rank. LMCache places 4 KiB-aligned object slots in the
+workspace and uses ordinary staging for slots that do not fit. The Graid
+registration limit includes 2 MiB of alignment padding, so a 1 GiB pin can
+expose at most 1022 MiB of usable space. The workspace capacity is independent
+of the read submission budget.
+
+Set `read_max_bytes_in_flight` in the Graid backend config to prefetch
+multiple KV objects per rank. It accepts a 4 KiB-aligned byte count. Zero
+retains the per-object restore path. A positive value requires producer-only
+mode and `graid_gds_read_sync`.
+
+The prefetch path interleaves aligned segments from the objects in a rank's
+current scatter batch. A completed direct read makes its budget available
+immediately. A completed staged read keeps its budget and controller window
+until its GPU copy finishes. The rank can then admit another segment while
+other reads are still running. The default limit is 16 MiB and eight reads
+per rank, with each transfer up to 8 MiB. On failure, the rank
+stops admission, drains outstanding work and reports the failure before the
+batch can scatter into the inference engine's KV cache.
+
+With a shared workspace and a Graid build that supports healthy RAID5 GPU-queue
+fallback, setting `read_max_bytes_in_flight` above 16 MiB enables up to 22 native
+reads per rank into direct buffers. LMCache combines nonoverlapping reader slots
+across regular and trailing chunk groups. Scatter runs after its reads validate.
+A slot reuse, owner change, or staged operation drains the pending batch first.
+Use `read_workspace_bytes=167772160` and `read_max_bytes_in_flight=167772160`
+for the 160 MiB per-rank configuration. Staged buffers retain the 16 MiB limit.
+
+At concurrency one on two H100s, 64 cached requests restored 819,200 tokens
+per rank. The completion-driven scheduler at 16 MiB per rank measured a
+44.3 ms median restore versus 20.3 ms with disk-only `fs_native`. An earlier
+wave-based run measured 45.3 ms. In separate four-request traces with the
+same prompts, the median time without a native read in flight fell from
+4.3 ms to 1.8 ms.
+
+With 160 MiB workspaces and budgets, a matched 64-request Qwen replay at
+concurrency one on the five-drive RAID5 VD restored 819,200 tokens per rank
+with MPS on. Native Graid measured 28.1 ms median and 33.0 ms p95 LMCache
+restore time, versus 22.4 ms and 25.5 ms for disk-only `fs_native`. Median
+time to first token was 381 ms and 410 ms, respectively. Four extra Graid
+replays traced 22 successful direct reads per rank per request and reached
+22 in flight on each rank, with a combined peak of 43.
+
+In a matched EvalScope run on two H100s and a five-drive RAID5 VD, the
+16 MiB budget let each rank overlap reads into three direct object workspaces.
+The zero-budget control reached one workspace per rank. Both modes restored
+819,200 tokens per rank over 64 cached requests at concurrency four. Prefetch
+changed p95 time to first token from 1.52 s to 1.27 s and averaged 400 MiB/s
+of VD reads versus 395 MiB/s in the control. Mean sampled VD queue depth was
+0.22 with prefetch and 0.21 in the control. The same workload on `fs_native`
+with direct I/O and the installed Graid driver averaged 408 MiB/s and a VD
+queue depth of 3.10, with a p95 time to first token of 1.24 s. An uncapped
+64 MiB native trial hit read I/O errors during warm-up.
+
+On two H100s with RAID5, a four-request trace recorded 32 native reads into
+these workspaces. In a separate 64-request replay at concurrency four, each
+TP rank restored 819,200 tokens. That initial prototype kept duplicate
+workspace allocations. Its successful trial used 91 vLLM KV blocks
+per rank and a 65,536-token context limit after the 126-block configuration
+ran out of CUDA memory during the initial store. The earlier staged benchmark
+used 126 blocks per rank, so its results include the effect of different
+vLLM scheduling capacity.
+
+The compact workspace kept 126 KV blocks per rank and reached four active
+requests. In a matched Qwen3.8 TP=2 test on two H100s with MPS, both modes
+used a 262,144-token context, an 8,192-token batch limit, and 64 replays at
+concurrency four. Both ranks restored 819,200 tokens in each mode. The
+direct path reported 1.23 s p95 TTFT and 189.6 output tokens/s. The staged
+path reported 1.63 s and 193.8 output tokens/s. Rank 0 p95 LMCache restore
+time was 177 ms direct and 180 ms staged. Cold-run TTFT also varied across
+the two runs, so the replay TTFT difference alone does not isolate the
+effect of removing the staging copy. A separate four-request trace captured
+48 direct read calls and confirmed two reads in flight into one workspace.
+
+A follow-up used the patched Graid driver, core and native library for both
+modes, with direct reads on TP0 and only TP1's routing varied. The trace of
+four replays recorded 48 direct native reads into TP1 and 88,400 member PRP
+pages in TP1's BAR1 range across five SSDs. In the matched 64-request replay,
+each rank restored 819,200 tokens in both modes. TP1 direct reported 1.48 s
+p95 TTFT and 189.2 output tokens/s. TP1 staged reported 1.59 s and 192.2
+output tokens/s. TP1 p95 LMCache restore time was 181 ms direct and 183 ms
+staged. Both modes reached four active requests with 126 KV blocks per rank.
 
 Move values from the former `--gds-l1-write-policy` and
 `--gds-l1-write-windows-per-rank` flags into the backend config object.

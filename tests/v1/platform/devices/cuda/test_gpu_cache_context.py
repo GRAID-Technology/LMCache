@@ -35,6 +35,7 @@ from lmcache.v1.kv_layer_groups import KVLayerGroupsManager  # noqa: E402
 pytest.importorskip("cupy", reason="GPU cache context tests require cupy")
 
 # First Party
+from lmcache.v1.platform.devices.cuda import cache_context  # noqa: E402
 from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
     GPUCacheContext,
     _TempGPUBuffer,
@@ -229,6 +230,52 @@ class TestTempGPUBufferConstruction:
     def test_max_batch_size_property(self) -> None:
         buf = _make_temp_buffer(_SINGLE_GROUP, max_batch_size=3)
         assert buf.max_batch_size == 3
+
+    @pytest.mark.parametrize("pin_all", [False, True])
+    def test_pinned_slots_replace_flat_storage(
+        self, monkeypatch: pytest.MonkeyPatch, pin_all: bool
+    ) -> None:
+        """Pinned slots replace their flat ranges while a lead block still fits."""
+        chunk = 256
+        batch = 4
+        manager = _build_manager(
+            _make_kv_tensors([_GroupSpec(num_layers=1), _GroupSpec(num_layers=1)]),
+            engine_group_infos=[
+                EngineGroupInfo(0, (0,)),
+                EngineGroupInfo(1, (1,), sw_size_tokens=64),
+            ],
+            lmcache_tokens_per_chunk=chunk,
+        )
+        # One layer of K and V, eight 64-element heads, BF16.
+        per_token = 2 * 8 * 64 * 2
+        sliding_size = per_token * 64
+        full_size = per_token * chunk
+        pinned = []
+
+        def allocate(nbytes: int, device: torch.device) -> torch.Tensor | None:
+            if not pin_all and nbytes != sliding_size:
+                return None
+            tensor = torch.empty(nbytes, device=device, dtype=torch.uint8)
+            pinned.append(tensor.data_ptr())
+            return tensor
+
+        monkeypatch.setattr(cache_context, "allocate_gds_read_workspace", allocate)
+        buf = _TempGPUBuffer(manager, chunk, _DEVICE, max_batch_size=batch)
+        expected = (64 + 16) * per_token if pin_all else batch * full_size
+        assert buf.buffer.nbytes == expected
+        for slot in range(batch):
+            for object_id, group in enumerate(manager.object_groups):
+                payload = buf.get_temp_object_group_buffer(slot, object_id)
+                shard = buf.get_temp_kernel_group_buffer(
+                    slot, group.kernel_group_indices[0]
+                )
+                assert payload.data_ptr() == shard.data_ptr()
+                in_flat = (
+                    buf.buffer.data_ptr()
+                    <= payload.data_ptr()
+                    < (buf.buffer.data_ptr() + buf.buffer.nbytes)
+                )
+                assert in_flat == (payload.data_ptr() not in pinned)
 
 
 class TestTempGPUBufferKernelGroupBuffer:

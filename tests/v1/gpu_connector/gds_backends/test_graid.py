@@ -196,6 +196,7 @@ def test_window_read_supports_terminal_status_and_older_libraries(
     backend = Backend()
     try:
         with backend.open_slab(str(tmp_path), 8192, True) as slab:
+            assert slab.concurrent_read_windows == (1 if native_status is None else 2)
             receipt = slab.read_window(4096, 4096, 0, 0, 123)
             if native_status is None:
                 native.graid_gds_read_async.assert_called_once()
@@ -248,8 +249,8 @@ def test_staging_vmm_and_failed_release_retains_owner(
 
 def test_staging_oversized_window_rejected_before_cuda_allocation(native: Mock) -> None:
     """The fixed native pin limit fails explicitly before allocating CUDA memory."""
-    with pytest.raises(ValueError, match="32 MiB"):
-        Backend().allocate_staging_buffer(32 << 20, torch.device("cuda", 0))
+    with pytest.raises(ValueError, match="1 GiB"):
+        Backend().allocate_staging_buffer(1024 << 20, torch.device("cuda", 0))
     native.graid_gds_allocate_buffer.assert_not_called()
 
 
@@ -469,3 +470,45 @@ def test_host_direct_demotion_checks_padding_and_completion(
         monkeypatch.setattr(os, "pwritev", write)
         handle.close()
         backend.close_driver()
+
+
+def test_prefetch_read_budget_is_a_producer_only_aligned_byte_count() -> None:
+    backend = Backend()
+    assert backend.read_max_bytes_in_flight == 0
+    options = {
+        "foreground_write_policy": "producer_only",
+        "read_max_bytes_in_flight": 64 << 20,
+    }
+    backend.configure(options, use_direct_io=True)
+    assert backend.read_max_bytes_in_flight == 64 << 20
+    for invalid in (-4096, True, 4097):
+        with pytest.raises(ValueError, match="read_max_bytes_in_flight"):
+            Backend.validate_config(
+                {**options, "read_max_bytes_in_flight": invalid}, use_direct_io=True
+            )
+    with pytest.raises(ValueError, match="producer_only"):
+        Backend.validate_config({"read_max_bytes_in_flight": 4096}, use_direct_io=True)
+
+
+def test_graid_shared_read_workspace_capacity() -> None:
+    """The Graid config can reserve 160 MiB independently of prefetch depth."""
+    backend = Backend()
+    backend.configure(
+        {
+            "foreground_write_policy": "producer_only",
+            "read_workspace_bytes": 160 << 20,
+            "read_max_bytes_in_flight": 16 << 20,
+        },
+        use_direct_io=True,
+    )
+    assert backend.read_workspace_bytes == 160 << 20
+    assert backend.read_max_bytes_in_flight == 16 << 20
+    assert backend.direct_read_workspace_limit == 160 << 20
+    with pytest.raises(ValueError, match="at most 1022 MiB"):
+        Backend.validate_config(
+            {
+                "foreground_write_policy": "producer_only",
+                "read_workspace_bytes": 1 << 30,
+            },
+            use_direct_io=True,
+        )

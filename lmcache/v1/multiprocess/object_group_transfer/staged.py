@@ -3,6 +3,7 @@
 as one native plan (host-memory objects only) or one batch at a time."""
 
 # Standard
+from functools import partial
 from typing import Any, Sequence
 
 # Third Party
@@ -24,6 +25,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     stage,
 )
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import get_direct_read_batch
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     resolve_chunk_range,
@@ -349,6 +351,7 @@ def run_staged_loop(
     lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
     kv_groups_manager = cache_context.kv_layer_groups_manager
     is_h2d = direction == lmcache_native.TransferDirection.H2D
+    read_batch = get_direct_read_batch() if is_h2d else None
 
     attn_desc = kv_groups_manager.get_attn_desc()
     num_objects_to_skip = 0
@@ -398,6 +401,20 @@ def run_staged_loop(
             for chunk_idx in range(first, batch_len)
         ]
 
+        if is_h2d and read_batch is not None:
+            scatter = partial(
+                _launch_batch_kernels,
+                cache_context,
+                block_ids_gpu,
+                object_group_id,
+                start_object_idx,
+                batch_len,
+                skip_tokens_in_chunk,
+                direction,
+            )
+            if read_batch.enqueue(staged_objs, staged_buffers, scatter):
+                continue
+            read_batch.flush()
         if is_h2d:
             receipts.extend(stage(engine, staged_objs, staged_buffers, direction))
 

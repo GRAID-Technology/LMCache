@@ -19,6 +19,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     split_into_runs,
 )
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import get_direct_read_batch
 from lmcache.v1.multiprocess.object_group_transfer.staged import (
     native_plan_available,
     run_object_group_transfer_plan,
@@ -68,9 +69,12 @@ def transfer_kv_per_object_group(
         NotImplementedError: If an object is owned by a peer.
     """
     receipts: list[TransferCompletion] = []
+    read_batch = get_direct_read_batch()
     for engine, start, end in split_into_runs(memory_objs):
         chunk_range = (start, end)
         is_host_memory = engine is TransferEngine.GPU_DMA
+        if read_batch is not None and engine is not TransferEngine.NVME_DMA:
+            read_batch.flush()
         if (
             is_host_memory
             and batch_memcpy_available()

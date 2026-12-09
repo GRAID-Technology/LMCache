@@ -33,7 +33,9 @@ def restore_harness(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Run public transfer APIs with CPU staging and deferred native receipts."""
     log: list[str] = []
     pending: list[Submission] = []
-    settings = SimpleNamespace(actual=16, requires_read_validation=True)
+    settings = SimpleNamespace(
+        actual=16, requires_read_validation=True, read_max_bytes_in_flight=0
+    )
     buffer = torch.empty(16, dtype=torch.uint8)
     obj = MagicMock(spec=GDSMemoryObject)
     obj.get_size.return_value = 16

@@ -692,6 +692,16 @@ verify the installation.
        ``{"foreground_write_policy":"producer_only","write_windows_per_rank":32}``
        to enable producer-only GPU writes. The window count ranges from 1
        to 32 and defaults to 32. Producer-only writes require ``O_DIRECT``.
+       Set ``"read_max_bytes_in_flight":16777216`` in the same object to
+       enable a 16 MiB per-rank read prefetch budget. With healthy RAID5 GPU-queue
+       fallback and a shared direct workspace, a higher value enables up to
+       22 concurrent direct reads per rank within that workspace. The
+       default of zero keeps per-object reads. A
+       positive value must be 4 KiB-aligned and requires ``producer_only``
+       and native synchronous reads. Set ``"read_workspace_bytes":167772160``
+       to pin one 160 MiB read workspace per rank. This 4 KiB-aligned
+       capacity is independent of the read budget and requires
+       ``producer_only``. The default of zero keeps per-object workspaces.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on

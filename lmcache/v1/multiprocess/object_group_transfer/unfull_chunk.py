@@ -215,6 +215,8 @@ def transfer_unfull_chunk(
     object_group_id: int,
     object_buffer: torch.Tensor,
     direction: "lmcache_native.TransferDirection",
+    *,
+    prestaged: bool = False,
 ) -> list[TransferCompletion]:
     """Copy one object group's unfull-chunk object to or from the GPU.
 
@@ -228,6 +230,7 @@ def transfer_unfull_chunk(
         object_buffer: The object's staging region, from
             :func:`get_unfull_chunk_staging_buffer`.
         direction: H2D (retrieve) or D2H (store).
+        prestaged: The retrieve batch has already filled the object buffer.
 
     Raises:
         NotImplementedError: If an object is owned by a peer.
@@ -273,7 +276,11 @@ def transfer_unfull_chunk(
         ]
         lead_ptrs = {}
 
-    receipts = stage(engine, [memory_obj], [object_buffer], direction) if is_h2d else []
+    receipts = (
+        stage(engine, [memory_obj], [object_buffer], direction)
+        if is_h2d and not prestaged
+        else []
+    )
     for kernel_group_id, regular_ptr in zip(
         kernel_group_ids, regular_ptrs, strict=True
     ):

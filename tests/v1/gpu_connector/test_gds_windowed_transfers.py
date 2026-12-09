@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import count
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 import ctypes
@@ -17,10 +17,16 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.gpu_connector import gds_context
-from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, Submission
+from lmcache.v1.gpu_connector import gds_context, gpu_ops
+from lmcache.v1.gpu_connector.gds_backends.base import (
+    GDSBackend,
+    GDSUncertainCompletionError,
+    Submission,
+)
 from lmcache.v1.gpu_connector.gds_context import GDSContext, SlabDirection
 from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+import lmcache.lmcache_native as lmcache_native
 
 
 class RankWorkspace(torch.Tensor):
@@ -42,8 +48,15 @@ def windowed(
     backend = Mock(spec=GDSBackend)
     backend.name = "test"
     backend.uses_windowed_transfers = True
-    backend.concurrent_write_windows = getattr(request, "param", 1)
+    write_windows, read_windows, *budget = getattr(request, "param", (1, 1))
+    backend.read_max_bytes_in_flight = budget[0] if budget else 0
+    backend.direct_read_max_bytes_in_flight = budget[1] if len(budget) > 1 else 0
+    backend.concurrent_write_windows = write_windows
     backend.restore_device = torch.device("cpu")
+    backend.direct_read_workspace_limit = 30 << 20
+    backend.supports_direct_read_workspace = Mock(
+        side_effect=lambda device: device == backend.restore_device
+    )
     backend.foreground_transfer_alignment = 12288
     backend.allocate_staging_buffer.side_effect = lambda n, d: torch.empty(
         n, dtype=torch.uint8, device=d
@@ -55,6 +68,8 @@ def windowed(
         GDSBackend.allocate_foreground_staging_group(backend, n, d, c)
     )
     handle = Mock(path="fake")
+    handle.concurrent_read_windows = read_windows
+    handle.prepare_peer_read_workspace.return_value = False
     backend.open_slab.return_value = handle
     context = GDSContext(backend)
     context.initialize(
@@ -136,7 +151,7 @@ def windowed(
 
 
 @pytest.mark.parametrize("fail", [False, True])
-@pytest.mark.parametrize("windowed", [2], indirect=True)
+@pytest.mark.parametrize("windowed", [(2, 1)], indirect=True)
 def test_one_producer_pipelines_and_drains_distinct_windows(
     windowed: SimpleNamespace, fail: bool
 ) -> None:
@@ -168,6 +183,383 @@ def slab_object(logical: int, physical: int, offset: int = 0) -> GDSMemoryObject
     obj.get_physical_size.return_value = physical
     obj.slab_offset = offset
     return obj
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 8192)], indirect=True)
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("short_read", [False, True])
+def test_nvme_stage_prefetches_multiple_objects_under_the_rank_budget(
+    windowed: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    direct: bool,
+    short_read: bool,
+) -> None:
+    """The regular batch entry point overlaps objects and drains a failed batch."""
+    page = 4096
+    logical = page - 17
+    values = [0x24, 0x46, 0x68]
+    objects = [slab_object(logical, page, n * page) for n in range(len(values))]
+    for obj in objects:
+        obj.get_l1_manager.return_value = 1
+    for i, value in enumerate(values):
+        windowed.storage[i * page : (i + 1) * page] = bytes([value]) * page
+    context = windowed.context
+    buffers = []
+    for _ in objects:
+        if direct:
+            buffer = context.allocate_direct_read_workspace(
+                logical, torch.device("cpu")
+            )
+            assert buffer is not None
+        else:
+            buffer = torch.empty(logical, dtype=torch.uint8)
+        buffers.append(buffer)
+
+    both_submitted = Barrier(2, timeout=3)
+    lock = Lock()
+    active = 0
+    peak_bytes = 0
+    offsets = []
+    completed = []
+    read = windowed.handle.read_window.side_effect
+
+    def transfer(
+        base: int, size: int, offset: int, buf_offset: int, stream: int
+    ) -> Submission:
+        nonlocal active, peak_bytes
+        with lock:
+            active += size
+            peak_bytes = max(peak_bytes, active)
+            offsets.append(offset)
+        if offset < 2 * page:
+            both_submitted.wait()
+        try:
+            return read(base, size, offset, buf_offset, stream)
+        finally:
+            with lock:
+                active -= size
+                completed.append(offset)
+
+    if short_read:
+        windowed.settings.fail_offset = 0
+    windowed.handle.read_window.side_effect = transfer
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.object_group_transfer.nvme_dma.get_l1_gds_context",
+        lambda owner: context,
+    )
+    engine = NvmeDmaEngine()
+    if short_read:
+        with pytest.raises(OSError, match="completed.*expected"):
+            engine.stage(objects, buffers, lmcache_native.TransferDirection.H2D)
+        assert {0, page}.issubset(completed)
+        assert active == 0
+    else:
+        receipts = engine.stage(objects, buffers, lmcache_native.TransferDirection.H2D)
+        assert len(receipts) == len(objects)
+        assert all(
+            torch.all(buf == val) for buf, val in zip(buffers, values, strict=True)
+        )
+    assert peak_bytes == 2 * page
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 4096)], indirect=True)
+def test_nvme_stage_splits_one_object_larger_than_the_prefetch_budget(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A small budget also bounds reads of a lone object and its final padding."""
+    page = 4096
+    logical = page * 3 - 17
+    windowed.storage[: page * 3] = b"\x6b" * (page * 3)
+    workspace = torch.empty(logical, dtype=torch.uint8)
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.object_group_transfer.nvme_dma.get_l1_gds_context",
+        lambda owner: windowed.context,
+    )
+    receipts = NvmeDmaEngine().stage(
+        [slab_object(logical, page * 3)],
+        [workspace],
+        lmcache_native.TransferDirection.H2D,
+    )
+    assert len(receipts) == 1
+    receipts[0].validate()
+    assert all(count == page for _, _, count in windowed.operations)
+    assert [offset for _, offset, _ in windowed.operations] == [0, page, 2 * page]
+    assert torch.all(workspace == 0x6B)
+
+
+@pytest.mark.parametrize(
+    "windowed", [(1, 2, 16 << 20), (1, 2, 64 << 20)], indirect=True
+)
+@pytest.mark.parametrize("direct", [False, True])
+def test_read_prefetch_refills_on_completion_under_the_rank_cap(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, direct: bool
+) -> None:
+    """Refill after the second read while its earlier sibling still owns budget."""
+    segment = 8 << 20
+    device = torch.device("cpu")
+    read = windowed.handle.read_window.side_effect
+    first_pair = Barrier(2, timeout=3)
+    third_started = Event()
+    second_window = None
+    active_bytes = peak_bytes = 0
+    lock = Lock()
+    objects = [slab_object(segment, segment, i * segment) for i in range(3)]
+    workspaces = []
+    for i, obj in enumerate(objects):
+        obj.get_l1_manager.return_value = 1
+        windowed.storage[i * segment : (i + 1) * segment] = bytes([i + 1]) * segment
+        if direct:
+            workspace = windowed.context.allocate_direct_read_workspace(segment, device)
+            assert workspace is not None
+        else:
+            workspace = torch.empty(segment, dtype=torch.uint8)
+        workspaces.append(workspace)
+
+    def transfer(
+        base: int, size: int, offset: int, buf_offset: int, stream: int
+    ) -> Submission:
+        nonlocal active_bytes, peak_bytes, second_window
+        with lock:
+            active_bytes += size
+            peak_bytes = max(peak_bytes, active_bytes)
+        try:
+            if offset == 0:
+                first_pair.wait()
+                assert third_started.wait(3), "refill waited for the earlier read"
+            elif offset == segment:
+                second_window = base
+                first_pair.wait()
+            else:
+                try:
+                    if not direct:
+                        assert base == second_window
+                        assert windowed.synchronized == [device, device]
+                finally:
+                    third_started.set()
+            return read(base, size, offset, buf_offset, stream)
+        finally:
+            with lock:
+                active_bytes -= size
+
+    windowed.handle.read_window.side_effect = transfer
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.object_group_transfer.nvme_dma.get_l1_gds_context",
+        lambda owner: windowed.context,
+    )
+    receipts = NvmeDmaEngine().stage(
+        objects, workspaces, lmcache_native.TransferDirection.H2D
+    )
+    assert len(receipts) == 3
+    for receipt in receipts:
+        receipt.validate()
+    assert peak_bytes == 2 * segment
+    assert all(torch.all(buf == val) for val, buf in enumerate(workspaces, start=1))
+
+
+@pytest.mark.parametrize("windowed", [(1, 2), (1, 2, 16 << 20)], indirect=True)
+def test_restore_into_an_interior_workspace_slice(
+    windowed: SimpleNamespace,
+) -> None:
+    """A slice spanning a native region boundary uses its original pin."""
+    context = windowed.context
+    pool = context.allocate_direct_read_workspace(20 << 20, torch.device("cpu"))
+    assert pool is not None
+    offset, length = (16 << 20) - 4096, 8192
+    view = pool[offset : offset + length]
+    windowed.storage[:length] = b"\x42" * length
+    obj = slab_object(length, length)
+    if windowed.backend.read_max_bytes_in_flight:
+        (completion,) = context.prefetch_reads([(obj, view)])
+    else:
+        completion = context.transfer_async(obj, view, SlabDirection.READ)
+    completion.validate()
+    assert torch.all(view == 0x42)
+    assert windowed.backend.allocate_staging_buffer.call_count == 1
+    context.release_direct_read_workspace(pool)
+
+
+@pytest.mark.parametrize("short_read", [False, True])
+@pytest.mark.parametrize("windowed", [(1, 2)], indirect=True)
+def test_controller_restore_targets_the_registered_workspace(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, short_read: bool
+) -> None:
+    """Disjoint DMA segments overlap and target the padded workspace directly."""
+    logical = (16 << 20) + 17
+    extent = (16 << 20) + 4096
+    windowed.storage[:extent] = b"\x76" * extent
+    first_pair = Barrier(2, timeout=3)
+    reads = count()
+
+    def wait_for_overlap() -> None:
+        if next(reads) < 2:
+            first_pair.wait()
+
+    windowed.settings.before_read = wait_for_overlap
+    if short_read:
+        windowed.settings.fail_offset = 0
+    context = windowed.context
+    workspace = context.allocate_direct_read_workspace(logical, torch.device("cpu"))
+    assert workspace is not None and workspace.numel() == logical
+    monkeypatch.setattr(gpu_ops, "get_l1_gds_context", lambda owner: context)
+    obj = slab_object(logical, extent)
+
+    if short_read:
+        with pytest.raises(OSError, match="completed.*expected"):
+            gpu_ops.lmcache_memcpy_async_h2d(obj, workspace)
+    else:
+        completion = gpu_ops.lmcache_memcpy_async_h2d(obj, workspace)
+        assert completion is not None
+        completion.validate()
+        assert torch.all(workspace == 0x76)
+
+    ranges = sorted(
+        (base + buf_offset - workspace.data_ptr(), size, file_offset)
+        for base, size, file_offset, buf_offset, _ in (
+            call.args for call in windowed.handle.read_window.call_args_list
+        )
+    )
+    expected = [(0, 8 << 20, 0), (8 << 20, 8 << 20, 8 << 20)]
+    if not short_read:
+        expected.append((16 << 20, 4096, 16 << 20))
+    assert ranges == expected
+    assert workspace[8 << 20].item() == 0x76
+    assert windowed.backend.allocate_staging_buffer.call_count == 1
+    context.release_direct_read_workspace(workspace)
+
+
+@pytest.mark.parametrize("windowed", [(1, 2)], indirect=True)
+def test_direct_read_workspace_requires_an_eligible_local_gpu_allocation(
+    windowed: SimpleNamespace,
+) -> None:
+    """Peer GPUs and objects above the pin limit keep their staging path."""
+    assert (
+        windowed.context.allocate_direct_read_workspace(4096, torch.device("cuda", 1))
+        is None
+    )
+    assert (
+        windowed.context.allocate_direct_read_workspace(
+            (30 << 20) + 1, torch.device("cpu")
+        )
+        is None
+    )
+    windowed.backend.allocate_staging_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("windowed", [(1, 2)], indirect=True)
+@pytest.mark.parametrize("qualified", [True, False])
+def test_peer_read_workspace_requires_native_qualification(
+    windowed: SimpleNamespace, qualified: bool
+) -> None:
+    """A peer slot is usable only after its slab accepts the DMA destination."""
+    windowed.backend.restore_device = torch.device("cuda", 0)
+    windowed.backend.supports_direct_read_workspace.side_effect = None
+    windowed.backend.supports_direct_read_workspace.return_value = True
+    windowed.handle.prepare_peer_read_workspace.return_value = qualified
+    context = windowed.context
+    workspace = context.allocate_direct_read_workspace(4096, torch.device("cpu"))
+    if qualified:
+        assert workspace is not None
+        windowed.storage[:4096] = b"\x6a" * 4096
+        context.transfer_async(slab_object(4096, 4096), workspace, SlabDirection.READ)
+        assert torch.all(workspace == 0x6A)
+        assert windowed.handle.read_window.call_args.args[0] == workspace.data_ptr()
+        context.release_direct_read_workspace(workspace)
+    else:
+        assert workspace is None
+    windowed.handle.prepare_peer_read_workspace.assert_called_once()
+    windowed.backend.release_staging_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("windowed", [(1, 2)], indirect=True)
+def test_rank_restore_pipelines_storage_and_preserves_payload(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GDS KV restore submits both segments before either native read returns."""
+    window_bytes = 8 << 20
+    extent = 2 * window_bytes + 4096
+    logical = 2 * window_bytes + 17
+    windowed.storage[:window_bytes] = b"\x43" * window_bytes
+    windowed.storage[window_bytes : 2 * window_bytes] = b"\x55" * window_bytes
+    windowed.storage[2 * window_bytes : extent] = b"\x76" * 4096
+    first_pair = Barrier(2, timeout=3)
+    reads = count()
+
+    def wait_for_overlap() -> None:
+        if next(reads) < 2:
+            first_pair.wait()
+
+    windowed.settings.before_read = wait_for_overlap
+    monkeypatch.setattr(gpu_ops, "get_l1_gds_context", lambda owner: windowed.context)
+    workspace = torch.empty(logical, dtype=torch.uint8)
+
+    completion = gpu_ops.lmcache_memcpy_async_h2d(
+        slab_object(logical, extent), workspace
+    )
+
+    assert completion is not None
+    completion.validate()
+    assert torch.all(workspace[:window_bytes] == 0x43)
+    assert torch.all(workspace[window_bytes : 2 * window_bytes] == 0x55)
+    assert torch.all(workspace[2 * window_bytes :] == 0x76)
+    calls = windowed.handle.read_window.call_args_list
+    assert len({call.args[0] for call in calls}) == 2
+    assert len({call.args[-1] for call in calls}) == 2
+    assert sorted(call.args[1] for call in calls) == [4096, window_bytes, window_bytes]
+
+
+@pytest.mark.parametrize("windowed", [(1, 2), (1, 2, 16 << 20)], indirect=True)
+@pytest.mark.parametrize("uncertain", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+def test_rank_restore_drains_other_read_on_short_completion(
+    windowed: SimpleNamespace, uncertain: bool, direct: bool
+) -> None:
+    """Drain sibling DMA and quarantine only when completion is uncertain."""
+    window_bytes = 8 << 20
+    extent = window_bytes + 4096
+    both_submitted = Barrier(2, timeout=3)
+    sibling_finished = Event()
+    read = windowed.handle.read_window.side_effect
+    windowed.settings.fail_offset = 0
+
+    def complete(
+        base: int, size: int, offset: int, buf_offset: int, stream: int
+    ) -> Submission:
+        both_submitted.wait()
+        if offset:
+            sibling_finished.set()
+            if uncertain:
+                raise GDSUncertainCompletionError("DMA lease did not drain")
+        return read(base, size, offset, buf_offset, stream)
+
+    windowed.handle.read_window.side_effect = complete
+    if direct:
+        workspace = windowed.context.allocate_direct_read_workspace(
+            extent, torch.device("cpu")
+        )
+        assert workspace is not None
+        workspace.fill_(0xAA)
+    else:
+        workspace = torch.full((extent,), 0xAA, dtype=torch.uint8)
+    obj = slab_object(extent, extent)
+
+    def restore() -> None:
+        if windowed.backend.read_max_bytes_in_flight:
+            windowed.context.prefetch_reads([(obj, workspace)])
+        else:
+            windowed.context.transfer_async(obj, workspace, SlabDirection.READ)
+
+    if uncertain:
+        with pytest.raises(GDSUncertainCompletionError):
+            restore()
+    else:
+        with pytest.raises(OSError, match="completed.*expected"):
+            restore()
+    assert sibling_finished.is_set()
+    if not direct:
+        assert torch.all(workspace[:window_bytes] == 0xAA)
+    if uncertain:
+        with pytest.raises(OSError, match="quarantined"):
+            restore()
 
 
 @pytest.mark.parametrize("ranks", [1, 2, 4, 8])
@@ -358,3 +750,65 @@ def test_uncertain_windowed_write_quarantines_foreground_and_host_io(
     with memoryview(bytearray(4096)) as source:
         with pytest.raises(OSError, match="quarantined"):
             windowed.context.write_from_host(obj, source)
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 24 << 20, 24 << 20)], indirect=True)
+def test_combined_direct_batches_fill_22_slots_before_scatter(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Distinct slots from successive groups can be DMA destinations together."""
+    from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
+
+    size = 1 << 20
+    device = torch.device("cpu")
+    context = windowed.context
+    workspace = context.allocate_direct_read_workspace(22 * size, device)
+    assert workspace is not None
+    monkeypatch.setattr(nvme_dma, "get_l1_gds_context", lambda owner: context)
+    objects = [slab_object(size, size, index * size) for index in range(22)]
+    for obj in objects:
+        obj.get_l1_manager.return_value = 1
+    buffers = [workspace[i * size : (i + 1) * size] for i in range(22)]
+    windowed.storage[: 22 * size] = b"\x6d" * (22 * size)
+    concurrent = Barrier(22, timeout=6)
+    windowed.settings.before_read = concurrent.wait
+    received = []
+    scattered = []
+    batch = nvme_dma.DirectReadBatch(received)
+    assert batch.enqueue(objects[:16], buffers[:16], lambda: scattered.append(0))
+    assert batch.enqueue(objects[16:], buffers[16:], lambda: scattered.append(1))
+    assert not scattered
+    batch.flush()
+    assert scattered == [0, 1]
+    assert len(received) == 22
+    assert torch.all(workspace == 0x6D)
+    context.release_direct_read_workspace(workspace)
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 24 << 20, 24 << 20)], indirect=True)
+def test_combined_direct_batches_scatter_before_overwriting_a_slot(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reused slot drains its previous contents before accepting more DMA."""
+    from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
+
+    context = windowed.context
+    workspace = context.allocate_direct_read_workspace(4096, torch.device("cpu"))
+    assert workspace is not None
+    monkeypatch.setattr(nvme_dma, "get_l1_gds_context", lambda owner: context)
+    first = slab_object(4096, 4096)
+    second = slab_object(4096, 4096, 4096)
+    first.get_l1_manager.return_value = second.get_l1_manager.return_value = 1
+    windowed.storage[:8192] = b"\x04" * 4096 + b"\x09" * 4096
+    observed = []
+    batch = nvme_dma.DirectReadBatch([])
+    assert batch.enqueue(
+        [first], [workspace], lambda: observed.append(workspace[0].item())
+    )
+    assert batch.enqueue(
+        [second], [workspace], lambda: observed.append(workspace[0].item())
+    )
+    assert observed == [4]
+    batch.flush()
+    assert observed == [4, 9]
+    context.release_direct_read_workspace(workspace)
