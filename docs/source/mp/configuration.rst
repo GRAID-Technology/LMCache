@@ -695,7 +695,8 @@ verify the installation.
        Set ``"read_max_bytes_in_flight":16777216`` in the same object to
        enable a 16 MiB per-rank read prefetch budget. With healthy RAID5 GPU-queue
        fallback and a shared direct workspace, a higher value enables up to
-       22 concurrent direct reads per rank within that workspace. The
+       22 concurrent direct reads per rank within that workspace. With a
+       compatible native library, those reads use batched Linux AIO. The
        default of zero keeps per-object reads. A
        positive value must be 4 KiB-aligned and requires ``producer_only``
        and native synchronous reads. Set ``"read_workspace_bytes":167772160``

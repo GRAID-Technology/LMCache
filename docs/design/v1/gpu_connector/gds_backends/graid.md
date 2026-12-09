@@ -393,6 +393,37 @@ A slot reuse, owner change, or staged operation drains the pending batch first.
 Use `read_workspace_bytes=167772160` and `read_max_bytes_in_flight=167772160`
 for the 160 MiB per-rank configuration. Staged buffers retain the 16 MiB limit.
 
+When the native library exports `graid_gds_read_batch_sync`, LMCache submits
+eligible direct segments in batches of up to 22. The 160 MiB workspace and
+the configured byte budget still bound each rank. Eight shared native CPU
+workers submit Linux AIO for both ranks. Each rank's existing MP worker
+collects completions in its native call. LMCache starts the next batch after
+validating the current batch's receipts. It schedules the KV scatter after
+all reads for the scatter have completed.
+
+The library uses the registered GPU alias and the slab's `O_DIRECT` file
+descriptor. Graid keeps the same member DMA path on SRAID and on GPU-queue
+fallback. The library retains accepted reads' mappings until completion and
+quarantines uncertain transfers. Staged reads and older native libraries use
+the caller-thread read path described above.
+
+The matched Qwen3.8-Flash-Next TP=2 replay used MPS on two H100s, an
+8,192-token batch limit, and 160 MiB read workspaces on a five-drive RAID5 VD.
+The 64 cached prompts ran at concurrency four on `/mnt/graid` and restored
+819,200 tokens per rank in both runs. Both runs completed without preemptions.
+
+| Cached replay metric | Synchronous reads | Native AIO |
+| --- | ---: | ---: |
+| Output throughput (tokens/s) | 195.4 | 193.7 |
+| TTFT p50 / p95 (ms) | 828 / 1,471 | 833 / 1,268 |
+| VD read throughput (MiB/s) | 409.3 | 406.2 |
+| VD queue depth, mean / sampled peak | 3.22 / 175 | 5.64 / 252 |
+
+A separate 12-request replay traced 528 completed AIO reads on eight
+submitter threads. Both ranks reached 22 outstanding reads at the same time.
+Member DMA targeted both rank workspaces through SRAID and the Graid GPU
+queue. Cross-node P2P testing remains deferred.
+
 At concurrency one on two H100s, 64 cached requests restored 819,200 tokens
 per rank. The completion-driven scheduler at 16 MiB per rank measured a
 44.3 ms median restore versus 20.3 ms with disk-only `fs_native`. An earlier

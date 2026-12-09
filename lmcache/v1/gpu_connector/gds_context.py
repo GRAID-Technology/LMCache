@@ -36,6 +36,7 @@ from lmcache.v1.gpu_connector.gds_backends.base import (
     GDSBackend,
     GDSHandle,
     GDSUncertainCompletionError,
+    ReadSegment,
     Submission,
 )
 from lmcache.v1.memory_management import GDSMemoryObject
@@ -374,7 +375,10 @@ class GDSContext:
             if read_windows > 1:
                 prefetch_reads = (
                     _MAX_DIRECT_PREFETCH_READS_PER_RANK
-                    if self._backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+                    if (
+                        self._backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+                        and self._slab_handle.supports_read_batch is not True
+                    )
                     else _MAX_PREFETCH_READS_PER_RANK
                     if self._backend.read_max_bytes_in_flight
                     else read_windows
@@ -995,6 +999,11 @@ class GDSContext:
         if any(target.direct is not None for target in targets):
             with self._registry_lock:
                 self._register_stream_locked(raw_stream)
+        if (
+            max_pending == _MAX_DIRECT_PREFETCH_READS_PER_RANK
+            and self._slab_handle.supports_read_batch is True
+        ):
+            return self._prefetch_direct_batches(targets, budget, capacity, raw_stream)
         remaining = deque(
             (idx, 0) for idx, target in enumerate(targets) if target.extent
         )
@@ -1091,6 +1100,66 @@ class GDSContext:
                         segments, key=lambda entry: entry[0]
                     )
                 )
+            )
+            for segments in receipts
+        ]
+
+    def _prefetch_direct_batches(
+        self,
+        targets: Sequence[_PrefetchTarget],
+        budget: int,
+        segment_capacity: int,
+        raw_stream: int,
+    ) -> list[GDSCompletion]:
+        """Drain bounded batches in native AIO using the registered destinations."""
+        assert self._slab_handle is not None
+        remaining = deque(
+            (idx, 0) for idx, target in enumerate(targets) if target.extent
+        )
+        receipts: list[list[tuple[int, Submission, int]]] = [[] for _ in targets]
+        while remaining:
+            segments: list[ReadSegment] = []
+            locations: list[tuple[int, int]] = []
+            available = budget
+            while remaining and len(segments) < _MAX_DIRECT_PREFETCH_READS_PER_RANK:
+                idx, offset = remaining[0]
+                target = targets[idx]
+                assert target.direct is not None
+                base, buf_offset, region_size = self._resolve_buffer(
+                    target.direct[offset:]
+                )
+                size = min(
+                    segment_capacity,
+                    target.extent - offset,
+                    region_size - buf_offset,
+                    budget,
+                )
+                if size > available:
+                    break
+                segments.append(
+                    ReadSegment(base, size, target.file_offset + offset, buf_offset)
+                )
+                locations.append((idx, offset))
+                available -= size
+                remaining.popleft()
+                if offset + size < target.extent:
+                    remaining.append((idx, offset + size))
+
+            with self._window_condition:
+                self._check_window_health()
+            completed = self._slab_handle.read_batch(segments, raw_stream)
+            # Any uncertain sibling must poison the workspace even if a
+            # different sibling already returned a terminal error.
+            for submission in completed:
+                _ = submission.bytes_done
+            for (idx, offset), submission, segment in zip(
+                locations, completed, segments, strict=True
+            ):
+                GDSCompletion(((submission, segment.size),)).validate()
+                receipts[idx].append((offset, submission, segment.size))
+        return [
+            GDSCompletion(
+                tuple((submission, size) for _, submission, size in sorted(segments))
             )
             for segments in receipts
         ]

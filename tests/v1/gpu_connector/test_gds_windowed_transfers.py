@@ -2,7 +2,7 @@
 """Windowed GDS transfers preserve logical bytes across bounded DMA slots."""
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -812,3 +812,50 @@ def test_combined_direct_batches_scatter_before_overwriting_a_slot(
     batch.flush()
     assert observed == [4, 9]
     context.release_direct_read_workspace(workspace)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("windowed", [(1, 2, 24 << 20, 24 << 20)], indirect=True)
+def test_registered_read_prefetch_uses_one_native_batch(
+    windowed: SimpleNamespace, short: bool
+) -> None:
+    """Send all 22 direct segments to the native backend and validate receipts."""
+    ctx = windowed.context
+    size = 1 << 20
+    workspace = ctx.allocate_direct_read_workspace(22 * size, torch.device("cpu"))
+    assert workspace is not None
+    io = windowed.handle
+    io.supports_read_batch = True
+    windowed.storage[: 22 * size] = b"\x71" * (22 * size)
+    pairs = [
+        (slab_object(size, size, i * size), workspace[i * size : (i + 1) * size])
+        for i in range(22)
+    ]
+
+    def batch(segments: Sequence[SimpleNamespace], stream: int) -> list[Submission]:
+        receipts = []
+        for i, segment in enumerate(segments):
+            assert segment.size == size
+            data = windowed.storage[
+                segment.file_offset : segment.file_offset + segment.size
+            ]
+            ctypes.memmove(
+                segment.buf_base + segment.buf_offset, bytes(data), segment.size
+            )
+            receipt = Submission(segment.size, segment.file_offset, segment.buf_offset)
+            receipt.result.value = segment.size - (4096 if short and i == 21 else 0)
+            receipts.append(receipt)
+        return receipts
+
+    io.read_batch.side_effect = batch
+    if short:
+        with pytest.raises(OSError, match="completed"):
+            ctx.prefetch_reads(pairs)
+    else:
+        receipts = ctx.prefetch_reads(pairs)
+        assert len(receipts) == 22
+        assert torch.all(workspace == 0x71)
+    io.read_batch.assert_called_once()
+    assert len(io.read_batch.call_args.args[0]) == 22
+    io.read_window.assert_not_called()
+    ctx.release_direct_read_workspace(workspace)

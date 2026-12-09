@@ -3,6 +3,8 @@
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from dataclasses import dataclass
 from types import TracebackType
 from typing import ClassVar
 import ctypes
@@ -16,6 +18,16 @@ from lmcache.v1.gpu_connector.gds_backends._driver import SharedDriver
 
 class GDSUncertainCompletionError(RuntimeError):
     """The backend cannot prove that DMA consumers released the transfer ranges."""
+
+
+@dataclass(frozen=True)
+class ReadSegment:
+    """One aligned read into a registered logical region."""
+
+    buf_base: int
+    size: int
+    file_offset: int
+    buf_offset: int
 
 
 class Submission:
@@ -277,6 +289,27 @@ class GDSHandle(ABC):
         when called from a host worker on a separately registered stream.
         """
         return 1
+
+    @property
+    def supports_read_batch(self) -> bool:
+        """Return whether this handle submits terminal native direct-read batches."""
+        return False
+
+    def read_batch(
+        self, segments: Sequence[ReadSegment], raw_stream: int
+    ) -> list[Submission]:
+        """Wait for a batch of reads into disjoint registered destinations.
+
+        Args:
+            segments: Direct read segments within one GPU workspace.
+            raw_stream: The registered CUDA stream ordering this batch.
+        Returns:
+            Terminal receipts in segment order.
+        Raises:
+            NotImplementedError: The backend has no native batch implementation.
+            OSError: Batch admission failed.
+        """
+        raise NotImplementedError
 
     def prepare_peer_read_workspace(self, buffer: torch.Tensor) -> bool:
         """Qualify a registered peer buffer for direct reads into this rank.

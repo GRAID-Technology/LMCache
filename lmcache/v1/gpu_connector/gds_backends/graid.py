@@ -2,7 +2,7 @@
 """Explicit Graid AE XFS direct-I/O backend using libgraid_gds ABI version 1."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import cast
@@ -25,6 +25,7 @@ from lmcache.v1.gpu_connector.gds_backends.base import (
     GDSBackend,
     GDSHandle,
     GDSUncertainCompletionError,
+    ReadSegment,
     Submission,
 )
 
@@ -133,6 +134,15 @@ def _check(result: int, operation: str) -> None:
         raise OSError(-result, f"{operation}: {os.strerror(-result)}")
 
 
+class _NativeReadSegment(ctypes.Structure):
+    _fields_ = (
+        ("base", ctypes.c_void_p),
+        ("size", ctypes.c_size_t),
+        ("file_offset", ctypes.c_int64),
+        ("buffer_offset", ctypes.c_int64),
+    )
+
+
 def _declare_signatures(lib: ctypes.CDLL) -> None:
     """Declare ABI-1 native signatures; reject missing symbols at startup."""
     lib.graid_gds_abi_version.argtypes = []
@@ -175,6 +185,16 @@ def _declare_signatures(lib: ctypes.CDLL) -> None:
     if read_sync is not None:
         read_sync.argtypes = io_args
         read_sync.restype = ctypes.c_int
+    read_batch = getattr(lib, "graid_gds_read_batch_sync", None)
+    if read_batch is not None:
+        read_batch.argtypes = (
+            ctypes.c_int,
+            ctypes.POINTER(_NativeReadSegment),
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+        )
+        read_batch.restype = ctypes.c_int
     prepare_peer_read = getattr(lib, "graid_gds_prepare_peer_read", None)
     if prepare_peer_read is not None:
         prepare_peer_read.argtypes = (ctypes.c_int, ctypes.c_void_p)
@@ -705,6 +725,7 @@ class AsyncHandle(GDSHandle):
         self._fd = fd
         self._parity_sidecars = parity_sidecars
         self._read_sync = getattr(library, "graid_gds_read_sync", None)
+        self._read_batch = getattr(library, "graid_gds_read_batch_sync", None)
 
     @property
     def fd(self) -> int:
@@ -715,6 +736,43 @@ class AsyncHandle(GDSHandle):
     def concurrent_read_windows(self) -> int:
         """Double-buffer synchronous reads and keep legacy callbacks serial."""
         return 2 if self._read_sync is not None else 1
+
+    @property
+    def supports_read_batch(self) -> bool:
+        """Return whether the library exports the direct AIO batch operation."""
+        return self._read_batch is not None
+
+    def read_batch(
+        self, segments: Sequence[ReadSegment], raw_stream: int
+    ) -> list[Submission]:
+        """Wait for native AIO and preserve each terminal result in input order."""
+        if self._read_batch is None:
+            raise NotImplementedError
+        native = (_NativeReadSegment * len(segments))(
+            *(
+                _NativeReadSegment(
+                    segment.buf_base,
+                    segment.size,
+                    segment.file_offset,
+                    segment.buf_offset,
+                )
+                for segment in segments
+            )
+        )
+        results = (ctypes.c_int64 * len(segments))()
+        receipts = [
+            _GraidLeaseSubmission(segment.size, segment.file_offset, segment.buf_offset)
+            for segment in segments
+        ]
+        _check(
+            self._read_batch(
+                self.fd, native, len(segments), ctypes.c_void_p(raw_stream), results
+            ),
+            "submit direct read batch",
+        )
+        for receipt, result in zip(receipts, results, strict=True):
+            receipt.result.value = result
+        return receipts
 
     def prepare_peer_read_workspace(self, buffer: torch.Tensor) -> bool:
         """Attach the peer buffer to this VD before publishing the workspace."""
