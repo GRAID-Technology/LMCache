@@ -303,6 +303,7 @@ class LookupModule(DiscoverableModule):
         # The engine-covered prefix is never looked up, so it is excluded from
         # the hit-rate denominator and reported separately.
         looked_up_tokens = requested_tokens - start_chunk * chunk_size
+        self._ctx.lookup_read_prefetch.discard(key.request_id)
         session.begin_lookup(key)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
@@ -828,6 +829,15 @@ class LookupModule(DiscoverableModule):
                 tuple(range(job.attn_desc.num_object_groups)),
                 l1_owners,
                 read_deadline=read_deadline,
+            )
+
+        lookup_key = job.unfull_chunk_lookup_key
+        if lookup_key is not None and l1_owners:
+            replication = self._ctx.layout_desc_registry.find_shard_replication_desc(
+                lookup_key.model_name, lookup_key.world_size
+            )
+            self._ctx.lookup_read_prefetch.start(
+                lookup_key, l1_owners, replication, read_deadline
             )
 
         chunk_size = job.chunk_size

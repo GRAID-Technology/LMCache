@@ -515,6 +515,35 @@ class GDSContext:
                 self.release_staging_buffer(allocation)
                 del self._direct_read_workspaces[base]
 
+    @property
+    def supports_lookup_prefetch(self) -> bool:
+        """Whether a configured rank workspace can use the native AIO batch ABI."""
+        handle = self._slab_handle
+        return (
+            handle is not None
+            and handle.supports_read_batch
+            and self.backend.read_workspace_bytes > 0
+            and self.backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+        )
+
+    def allocate_lookup_prefetch_workspace(
+        self, device: torch.device
+    ) -> torch.Tensor | None:
+        """Register a rank's dedicated lookup workspace on the current stream.
+
+        Args:
+            device: Device that will consume the prefetched data.
+        Returns:
+            A registered workspace or None when native AIO is unavailable.
+        Raises:
+            OSError: Allocation or registration fails.
+        """
+        if not self.supports_lookup_prefetch:
+            return None
+        return self.allocate_direct_read_workspace(
+            self.backend.read_workspace_bytes, device
+        )
+
     def register_gpu_buffer(self, buffer: torch.Tensor) -> None:
         """Register a staging buffer (and its stream) with the GDS library.
 

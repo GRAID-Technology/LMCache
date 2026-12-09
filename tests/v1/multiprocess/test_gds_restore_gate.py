@@ -120,6 +120,35 @@ def test_restore_checks_read_before_scatter(
         assert h.log == ["read", "complete"]
 
 
+def test_restore_scatters_from_the_lookup_workspace(
+    restore_harness: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ready lookup object supplies the kernel pointer without another read."""
+    h = restore_harness
+    ready = torch.empty_like(h.buffer)
+    h.cc.get_temp_kernel_group_buffer.return_value = h.buffer[4:]
+    transfer = MagicMock()
+    monkeypatch.setattr(staged.device_ops, "multi_layer_block_kv_transfer", transfer)
+
+    with nvme_dma.scope_direct_read_batch([], True, prefetched={h.obj: ready}) as batch:
+        transfer_kv_per_object_group(
+            h.cc,
+            [torch.arange(4)],
+            [h.obj],
+            0,
+            2,
+            0,
+            H2D,
+            transfer_key="lookup-restore",
+        )
+        assert batch is not None
+        batch.flush()
+
+    assert h.log == []
+    transfer.assert_called_once()
+    assert transfer.call_args.args[1] == [ready.data_ptr() + 4]
+
+
 @pytest.mark.parametrize(
     "required,direction,expected",
     [

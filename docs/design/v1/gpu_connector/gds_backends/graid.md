@@ -407,6 +407,48 @@ fallback. The library retains accepted reads' mappings until completion and
 quarantines uncertain transfers. Staged reads and older native libraries use
 the caller-thread read path described above.
 
+#### Start native AIO at lookup
+
+With native AIO and a configured shared read workspace, each eligible MP
+worker can reserve one additional workspace of the same size for one lookup
+at a time. The worker registers its logical rank alongside the KV layout so
+the scheduler's model-wide lookup can resolve each local DMA destination.
+When the L1 lookup has locked the objects, MP pins the slab extents and
+starts AIO into that rank's workspace on a background worker. The lookup
+reports the existing cache hit count while the reads run.
+
+Retrieve joins the reads and uses the resulting GPU views as the inputs to
+the existing KV scatter. The dedicated workspace remains reserved through
+stream-terminal scatter completion. A cancelled, expired, or superseded
+lookup makes its reservation reclaimable after I/O has completed. An
+uncertain DMA completion retains the source pins and the workspace. Busy,
+ineligible, oversized, and terminally failed prefetches use the existing
+retrieve path. Each extra workspace uses up to `read_workspace_bytes` per
+rank plus the usual registration alignment allowance.
+
+The three-drive Phison RAID5 test used the same 64 Qwen3.8-Flash-Next
+prompts per backend at concurrency four in EvalScope 1.15.1. Both H100s ran
+with MPS, TP=2, 160 MiB per-rank read workspaces for native GDS, and an
+8,192-token batch limit. The Graid driver enabled `sraid_gds_producer_parity`.
+The `fs_native` run used `O_DIRECT` with `skip_l1` for store and prefetch.
+
+| Metric | Native Graid AIO | Disk-only `fs_native` |
+| --- | ---: | ---: |
+| Cold mean TTFT (ms) | 2,331.81 | 2,446.36 |
+| Cold VD write throughput (MiB/s) | 258.25 | 258.94 |
+| Cold VD writes on SRAID / GPU | 30,120 / 0 | 29,803 / 243 |
+| Replay mean TTFT (ms) | 798.16 | 863.64 |
+| Replay mean LMCache restore latency (ms) | 133.13 | 152.50 |
+| Replay VD read throughput (MiB/s) | 425.66 | 426.43 |
+| Replay VD reads on SRAID / GPU | 82 / 15,950 | 46 / 18,375 |
+
+All 30,040 native GDS payload writes took SRAID. The SRAID busy check or its
+holdoff routed most replay reads through the GPU queue for both backends.
+Each replay read 17.85 GiB from disk and restored 819,200 tokens per rank with
+zero vLLM local prefix-cache hits. VD throughput spans the full EvalScope run.
+Restore latency spans LMCache prefetch submission through the later rank's
+`Retrieved` log, which can precede asynchronous GPU scatter completion.
+
 The matched Qwen3.8-Flash-Next TP=2 replay used MPS on two H100s, an
 8,192-token batch limit, and 160 MiB read workspaces on a five-drive RAID5 VD.
 The 64 cached prompts ran at concurrency four on `/mnt/graid` and restored

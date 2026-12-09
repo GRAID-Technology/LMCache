@@ -249,6 +249,7 @@ def _launch_batch_kernels(
     batch_len: int,
     skip_tokens_in_chunk: int,
     direction: "lmcache_native.TransferDirection",
+    prefetched_buffers: list[torch.Tensor] | None = None,
 ) -> None:
     """Launch the block kernel for one staged batch, once per kernel group.
 
@@ -260,6 +261,7 @@ def _launch_batch_kernels(
         batch_len: Chunks in the batch; chunk ``i`` is in staging slot ``i``.
         skip_tokens_in_chunk: Leading tokens of the batch not written.
         direction: H2D (retrieve) or D2H (store).
+        prefetched_buffers: Ready views for the suffix that the kernel will read.
     """
     lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
     kv_groups_manager = cache_context.kv_layer_groups_manager
@@ -301,10 +303,22 @@ def _launch_batch_kernels(
         group_lmcache_chunk_size = cache_context.get_slots_per_chunk_in_sw(
             kernel_group_id
         )
+        regular_count = (
+            batch_len
+            if prefetched_buffers is None
+            else batch_len - len(prefetched_buffers)
+        )
         tmp_gpu_buffers_batched = [
             cache_context.get_temp_kernel_group_buffer(i, kernel_group_id).data_ptr()
-            for i in range(batch_len)
+            for i in range(regular_count)
         ]
+        if prefetched_buffers is not None:
+            kernel_slot = cache_context.get_temp_kernel_group_buffer(0, kernel_group_id)
+            object_slot = cache_context.get_temp_object_group_buffer(0, object_group_id)
+            offset = kernel_slot.data_ptr() - object_slot.data_ptr()
+            tmp_gpu_buffers_batched.extend(
+                buffer.data_ptr() + offset for buffer in prefetched_buffers
+            )
         device_ops.multi_layer_block_kv_transfer(
             group_kv_pointers,
             tmp_gpu_buffers_batched,
@@ -402,6 +416,20 @@ def run_staged_loop(
         ]
 
         if is_h2d and read_batch is not None:
+            early = read_batch.prefetched_buffers(staged_objs)
+            if early is not None:
+                read_batch.flush()
+                _launch_batch_kernels(
+                    cache_context,
+                    block_ids_gpu,
+                    object_group_id,
+                    start_object_idx,
+                    batch_len,
+                    skip_tokens_in_chunk,
+                    direction,
+                    early,
+                )
+                continue
             scatter = partial(
                 _launch_batch_kernels,
                 cache_context,

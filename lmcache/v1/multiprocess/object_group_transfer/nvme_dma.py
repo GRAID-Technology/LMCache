@@ -21,7 +21,6 @@ from lmcache.v1.platform import stream as platform_stream
 from lmcache.v1.platform.ops_types import TransferCompletion
 import lmcache.lmcache_native as lmcache_native
 
-
 # The cache-context transfer hook also serves external accelerator plugins with
 # a stable signature. Scope batching to the retrieve on this rank's worker.
 _direct_read_batch: ContextVar["DirectReadBatch | None"] = ContextVar(
@@ -36,14 +35,25 @@ def get_direct_read_batch() -> "DirectReadBatch | None":
 
 @contextmanager
 def scope_direct_read_batch(
-    receipts: list[TransferCompletion], enabled: bool
+    receipts: list[TransferCompletion],
+    enabled: bool,
+    *,
+    prefetched: dict[MemoryObj, torch.Tensor] | None = None,
 ) -> Iterator["DirectReadBatch | None"]:
     """Bind a collector without changing the cache-context transfer interface.
 
     The caller flushes successful work before leaving its retrieve transaction.
     Scopes that exit early discard work that has not yet been submitted.
+
+    Args:
+        receipts: Destination list for completed native read receipts.
+        enabled: Whether to collect direct read batches in this retrieve.
+        prefetched: Already checked, request-owned GPU views for resident objects.
+
+    Yields:
+        The transaction's collector, or None when disabled.
     """
-    batch = DirectReadBatch(receipts) if enabled else None
+    batch = DirectReadBatch(receipts, prefetched) if enabled else None
     token = _direct_read_batch.set(batch)
     try:
         yield batch
@@ -54,12 +64,33 @@ def scope_direct_read_batch(
 class DirectReadBatch:
     """Combine direct reads before their scatter on one rank's consuming stream."""
 
-    def __init__(self, receipts: list[TransferCompletion]) -> None:
+    def __init__(
+        self,
+        receipts: list[TransferCompletion],
+        prefetched: dict[MemoryObj, torch.Tensor] | None = None,
+    ) -> None:
         self._receipts = receipts
+        self._prefetched = prefetched
         self._context: GDSContext | None = None
         self._reads: list[tuple[GDSMemoryObject, torch.Tensor]] = []
         self._slots: list[tuple[int, int]] = []
         self._scatters: list[Callable[[], None]] = []
+
+    def prefetched_buffers(
+        self, objects: Sequence[MemoryObj]
+    ) -> list[torch.Tensor] | None:
+        """Return ready workspace views in order if every object is prefetched.
+
+        Args:
+            objects: The retrieve's physically pinned object identities.
+        Returns:
+            Views in object order, or None if any object needs a normal read.
+        """
+        if self._prefetched is None or not all(
+            obj in self._prefetched for obj in objects
+        ):
+            return None
+        return [self._prefetched[obj] for obj in objects]
 
     def enqueue(
         self,
@@ -185,6 +216,6 @@ class NvmeDmaEngine:
             device = buffers[0].device
             stream = platform_stream.current_stream(device)
             platform_stream.synchronize_stream(device, stream)
-            for receipt in read_checks:
-                receipt.validate()
+            for read_check in read_checks:
+                read_check.validate()
         return receipts

@@ -45,9 +45,12 @@ class LayoutHints(TypedDict, total=False):
         tokens_per_block: Tokens per paged block. Used by TRT-LLM to reshape
             its pool tensor.
         head_dim: Per-head dimension. Used by TRT-LLM (same).
+        worker_id: Logical worker rank in the LMCache world. Used by MP to
+            route early restore reads to the worker's registered workspace.
     """
 
     kv_layout: KVLayoutName
     num_kv_heads: int
     tokens_per_block: int
     head_dim: int
+    worker_id: int

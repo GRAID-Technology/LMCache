@@ -27,7 +27,10 @@ from lmcache.v1.gpu_connector.migration import (
     create_migration_copy_provider,
 )
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
-from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.multiprocess.object_group_transfer.lookup_read_prefetch import (
+    LookupReadPrefetch,
+)
+from lmcache.v1.multiprocess.session import Session, SessionManager
 
 logger = init_logger(__name__)
 
@@ -443,6 +446,10 @@ class MPCacheServerContext:
         self._session_manager = SessionManager(
             self._token_hasher, ttl=session_ttl_seconds
         )
+        self.lookup_read_prefetch = LookupReadPrefetch(self._storage_manager)
+        self._session_manager.destroy_listeners.append(
+            self._discard_lookup_read_prefetch
+        )
         self._event_bus = get_event_bus()
         self._layout_desc_registry = LayoutDescRegistry()
 
@@ -451,6 +458,7 @@ class MPCacheServerContext:
         Tear down sessions and every storage manager, including its GDS context.
         """
         self._session_manager.close()
+        self.lookup_read_prefetch.close()
         self._storage_manager.close()
 
     @property
@@ -743,6 +751,10 @@ class MPCacheServerContext:
             self._token_hasher, ttl=self._session_ttl_seconds
         )
         self._session_manager.destroy_listeners.extend(destroy_listeners)
+
+    def _discard_lookup_read_prefetch(self, session: Session) -> None:
+        """Release the session's unclaimed lookup reads after I/O drains."""
+        self.lookup_read_prefetch.discard(session.request_id)
 
 
 def _round_up_to_multiple(value: int, multiple: int) -> int:

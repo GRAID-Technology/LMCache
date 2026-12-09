@@ -702,7 +702,11 @@ verify the installation.
        and native synchronous reads. Set ``"read_workspace_bytes":167772160``
        to pin one 160 MiB read workspace per rank. This 4 KiB-aligned
        capacity is independent of the read budget and requires
-       ``producer_only``. The default of zero keeps per-object workspaces.
+       ``producer_only``. With batched native AIO and a registered worker rank,
+       LMCache can start one restore per rank during lookup. This uses a second
+       workspace of the configured size on each eligible rank. Requests with
+       no available lookup workspace read during retrieve. The default of zero
+       keeps per-object workspaces.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on

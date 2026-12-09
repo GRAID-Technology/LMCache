@@ -576,6 +576,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             2,
             4,
             5.0,
+            layout_hints={"worker_id": 0},
             engine_group_infos=[],
             engine_type=EngineType.SGLANG,
             lmcache_chunk_tokens=256,

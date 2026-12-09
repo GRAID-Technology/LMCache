@@ -270,8 +270,11 @@ def transfer_unfull_chunk(
             )
         }
     else:
+        slot = cache_context.get_temp_object_group_buffer(0, object_group_id)
         regular_ptrs = [
-            cache_context.get_temp_kernel_group_buffer(0, kernel_group_id).data_ptr()
+            object_buffer.data_ptr()
+            + cache_context.get_temp_kernel_group_buffer(0, kernel_group_id).data_ptr()
+            - slot.data_ptr()
             for kernel_group_id in kernel_group_ids
         ]
         lead_ptrs = {}

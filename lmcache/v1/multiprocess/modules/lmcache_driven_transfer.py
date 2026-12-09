@@ -35,6 +35,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.internal_api import L1IOPin
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
+from lmcache.v1.gpu_connector.gds_backends.base import GDSUncertainCompletionError
 from lmcache.v1.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -56,6 +57,9 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     split_unfull_chunk_block_ids,
     transfer_unfull_chunk,
     trim_and_stage_unfull_chunk_block_ids,
+)
+from lmcache.v1.multiprocess.object_group_transfer.lookup_read_prefetch import (
+    PrefetchedRead,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     get_direct_read_batch,
@@ -216,6 +220,7 @@ class PinnedReadCompletion:
     pins: list[L1IOPin]
     succeeded: bool = True
     completion_id: int | None = None
+    lookup_read: tuple[int, int] | None = None
 
 
 @dataclass
@@ -256,6 +261,7 @@ class ContextEntry:
             including callbacks currently performing cleanup.
         io_quarantine_reason: Fatal completion-enqueue failure. New transfers
             and lifecycle replacement are blocked until process restart.
+        lookup_read_instance: Instance ID owning a dedicated prefetch workspace.
     """
 
     cache_context: BaseCacheContext
@@ -270,6 +276,7 @@ class ContextEntry:
     """Callbacks whose terminal cleanup still owns this registration."""
     io_quarantine_reason: str = ""
     """Fatal completion-enqueue failure; keep resources until process restart."""
+    lookup_read_instance: int | None = None
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -541,6 +548,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if not entries:
             return
         for entry in entries:
+            if entry.lookup_read_instance is not None:
+                self._ctx.lookup_read_prefetch.unregister(entry.lookup_read_instance)
             entry.cache_context.close()
             self._ctx.layout_desc_registry.unregister(
                 entry.model_name, entry.world_size
@@ -720,6 +729,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ),
         )
 
+        worker_id = (layout_hints or {}).get("worker_id")
+        lookup_read_instance = None
+        if worker_id is not None and self._ctx.lookup_read_prefetch.register(
+            instance_id, model_name, world_size, worker_id, cache_context.device
+        ):
+            lookup_read_instance = instance_id
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
@@ -728,6 +743,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 last_seen=now,
                 has_liveness_signal=False,
                 event_backend=event_backend,
+                lookup_read_instance=lookup_read_instance,
             )
 
         logger.info(
@@ -1442,6 +1458,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 io_pins: list[L1IOPin] = []
                 outcome_future: Future[bool] | None = None
                 pinned_objects: dict[ObjectKey, MemoryObj] = {}
+                lookup_read: PrefetchedRead | None = None
                 total_bytes = 0
                 retrieve_succeeded = True
                 try:
@@ -1462,8 +1479,18 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             raise ValueError(
                                 "Some retained keys are missing during retrieve"
                             )
+                        if entry.lookup_read_instance is not None:
+                            lookup_read = self._ctx.lookup_read_prefetch.take(
+                                instance_id, key.request_id
+                            )
+                            if lookup_read is not None:
+                                receipts.extend(lookup_read.receipts)
                     with scope_direct_read_batch(
-                        receipts, pinned_operation
+                        receipts,
+                        pinned_operation,
+                        prefetched=lookup_read.buffers
+                        if lookup_read is not None
+                        else None,
                     ) as read_batch:
                         for obj_group_id in range(num_object_groups):
                             if obj_group_id in skipped_groups:
@@ -1530,6 +1557,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             prefetched_keys.extend(unfull_retained_keys)
                         if retrieve_succeeded and read_batch is not None:
                             read_batch.flush()
+                except GDSUncertainCompletionError:
+                    with self._lock:
+                        entry.io_quarantine_reason = (
+                            "GDS DMA completion is uncertain; restart required"
+                        )
+                    logger.exception("Cannot prove completion of the GDS read")
+                    retrieve_succeeded = False
                 except Exception:
                     logger.exception("Cannot retrieve keys due to exception")
                     retrieve_succeeded = False
@@ -1580,7 +1614,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             cache_context.cupy_stream,
                             "finish_pinned_read",
                             PinnedReadCompletion(
-                                io_pins, retrieve_succeeded, completion_id
+                                io_pins,
+                                retrieve_succeeded,
+                                completion_id,
+                                (instance_id, lookup_read.ticket)
+                                if lookup_read is not None
+                                else None,
                             ),
                         )
                     elif retained_keys:
@@ -1875,6 +1914,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             obj_group_ids, memory_objs, object_buffers, strict=True
         ):
             if read_batch is not None:
+                early = read_batch.prefetched_buffers([memory_obj])
+                if early is not None:
+                    read_batch.flush()
+                    scatter(obj_group_id, memory_obj, early[0], prestaged=True)
+                    continue
                 if read_batch.enqueue(
                     [memory_obj],
                     [object_buffer],
@@ -2058,5 +2102,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             try:
                 self._ctx.storage_manager.release_io_pins(payload.pins)
             finally:
+                if payload.lookup_read is not None:
+                    self._ctx.lookup_read_prefetch.release(*payload.lookup_read)
                 if state is not None:
                     self._complete_io_result(state, succeeded)

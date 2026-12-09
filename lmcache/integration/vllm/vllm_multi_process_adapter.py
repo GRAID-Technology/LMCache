@@ -1633,7 +1633,10 @@ class LMCacheMPWorkerAdapter:
         """
         self.kv_caches = kv_caches
         transfer_ctx = self._create_transfer_context(kv_caches)
-        layout_hints = self._layout_hints
+        layout_hints: LayoutHints = {
+            **(self._layout_hints or {}),
+            "worker_id": self.worker_id,
+        }
         try:
             # Register before publishing: a context becomes visible to the
             # transfer paths only once its transport exists, so a store
