@@ -33,11 +33,18 @@ def test_server_help_lists_graid_backend() -> None:
     assert "--gds-l1-write-windows-per-rank" not in result.stdout
 
 
-@pytest.mark.parametrize("mode", ["off", "raid5", "raid6"])
-def test_removed_demotion_parity_option_is_rejected(mode: str) -> None:
-    """Reject stale JSON and describe how to migrate it before opening the slab."""
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("demotion_write_path", "host_direct"),
+        ("demotion_write_path", "gpu_staged"),
+        ("graid_producer_parity", "raid5"),
+    ],
+)
+def test_removed_demotion_options_are_rejected(field: str, value: str) -> None:
+    """Name an obsolete hierarchy field before opening the GDS slab."""
     with pytest.raises(
-        ValueError, match="graid_producer_parity was removed.*host_direct"
+        ValueError, match=rf"--local-hierarchy.*unknown fields.*{field}"
     ):
         parse_args(
             [
@@ -50,7 +57,7 @@ def test_removed_demotion_parity_option_is_rejected(mode: str) -> None:
                 '"backend":"graid"}',
                 "--local-hierarchy",
                 '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
-                f'"demotion":true,"graid_producer_parity":"{mode}"}}',
+                f'"demotion":true,"{field}":"{value}"}}',
             ]
         )
 
@@ -107,9 +114,8 @@ def test_producer_only_foreground_is_independent_of_demotion(with_ram: bool) -> 
     assert gds.backend_config == {"foreground_write_policy": "producer_only"}
 
 
-@pytest.mark.parametrize("write_path", ["", ',"demotion_write_path":"host_direct"'])
-def test_host_direct_demotion_policy(write_path: str) -> None:
-    """Select host-direct demotion for Graid, including older explicit configs."""
+def test_host_direct_demotion_policy() -> None:
+    """Enable Graid demotion with the hierarchy switch alone."""
     config = parse_args(
         [
             "--eviction-policy",
@@ -122,26 +128,19 @@ def test_host_direct_demotion_policy(write_path: str) -> None:
             '{"foreground_write_policy":"producer_only"}}',
             "--local-hierarchy",
             '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
-            f'"demotion":true{write_path}}}',
+            '"demotion":true}',
         ]
     )
     assert config.local_hierarchy is not None
-    assert config.local_hierarchy.demotion_write_path == "host_direct"
+    assert config.local_hierarchy.demotion
     gds = config.l1_manager_configs[-1].gds_l1_config
     assert gds is not None
     assert gds.backend_config == {"foreground_write_policy": "producer_only"}
 
 
-@pytest.mark.parametrize(
-    ("override", "message"),
-    [
-        ('"demotion_write_path":"gpu_staged"', "Graid demotion requires host_direct"),
-        ('"demotion_cuda_device":1', "demotion_cuda_device.*Graid"),
-    ],
-)
-def test_graid_rejects_cuda_staging_for_demotion(override: str, message: str) -> None:
+def test_graid_rejects_cuda_staging_for_demotion() -> None:
     """Reject Graid settings that attempt to use CUDA staging."""
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="demotion_cuda_device.*Graid"):
         parse_args(
             [
                 "--eviction-policy",
@@ -153,6 +152,6 @@ def test_graid_rejects_cuda_staging_for_demotion(override: str, message: str) ->
                 '"backend":"graid"}',
                 "--local-hierarchy",
                 '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,'
-                f'"demotion":true,{override}}}',
+                '"demotion":true,"demotion_cuda_device":1}',
             ]
         )

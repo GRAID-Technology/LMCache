@@ -204,10 +204,9 @@ its independent eviction policy; when a destination cannot fit, demotion tries
 one GDS eviction batch before backing off and retaining RAM.
 
 With ``"backend":"graid"``, LMCache always writes directly from RAM and lets
-Graid handle parity and journaling. Existing explicit
-``"demotion_write_path":"host_direct"`` settings remain valid. Remove
-``"demotion_write_path":"gpu_staged"`` and any nonzero
-``demotion_cuda_device`` from Graid configurations before upgrading.
+Graid handle parity and journaling. Remove ``demotion_write_path`` and
+``graid_producer_parity`` from existing hierarchy JSON before upgrading.
+Omit ``demotion_cuda_device`` for Graid.
 
 For other GDS backends, one background operation copies RAM through up to
 16 MiB of GPU staging. The MP server defaults to visible accelerator
@@ -227,9 +226,7 @@ operation and its allocations; server recovery is required before reclaiming
 them. Temporary receive objects are excluded from demotion. No GDS-to-RAM
 promotion or restart persistence is added.
 
-Remove ``graid_producer_parity`` from existing hierarchy JSON before upgrading.
-LMCache rejects the removed field at startup. For Graid GPU-resident
-foreground writes, set
+For Graid GPU-resident foreground writes, set
 ``"backend_config":{"foreground_write_policy":"producer_only"}`` on the GDS
 manager. Add ``"write_windows_per_rank"`` inside the same object to override
 the default of 32. Set ``"read_max_bytes_in_flight"`` to a 4 KiB-aligned

@@ -429,7 +429,7 @@ class MPCacheServerContext:
             if hierarchy is not None and hierarchy.demotion:
                 provider = (
                     HostGDSMigrationCopyProvider()
-                    if hierarchy.demotion_write_path == "host_direct"
+                    if storage_manager_config.uses_host_direct_demotion
                     else create_migration_copy_provider(hierarchy.demotion_cuda_device)
                 )
             if provider is not None:

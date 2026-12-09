@@ -232,13 +232,10 @@ from aligned RAM on Graid and lets Graid handle parity and journaling.
 It publishes the GDS object after validating the write and retires the RAM
 allocation after its readers release it.
 
-Existing Graid configurations with `"demotion_write_path":"host_direct"`
-continue to work. Remove `"demotion_write_path":"gpu_staged"` and any
-nonzero `demotion_cuda_device` from Graid configurations before upgrading.
-
-Remove `graid_producer_parity` from existing hierarchy JSON before upgrading.
-LMCache rejects this removed field at startup. The native Graid demotion
-experiments used the library's `graid_gds_write_parity_async` and
+Remove `demotion_write_path` and `graid_producer_parity` from existing
+hierarchy JSON before upgrading. Omit `demotion_cuda_device` for Graid.
+The parser rejects both removed fields. The native Graid demotion experiments
+used the library's `graid_gds_write_parity_async` and
 `graid_gds_write_pq_async` APIs. The
 [producer-only foreground policy](#producer-only-foreground-writes-and-local-tp-restores)
 continues to use live geometry for GPU-resident writes.

@@ -771,15 +771,14 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
 
 @dataclass
 class LocalHierarchyConfig:
-    """Opt-in RAM-first placement referencing exactly two existing L1 tags."""
+    """Opt-in RAM-first placement with backend-selected demotion."""
 
     ram_tag: str
     gds_tag: str
     p2p_receive_reserve_gb: float
     demotion: bool = False
     demotion_cuda_device: int = 0
-    demotion_write_path: Literal["gpu_staged", "host_direct"] | None = None
-    """Optional path, resolved from the GDS backend by StorageManagerConfig."""
+    """CUDA device used when the GDS backend stages demotion through a GPU."""
 
     def __post_init__(self) -> None:
         if (
@@ -804,13 +803,6 @@ class LocalHierarchyConfig:
             raise ValueError("demotion_cuda_device must be a nonnegative CUDA index")
         if not self.demotion and self.demotion_cuda_device != 0:
             raise ValueError("demotion_cuda_device requires demotion")
-        if self.demotion_write_path not in (None, "gpu_staged", "host_direct"):
-            raise ValueError("demotion_write_path must be gpu_staged or host_direct")
-        if self.demotion_write_path == "host_direct":
-            if not self.demotion:
-                raise ValueError("host_direct requires demotion")
-            if self.demotion_cuda_device != 0:
-                raise ValueError("host_direct cannot use GPU-staged demotion settings")
 
     @classmethod
     def from_dict(cls, values: object) -> "LocalHierarchyConfig":
@@ -826,28 +818,21 @@ class LocalHierarchyConfig:
             ValueError: Fields are missing, unknown or have invalid types/values.
         """
         required = {"ram_tag", "gds_tag", "p2p_receive_reserve_gb"}
-        optional = {
-            "demotion",
-            "demotion_cuda_device",
-            "demotion_write_path",
-        }
+        optional = {"demotion", "demotion_cuda_device"}
         if not isinstance(values, dict):
             raise ValueError("--local-hierarchy requires a JSON object")
-        if "graid_producer_parity" in values:
-            raise ValueError(
-                "graid_producer_parity was removed. Omit the field. "
-                "Graid uses host_direct demotion automatically. "
-                "Omit demotion_cuda_device for Graid."
-            )
-        if not required <= values.keys() or values.keys() - required - optional:
-            raise ValueError("--local-hierarchy has missing or unknown fields")
+        missing = required - values.keys()
+        if missing:
+            raise ValueError(f"--local-hierarchy has missing fields: {sorted(missing)}")
+        unknown = values.keys() - required - optional
+        if unknown:
+            raise ValueError(f"--local-hierarchy has unknown fields: {sorted(unknown)}")
         return cls(
             ram_tag=values["ram_tag"],
             gds_tag=values["gds_tag"],
             p2p_receive_reserve_gb=values["p2p_receive_reserve_gb"],
             demotion=values.get("demotion", False),
             demotion_cuda_device=values.get("demotion_cuda_device", 0),
-            demotion_write_path=values.get("demotion_write_path"),
         )
 
 
@@ -889,6 +874,15 @@ class StorageManagerConfig:
 
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
+
+    @property
+    def uses_host_direct_demotion(self) -> bool:
+        """Return whether enabled demotion writes directly from host memory."""
+        if self.local_hierarchy is None or not self.local_hierarchy.demotion:
+            return False
+        gds = self.l1_manager_configs[1].gds_l1_config
+        assert gds is not None
+        return gds.backend == "graid"
 
     def __post_init__(self) -> None:
         if not self.l1_manager_configs:
@@ -932,16 +926,8 @@ class StorageManagerConfig:
             if not 0 <= reserve_gb < get_configured_capacity_bytes(ram) / 1024**3:
                 raise ValueError("Peer receive reserve must fit within the RAM pool")
             ram.peer_receive_reserve_bytes = int(reserve_gb * 1024**3)
-            assert gds.gds_l1_config is not None
-            is_graid = gds.gds_l1_config.backend == "graid"
-            if hierarchy.demotion_write_path == "host_direct" and not is_graid:
-                raise ValueError("host_direct demotion requires the graid GDS backend")
             if hierarchy.demotion:
-                if is_graid and hierarchy.demotion_write_path == "gpu_staged":
-                    raise ValueError(
-                        "Graid demotion requires host_direct. Omit demotion_write_path."
-                    )
-                if is_graid and hierarchy.demotion_cuda_device != 0:
+                if self.uses_host_direct_demotion and hierarchy.demotion_cuda_device:
                     raise ValueError("Omit demotion_cuda_device for Graid demotion.")
                 eviction = ram.eviction
                 if eviction is None:
@@ -952,11 +938,6 @@ class StorageManagerConfig:
                 ):
                     raise ValueError(
                         "Demotion requires RAM eviction and a positive eviction ratio"
-                    )
-                if hierarchy.demotion_write_path is None:
-                    self.local_hierarchy = replace(
-                        hierarchy,
-                        demotion_write_path="host_direct" if is_graid else "gpu_staged",
                     )
         validate_storage_manager_config(self)
         if self.prefetch_policy == "retain":
