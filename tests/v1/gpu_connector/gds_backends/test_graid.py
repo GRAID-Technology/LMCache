@@ -230,7 +230,10 @@ def test_window_read_reports_terminal_status(
         backend.close_driver()
 
 
-def test_peer_read_state_refreshes_geometry(native: Mock, tmp_path: Path) -> None:
+@pytest.mark.parametrize("raid_level", [5, 6])
+def test_peer_read_state_refreshes_geometry(
+    native: Mock, tmp_path: Path, raid_level: int
+) -> None:
     """Peer routing distinguishes degradation from lost direct eligibility."""
     backend = Backend()
     try:
@@ -244,9 +247,9 @@ def test_peer_read_state_refreshes_geometry(native: Mock, tmp_path: Path) -> Non
                     generation,
                     0,
                     1,
-                    5,
+                    raid_level,
                     2,
-                    1,
+                    raid_level - 4,
                     4096,
                     4096,
                     capabilities,

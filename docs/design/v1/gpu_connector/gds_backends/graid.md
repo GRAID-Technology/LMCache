@@ -38,8 +38,8 @@ for ownership and lookup ordering.
 
 The native interface owns registration, I/O submission, completion, and
 teardown. It keeps GPU mappings and the slab file alive through terminal
-completion. Eligible healthy RAID5 reads use member SSD DMA directly into
-the owning rank's registered GPU workspace.
+completion. Eligible healthy RAID5 and RAID6 reads use member SSD DMA
+directly into the owning rank's registered GPU workspace.
 
 Use 4 KiB-aligned file offsets, buffer offsets, and lengths. A complete read
 returns the requested byte count after the bytes are visible to CUDA. Validate
@@ -226,9 +226,9 @@ into the rank's model pages.
 
 Peer admission checks the whole VD state, even when the request needs
 only blocks on surviving SSDs. The peer alias on the controller GPU is
-read-only. Eligible optimal RAID5 peer reads target their registered rank
-workspace directly. Every required TP shard must validate for the restore
-to succeed.
+read-only. Eligible optimal RAID5 and RAID6 peer reads target their
+registered rank workspace directly. Every required TP shard must validate
+for the restore to succeed.
 Uncertain DMA retains the registration and buffers under the existing
 quarantine rules.
 
@@ -253,7 +253,7 @@ rank's workspace with one same-node GPU-to-GPU copy per completed
 range. The rank waits for that copy before scattering into KV pages.
 The rank workspace only needs to be a CUDA copy destination on this
 route. The data remains on GPUs throughout. Controller-local reads and
-eligible optimal RAID5 peer reads still use direct DMA to their rank
+eligible optimal RAID5/6 peer reads still use direct DMA to their rank
 workspaces.
 
 Route selection uses the live generation and stable-degraded bit in
@@ -425,11 +425,13 @@ lead blocks. This routing supports local TP=1/2/4/8 when each rank qualifies.
 Each scatter processes up to four regular objects, bounded by workspace
 capacity. Large restores reuse slots in subsequent batches after SSD reads
 and GPU scatter complete. Graid registers the workspace for SSD DMA and can
-attach an eligible peer rank's mapping to an optimal RAID5 VD. Healthy
-RAID5 can use SRAID or the Graid GPU queue under load. Both routes DMA to
-the same BAR1-backed rank workspace. See [strict direct reads on a
-degraded VD](#strict-direct-reads) for controller-local reconstruction and
-current peer rank admission, and [controller
+attach an eligible peer rank's mapping to an optimal RAID5 or RAID6 VD.
+Graid tries SRAID first and can use the GPU queue if SRAID cannot submit
+the read. Both routes DMA to the same BAR1-backed rank workspace. For
+RAID6 peer workspaces the driver and core must both support the RAID6
+GPU-queue fallback capability. See [strict direct reads on a degraded
+VD](#strict-direct-reads) for controller-local reconstruction and peer
+rank admission, and [controller
 staging](#controller-staging-for-degraded-peer-restores) for
 same-node peer ranks on stable degraded RAID5/6.
 
