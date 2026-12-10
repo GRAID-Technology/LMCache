@@ -448,6 +448,8 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
 def test_graid_default_configuration() -> None:
     """An empty Graid config uses producer writes and 160 MiB direct reads."""
     backend = Backend()
+    backend.configure({"write_windows_per_rank": 128}, use_direct_io=True)
+    assert backend.concurrent_write_windows == 128
     backend.configure({}, use_direct_io=True)
     assert backend.uses_windowed_transfers
     assert backend.requires_registered_read_workspace

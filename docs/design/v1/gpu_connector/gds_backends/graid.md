@@ -556,7 +556,7 @@ output tokens/s. TP1 p95 LMCache restore time was 181 ms direct and 183 ms
 staged. Both modes reached four active requests with 126 KV blocks per rank.
 
 MP leases up to `write_windows_per_rank` producer windows per participating
-CUDA device. The range is 1 through 32 and the default is 32.
+CUDA device. The range is 1 through 128 and the default is 32.
 Windows are allocated in groups on demand. Counts above one require
 `graid_gds_write_producer_sync` in `libgraid_gds`. Set the count to `1` to use
 the single-window producer path with an older library. Each Graid allocation

@@ -691,7 +691,7 @@ verify the installation.
      - JSON object for an explicitly selected backend. Graid uses producer
        parity for foreground GPU writes and SSD DMA into GPU memory for restores.
        It requires a supported RAID5 or RAID6 XFS slab and ``O_DIRECT``.
-       ``write_windows_per_rank`` ranges from 1 to 32 and defaults to 32.
+       ``write_windows_per_rank`` ranges from 1 to 128 and defaults to 32.
        ``read_workspace_bytes`` defaults to 160 MiB per rank and accepts a
        positive 4 KiB multiple up to 1022 MiB. The workspace sets the read
        budget. Rank registration fails if its workspace cannot register or

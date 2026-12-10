@@ -988,6 +988,32 @@ def test_two_producers_write_concurrently_without_overwriting_windows(
     assert windowed.storage[: 2 * nbytes] == b"\x49" * nbytes + b"\x4a" * nbytes
 
 
+@pytest.mark.parametrize("windowed", [(128, 1)], indirect=True)
+def test_producer_reuses_windows_after_a_128_window_batch(
+    windowed: SimpleNamespace,
+) -> None:
+    """A write spanning multiple allocation groups drains before reusing a window."""
+    size = 12288
+
+    def allocate_group(
+        capacity: int, device: torch.device, count: int
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        group = torch.empty((min(count, 16), size), dtype=torch.uint8, device=device)
+        return group.flatten(), group.unbind()
+
+    windows = windowed.backend.allocate_foreground_staging_group
+    windows.side_effect = allocate_group
+    payload = torch.arange(1, 130, dtype=torch.uint8).repeat_interleave(size)
+    obj = slab_object(payload.nbytes, payload.nbytes)
+    windowed.context.transfer_async(obj, payload, SlabDirection.WRITE).validate()
+
+    writes = windowed.handle.write_async.call_args_list
+    by_offset = {call.args[2]: call.args[0] for call in writes}
+    assert len(by_offset) == 129 and len(set(by_offset.values())) == 128
+    assert by_offset[0] == by_offset[128 * size]
+    assert windowed.storage[: payload.nbytes] == payload.numpy().tobytes()
+
+
 @pytest.mark.parametrize("direction", [SlabDirection.READ, SlabDirection.WRITE])
 def test_close_drains_an_active_window_before_releasing_it(
     windowed: SimpleNamespace, direction: SlabDirection

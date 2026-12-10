@@ -54,7 +54,7 @@ def test_cli_passes_backend_name_to_config(
     assert gds_config.size_in_bytes == 8 << 30
 
 
-@pytest.mark.parametrize("count", [None, 1, 32, 0, 33, True])
+@pytest.mark.parametrize("count", [None, 1, 32, 33, 128, 0, 129, True])
 @pytest.mark.parametrize("tagged", [False, True])
 def test_producer_window_count(count: int | None, tagged: bool) -> None:
     """Both config surfaces accept Graid options and reject invalid counts."""
@@ -84,8 +84,8 @@ def test_producer_window_count(count: int | None, tagged: bool) -> None:
             json.dumps(options),
         ]
     parsed = parser.parse_args(args)
-    if count is True or count in (0, 33):
-        with pytest.raises(ValueError, match="1.*32"):
+    if count is True or count in (0, 129):
+        with pytest.raises(ValueError, match="1.*128"):
             parse_args_to_config(parsed)
         return
     config = parse_args_to_config(parsed)
