@@ -408,10 +408,13 @@ stripes. It aligns the logical range to the physical stripe phase within one
 eligible FIEMAP extent. The object keeps its original logical length. The
 rank-local staging window zeroes any tail padding before the producer GPU
 calculates P or P/Q. Graid validates the geometry generation and each
-child command before submitting member writes. The SSDs fetch both data and
-parity from that producer window. A rejected or short write leaves the
-GDS object unpublished. A controller or DG generation change requires an MP
-restart to pick up new geometry.
+child command before submitting member writes. On optimal RAID5/6, the
+driver tries SRAID for eligible full-stripe requests by default. SRAID
+ineligibility or resource pressure before member submission can move the
+request to the GPU queue. Writes that require journaling use the GPU queue.
+Either route lets the SSDs fetch data and parity from the producer window.
+A rejected or short write leaves the GDS object unpublished. A controller
+or DG generation change requires an MP restart to pick up new geometry.
 
 #### Direct restores
 
