@@ -7,8 +7,10 @@ from pathlib import Path
 from unittest.mock import Mock
 import ctypes
 import errno
+import fcntl
 import os
 import stat
+import struct
 import sys
 import weakref
 
@@ -27,7 +29,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Mock:
     """Supply the versioned public C ABI without requiring a Graid driver."""
     lib = Mock()
     lib.graid_gds_abi_version.return_value = 1
-    lib.graid_gds_capabilities.return_value = 3
+    lib.graid_gds_capabilities.return_value = 3 | 512
     for symbol in (
         "validate_fd",
         "driver_open",
@@ -37,12 +39,37 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Mock:
         "register_stream",
         "unregister_stream",
         "read_async",
+        "read_sync",
         "write_async",
+        "write_producer_async",
+        "write_producer_sync",
     ):
         getattr(lib, f"graid_gds_{symbol}").return_value = 0
     monkeypatch.setattr(ctypes, "CDLL", lambda path: lib)
     monkeypatch.setattr(torch.version, "cuda", "test")
     monkeypatch.setattr(torch.version, "hip", None)
+
+    def query(fd: int, output: object) -> int:
+        geometry = struct.pack(
+            "=Q8I16s", 42, 0, 1, 5, 2, 1, 4096, 4096, 512, b"0000:1b:00.0"
+        )
+        ctypes.memmove(output, geometry, len(geometry))
+        return 0
+
+    def fiemap(fd: int, request: int, output: bytearray) -> int:
+        assert request == 0xC020660B
+        struct.pack_into("=I", output, 20, 1)
+        struct.pack_into(
+            "=5Q4I", output, 32, 0, 8192, os.fstat(fd).st_size, 0, 0, 0x801, 0, 0, 0
+        )
+        return 0
+
+    lib.graid_gds_query_geometry.side_effect = query
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    cupy = Mock()
+    cupy.cuda.Device.return_value.pci_bus_id = "0000:1b:00.0"
+    monkeypatch.setitem(sys.modules, "cupy", cupy)
+    monkeypatch.setattr(fcntl, "ioctl", fiemap)
     return lib
 
 
@@ -143,9 +170,8 @@ def test_cpu_buffer_rejected(native: Mock) -> None:
         Backend().register_buffer(torch.empty(4096, dtype=torch.uint8))
 
 
-@pytest.mark.parametrize("operation", ["read_async", "write_async"])
 def test_submission_reports_native_byte_count_and_alignment(
-    native: Mock, tmp_path: Path, operation: str
+    native: Mock, tmp_path: Path
 ) -> None:
     """Expose short/error completion and reject unaligned I/O before submission."""
 
@@ -161,16 +187,15 @@ def test_submission_reports_native_byte_count_and_alignment(
         ctypes.cast(result, ctypes.POINTER(ctypes.c_int64))[0] = 2048
         return 0
 
-    getattr(native, f"graid_gds_{operation}").side_effect = complete
+    native.graid_gds_read_sync.side_effect = complete
     backend = Backend()
     slab = backend.open_slab(str(tmp_path), 8192, True)
     fd = slab.fd
     try:
-        submit = getattr(slab, operation)
-        submission = submit(4096, 4096, 0, 0, 123)
+        submission = slab.read_async(4096, 4096, 0, 0, 123)
         assert submission.bytes_done == 2048
         with pytest.raises(ValueError, match="align"):
-            submit(4096, 4095, 0, 0, 123)
+            slab.read_async(4096, 4095, 0, 0, 123)
     finally:
         slab.close()
         slab.close()
@@ -179,33 +204,67 @@ def test_submission_reports_native_byte_count_and_alignment(
         os.fstat(fd)
 
 
-@pytest.mark.parametrize("native_status", [4096, -errno.EIO, -(1 << 63), None])
-def test_window_read_supports_terminal_status_and_older_libraries(
-    native: Mock, tmp_path: Path, native_status: int | None
+@pytest.mark.parametrize("native_status", [4096, -errno.EIO, -(1 << 63)])
+def test_window_read_reports_terminal_status(
+    native: Mock, tmp_path: Path, native_status: int
 ) -> None:
-    """Use caller-thread reads when present and keep legacy callback reads usable."""
-    if native_status is None:
-        del native.graid_gds_read_sync
+    """Direct caller-thread reads report terminal bytes or the uncertain sentinel."""
 
     def complete(*args: object) -> int:
         ctypes.cast(args[-2], ctypes.POINTER(ctypes.c_int64))[0] = native_status
         return 0
 
-    if native_status is not None:
-        native.graid_gds_read_sync.side_effect = complete
+    native.graid_gds_read_sync.side_effect = complete
     backend = Backend()
     try:
         with backend.open_slab(str(tmp_path), 8192, True) as slab:
-            assert slab.concurrent_read_windows == (1 if native_status is None else 2)
+            assert slab.concurrent_read_windows == 2
             receipt = slab.read_window(4096, 4096, 0, 0, 123)
-            if native_status is None:
-                native.graid_gds_read_async.assert_called_once()
-            elif native_status == -(1 << 63):
+            if native_status == -(1 << 63):
                 with pytest.raises(GDSUncertainCompletionError, match="lease"):
                     _ = receipt.bytes_done
             else:
                 assert receipt.bytes_done == native_status
                 native.graid_gds_read_async.assert_not_called()
+    finally:
+        backend.close_driver()
+
+
+def test_peer_read_state_refreshes_geometry(native: Mock, tmp_path: Path) -> None:
+    """Peer routing distinguishes degradation from lost direct eligibility."""
+    backend = Backend()
+    try:
+        with backend.open_slab(str(tmp_path), 8192, True) as slab:
+            generation = 42
+            capabilities = 1024
+
+            def query(fd: int, output: object) -> int:
+                geometry = struct.pack(
+                    "=Q8I16s",
+                    generation,
+                    0,
+                    1,
+                    5,
+                    2,
+                    1,
+                    4096,
+                    4096,
+                    capabilities,
+                    b"0000:1b:00.0",
+                )
+                ctypes.memmove(output, geometry, len(geometry))
+                return 0
+
+            native.graid_gds_query_geometry.side_effect = query
+            state = slab.peer_read_state()
+            assert state is not None and state.generation == 42 and not state.degraded
+            generation, capabilities = 43, 4096 | 4
+            state = slab.peer_read_state()
+            assert state is not None and state.generation == 43 and state.degraded
+            capabilities = 4
+            with pytest.raises(OSError) as caught:
+                slab.peer_read_state()
+            assert caught.value.errno == errno.EOPNOTSUPP
     finally:
         backend.close_driver()
 
@@ -254,17 +313,14 @@ def test_staging_oversized_window_rejected_before_cuda_allocation(native: Mock) 
     native.graid_gds_allocate_buffer.assert_not_called()
 
 
-def test_standard_write_accepts_base_abi_without_optional_parity(
-    native: Mock, tmp_path: Path
-) -> None:
-    """Ordinary writes require only the base native Graid ABI."""
-    del native.graid_gds_write_parity_async
-    del native.graid_gds_write_pq_async
+def test_write_requires_producer_parity_sidecar(native: Mock, tmp_path: Path) -> None:
+    """A GPU write without a producer parity sidecar must fail without I/O."""
     backend = Backend()
     try:
-        with backend.open_slab(str(tmp_path), 4096, True) as slab:
-            slab.write_async(4096, 4096, 0, 0, 123)
-        native.graid_gds_write_async.assert_called_once()
+        with backend.open_slab(str(tmp_path), 8192, True) as slab:
+            with pytest.raises(ValueError, match="producer.*parity"):
+                slab.write_async(4096, 4096, 0, 0, 123)
+        native.graid_gds_write_async.assert_not_called()
     finally:
         backend.close_driver()
 
@@ -281,10 +337,6 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
     parity_columns: int,
 ) -> None:
     """Use the device's RAID phase even when the file offset has a different phase."""
-    # Standard
-    import fcntl
-    import struct
-
     stripe = data_columns * 4096
     size = 4 * stripe
 
@@ -330,7 +382,7 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
     monkeypatch.setattr(fcntl, "ioctl", fiemap)
     backend = Backend()
     backend.configure(
-        {"foreground_write_policy": "producer_only", "write_windows_per_rank": 1},
+        {"write_windows_per_rank": 1},
         use_direct_io=True,
     )
     handle = backend.open_slab(str(tmp_path), size, True)
@@ -393,16 +445,15 @@ def test_strict_slab_uses_live_geometry_and_fiemap(
         backend.close_driver()
 
 
-def test_graid_backend_config_defaults_to_32_producer_windows() -> None:
-    """Use 32 windows for producer-only writes and one for ordinary writes."""
+def test_graid_default_configuration() -> None:
+    """An empty Graid config uses producer writes and 160 MiB direct reads."""
     backend = Backend()
-    backend.configure({"foreground_write_policy": "producer_only"}, use_direct_io=True)
-    assert backend.uses_windowed_transfers
-    assert backend.concurrent_write_windows == 32
-
     backend.configure({}, use_direct_io=True)
-    assert not backend.uses_windowed_transfers
-    assert backend.concurrent_write_windows == 1
+    assert backend.uses_windowed_transfers
+    assert backend.requires_registered_read_workspace
+    assert backend.concurrent_write_windows == 32
+    assert backend.read_workspace_bytes == 160 << 20
+    assert backend.read_max_bytes_in_flight == 160 << 20
 
 
 @pytest.mark.parametrize(
@@ -424,13 +475,10 @@ def test_strict_unsupported_slab_is_not_truncated(
     try:
         with pytest.raises(RuntimeError, match=diagnostic):
             backend.configure(
-                {
-                    "foreground_write_policy": "producer_only",
-                    "write_windows_per_rank": windows,
-                },
+                {"write_windows_per_rank": windows},
                 use_direct_io=True,
             )
-            backend.open_slab(str(tmp_path), 4096, True)
+            backend.open_slab(str(tmp_path), 8192, True)
         assert slab.read_bytes() == b"existing-cache"
     finally:
         backend.close_driver()
@@ -472,43 +520,35 @@ def test_host_direct_demotion_checks_padding_and_completion(
         backend.close_driver()
 
 
-def test_prefetch_read_budget_is_a_producer_only_aligned_byte_count() -> None:
-    backend = Backend()
-    assert backend.read_max_bytes_in_flight == 0
-    options = {
-        "foreground_write_policy": "producer_only",
-        "read_max_bytes_in_flight": 64 << 20,
-    }
-    backend.configure(options, use_direct_io=True)
-    assert backend.read_max_bytes_in_flight == 64 << 20
-    for invalid in (-4096, True, 4097):
-        with pytest.raises(ValueError, match="read_max_bytes_in_flight"):
-            Backend.validate_config(
-                {**options, "read_max_bytes_in_flight": invalid}, use_direct_io=True
-            )
-    with pytest.raises(ValueError, match="producer_only"):
-        Backend.validate_config({"read_max_bytes_in_flight": 4096}, use_direct_io=True)
+def test_slab_without_sync_reads_is_not_truncated(native: Mock, tmp_path: Path) -> None:
+    """A library without synchronous direct reads cannot serve Graid."""
+    slab = tmp_path / "lmcache_gds_slab.bin"
+    slab.write_bytes(b"existing-cache")
+    del native.graid_gds_read_sync
+    with pytest.raises(RuntimeError, match="graid_gds_read_sync"):
+        Backend().open_slab(str(tmp_path), 8192, True)
+    assert slab.read_bytes() == b"existing-cache"
 
 
 def test_graid_shared_read_workspace_capacity() -> None:
-    """The Graid config can reserve 160 MiB independently of prefetch depth."""
+    """Read workspace capacity controls direct-read depth."""
     backend = Backend()
     backend.configure(
-        {
-            "foreground_write_policy": "producer_only",
-            "read_workspace_bytes": 160 << 20,
-            "read_max_bytes_in_flight": 16 << 20,
-        },
+        {"read_workspace_bytes": 32 << 20},
         use_direct_io=True,
     )
-    assert backend.read_workspace_bytes == 160 << 20
-    assert backend.read_max_bytes_in_flight == 16 << 20
-    assert backend.direct_read_workspace_limit == 160 << 20
+    assert backend.read_workspace_bytes == 32 << 20
+    assert backend.read_max_bytes_in_flight == 32 << 20
+    assert backend.direct_read_workspace_limit == 32 << 20
     with pytest.raises(ValueError, match="at most 1022 MiB"):
         Backend.validate_config(
-            {
-                "foreground_write_policy": "producer_only",
-                "read_workspace_bytes": 1 << 30,
-            },
+            {"read_workspace_bytes": 1 << 30},
             use_direct_io=True,
         )
+
+
+@pytest.mark.parametrize("size", [0, -4096, True, 4097])
+def test_graid_requires_positive_aligned_workspace(size: int) -> None:
+    """Every Graid rank needs a nonzero, page-aligned read workspace."""
+    with pytest.raises(ValueError, match="read_workspace_bytes"):
+        Backend.validate_config({"read_workspace_bytes": size}, use_direct_io=True)

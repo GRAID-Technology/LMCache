@@ -38,6 +38,7 @@ from lmcache.v1.gpu_connector.gds_context import (
     allocate_gds_staging_buffer,
     allocate_shared_gds_read_workspace,
     deregister_gds_gpu_buffer,
+    gds_requires_registered_read_workspace,
     register_gds_gpu_buffer,
     release_gds_read_workspace,
     release_gds_staging_buffer,
@@ -148,9 +149,14 @@ class _TempGPUBuffer:
 
         flat_bytes = 0
         try:
+            if gds_requires_registered_read_workspace():
+                self._configure_registered_read_slots(device)
+                return
             self._shared_read_workspace = allocate_shared_gds_read_workspace(device)
             shared = self._shared_read_workspace
-            unfull_bytes = self._max_unfull_chunk_bytes()
+            unfull_bytes = min(
+                self._max_unfull_chunk_bytes(), sum(self._object_sizes) * max_batch_size
+            )
             cursor = 0
             if shared is not None and 0 < unfull_bytes <= shared.nbytes:
                 self._unfull_read_workspace = shared[:unfull_bytes]
@@ -304,8 +310,36 @@ class _TempGPUBuffer:
         return self._get_size_for_single_batch() // self._lmcache_tokens_per_chunk
 
     # Helper functions
+    def _configure_registered_read_slots(self, device: torch.device) -> None:
+        """Reuse one registered workspace across groups on the rank stream."""
+        unfull_bytes = self._max_unfull_chunk_bytes()
+        largest = round_up(max(max(self._object_sizes), unfull_bytes), 4096)
+        # Validate the rank for foreground writes as well, without allocating
+        # any unregistered object slots.
+        self._temp_buffer = allocate_gds_staging_buffer(0, device)
+        self._shared_read_workspace = allocate_shared_gds_read_workspace(
+            device, minimum_bytes=largest
+        )
+        shared = self._shared_read_workspace
+        if shared is None:
+            raise ValueError(f"Strict GDS read workspace on {device} is unavailable")
+        strides = [round_up(size, 4096) for size in self._object_sizes]
+        self._max_batch_size = min(self._max_batch_size, shared.nbytes // max(strides))
+        for object_idx, (size, stride) in enumerate(
+            zip(self._object_sizes, strides, strict=True)
+        ):
+            # Different groups run in order. The direct read collector flushes
+            # overlapping ranges, and the next DMA waits for prior scatter.
+            for batch_idx in range(self._max_batch_size):
+                start = batch_idx * stride
+                self._read_workspaces[batch_idx, object_idx] = shared[
+                    start : start + size
+                ]
+        if unfull_bytes:
+            self._unfull_read_workspace = shared[:unfull_bytes]
+
     def _max_unfull_chunk_bytes(self) -> int:
-        """Size the shared flat span for objects with extra sliding-window blocks."""
+        """Return the largest object with extra sliding-window lead blocks, or zero."""
         largest = 0
         for idx, group in enumerate(self._kv_groups_manager.object_groups):
             lead_bytes = 0
@@ -320,7 +354,7 @@ class _TempGPUBuffer:
                     lead_bytes += lead_shape.numel() * dtype.itemsize
             if lead_bytes:
                 largest = max(largest, self._object_sizes[idx] + lead_bytes)
-        return min(largest, sum(self._object_sizes) * self._max_batch_size)
+        return largest
 
     def _get_shape_for_kernel_group(
         self,

@@ -688,25 +688,19 @@ verify the installation.
        ROCm, and muFile on MUSA.
    * - ``--gds-l1-backend-config JSON``
      - Not set
-     - JSON object for an explicitly selected backend. For Graid, set
-       ``{"foreground_write_policy":"producer_only","write_windows_per_rank":32}``
-       to enable producer-only GPU writes. The window count ranges from 1
-       to 32 and defaults to 32. Producer-only writes require ``O_DIRECT``.
-       Set ``"read_max_bytes_in_flight":16777216`` in the same object to
-       enable a 16 MiB per-rank read prefetch budget. With healthy RAID5 GPU-queue
-       fallback and a shared direct workspace, a higher value enables up to
-       22 concurrent direct reads per rank within that workspace. With a
-       compatible native library, those reads use batched Linux AIO. The
-       default of zero keeps per-object reads. A
-       positive value must be 4 KiB-aligned and requires ``producer_only``
-       and native synchronous reads. Set ``"read_workspace_bytes":167772160``
-       to pin one 160 MiB read workspace per rank. This 4 KiB-aligned
-       capacity is independent of the read budget and requires
-       ``producer_only``. With batched native AIO and a registered worker rank,
-       LMCache can start one restore per rank during lookup. This uses a second
-       workspace of the configured size on each eligible rank. Requests with
-       no available lookup workspace read during retrieve. The default of zero
-       keeps per-object workspaces.
+     - JSON object for an explicitly selected backend. Graid uses producer
+       parity for foreground GPU writes and SSD DMA into GPU memory for restores.
+       It requires a supported RAID5 or RAID6 XFS slab and ``O_DIRECT``.
+       ``write_windows_per_rank`` ranges from 1 to 32 and defaults to 32.
+       ``read_workspace_bytes`` defaults to 160 MiB per rank and accepts a
+       positive 4 KiB multiple up to 1022 MiB. The workspace sets the read
+       budget. Rank registration fails if its workspace cannot register or
+       hold the largest aligned object, including lead blocks. Larger
+       restores reuse it across batches. Native AIO can start one restore per
+       rank at lookup using a second workspace of the same size.
+       For stable degraded RAID5/6, a peer rank additionally uses one
+       workspace of this size on the controller GPU and receives restored
+       KV through a same-node GPU copy.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on

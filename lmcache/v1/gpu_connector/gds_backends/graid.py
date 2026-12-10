@@ -25,6 +25,7 @@ from lmcache.v1.gpu_connector.gds_backends.base import (
     GDSBackend,
     GDSHandle,
     GDSUncertainCompletionError,
+    PeerReadState,
     ReadSegment,
     Submission,
 )
@@ -35,13 +36,14 @@ _PAGE = 4096
 _MAX_WINDOW_PAYLOAD = 1 << 20
 _MAX_STAGING_PAYLOAD = 16 << 20
 _MAX_STAGING_WITH_PARITY = 30 << 20
-_DEFAULT_READ_WORKSPACE_LIMIT = 30 << 20
+_DEFAULT_READ_WORKSPACE_BYTES = 160 << 20
 _PIN_LIMIT = 1 << 30
 _BAR_ALIGNMENT = 2 << 20
+_DEFAULT_WRITE_WINDOWS = 32
 _MAX_WRITE_WINDOWS = 32
 _PEER_WRITE = 16
 _PEER_READ = 1024
-_RAID5_GPU_READ = 2048
+_STABLE_DEGRADED = 4096
 _PRODUCER_ONLY = 512
 _LEASE_UNCERTAIN = -(1 << 63)
 _FIEMAP = 0xC020660B
@@ -179,8 +181,6 @@ def _declare_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_int64),
         ctypes.c_void_p,
     )
-    lib.graid_gds_read_async.argtypes = io_args
-    lib.graid_gds_read_async.restype = ctypes.c_int
     read_sync = getattr(lib, "graid_gds_read_sync", None)
     if read_sync is not None:
         read_sync.argtypes = io_args
@@ -199,8 +199,10 @@ def _declare_signatures(lib: ctypes.CDLL) -> None:
     if prepare_peer_read is not None:
         prepare_peer_read.argtypes = (ctypes.c_int, ctypes.c_void_p)
         prepare_peer_read.restype = ctypes.c_int
-    lib.graid_gds_write_async.argtypes = io_args
-    lib.graid_gds_write_async.restype = ctypes.c_int
+    prepare_read_staging = getattr(lib, "graid_gds_prepare_read_staging", None)
+    if prepare_read_staging is not None:
+        prepare_read_staging.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+        prepare_read_staging.restype = ctypes.c_int
 
 
 class Backend(GDSBackend):
@@ -220,10 +222,8 @@ class Backend(GDSBackend):
         # Retain tensor views until the native allocation can be released.
         self._staging_allocations: dict[int, torch.Tensor] = {}
         self._parity_sidecars: dict[int, _ParitySidecar] = {}
-        self._producer_only = False
-        self._concurrent_write_windows = 1
-        self._read_max_bytes_in_flight = 0
-        self._read_workspace_bytes = 0
+        self._concurrent_write_windows = _DEFAULT_WRITE_WINDOWS
+        self._read_workspace_bytes = _DEFAULT_READ_WORKSPACE_BYTES
         self._foreground_allocations: dict[int, tuple[int, ...]] = {}
         self._geometry: _NativeGeometry | None = None
         self._foreground_submit: Callable[..., int] | None = None
@@ -302,8 +302,8 @@ class Backend(GDSBackend):
 
     @property
     def uses_windowed_transfers(self) -> bool:
-        """Use bounded controller and producer windows for the strict policy."""
-        return self._producer_only
+        """Use producer write windows and registered rank read workspaces."""
+        return True
 
     @property
     def restore_device(self) -> torch.device | None:
@@ -312,8 +312,8 @@ class Backend(GDSBackend):
 
     @property
     def direct_read_workspace_limit(self) -> int:
-        """Keep the per-object budget unless a shared workspace is requested."""
-        return self._read_workspace_bytes or _DEFAULT_READ_WORKSPACE_LIMIT
+        """Return the maximum direct read allocation for each workspace."""
+        return self.read_workspace_bytes
 
     @property
     def read_workspace_bytes(self) -> int:
@@ -321,22 +321,19 @@ class Backend(GDSBackend):
         return self._read_workspace_bytes
 
     @property
+    def requires_registered_read_workspace(self) -> bool:
+        """Require a registered rank workspace for every slab restore."""
+        return True
+
+    @property
     def direct_read_max_bytes_in_flight(self) -> int:
-        """Allow more direct reads when Graid supports healthy RAID5 overflow."""
-        geometry = self._geometry
-        if (
-            not self._read_workspace_bytes
-            or geometry is None
-            or geometry.raid_level != 5
-            or not geometry.capabilities & _RAID5_GPU_READ
-        ):
-            return 0
-        return min(self._read_workspace_bytes, self._read_max_bytes_in_flight)
+        """Bound direct reads by the rank workspace capacity."""
+        return self.read_workspace_bytes
 
     @property
     def read_max_bytes_in_flight(self) -> int:
-        """Return the configured per-rank read prefetch budget in bytes."""
-        return self._read_max_bytes_in_flight
+        """Return the per-rank read budget derived from workspace capacity."""
+        return self.read_workspace_bytes
 
     def supports_direct_read_workspace(self, device: torch.device) -> bool:
         """Offer peer workspace qualification only on the advertised native path."""
@@ -364,74 +361,56 @@ class Backend(GDSBackend):
     def validate_config(
         cls, options: dict[str, object], *, use_direct_io: bool
     ) -> None:
-        """Validate the foreground policy, write windows, and read budget.
+        """Validate producer window count and registered read workspace size.
 
         Args:
-            options: Optional write policy, producer windows, and read byte budget.
+            options: Optional write window count and read workspace byte size.
             use_direct_io: Whether the slab uses direct I/O.
         Raises:
             ValueError: The options are unknown, out of range, or incompatible.
         """
-        unknown = options.keys() - {
-            "foreground_write_policy",
-            "write_windows_per_rank",
-            "read_max_bytes_in_flight",
-            "read_workspace_bytes",
-        }
+        unknown = options.keys() - {"write_windows_per_rank", "read_workspace_bytes"}
         if unknown:
             raise ValueError(f"Graid backend_config has unknown options: {unknown}")
-        policy = options.get("foreground_write_policy", "default")
-        if policy not in ("default", "producer_only"):
-            raise ValueError("Invalid Graid foreground_write_policy")
-        if policy == "producer_only" and not use_direct_io:
-            raise ValueError("Graid producer_only requires O_DIRECT")
-        windows = options.get("write_windows_per_rank", _MAX_WRITE_WINDOWS)
+        if not use_direct_io:
+            raise ValueError("Graid requires O_DIRECT")
+        windows = options.get("write_windows_per_rank", _DEFAULT_WRITE_WINDOWS)
         if type(windows) is not int or not 1 <= windows <= _MAX_WRITE_WINDOWS:
             raise ValueError(
                 f"Graid write_windows_per_rank must be an integer from 1 to "
                 f"{_MAX_WRITE_WINDOWS}"
             )
-        read_budget = options.get("read_max_bytes_in_flight", 0)
-        if type(read_budget) is not int or read_budget < 0 or read_budget % _PAGE:
-            raise ValueError(
-                "Graid read_max_bytes_in_flight must be a 4 KiB-aligned byte count"
-            )
-        if read_budget and policy != "producer_only":
-            raise ValueError("Graid read_max_bytes_in_flight requires producer_only")
-
-        workspace = options.get("read_workspace_bytes", 0)
+        workspace = options.get("read_workspace_bytes", _DEFAULT_READ_WORKSPACE_BYTES)
         if (
             type(workspace) is not int
-            or not 0 <= workspace <= _PIN_LIMIT - _BAR_ALIGNMENT
+            or not 0 < workspace <= _PIN_LIMIT - _BAR_ALIGNMENT
             or workspace % _PAGE
         ):
             raise ValueError(
-                "Graid read_workspace_bytes must be 4 KiB-aligned and at most 1022 MiB"
+                "Graid read_workspace_bytes must be positive, 4 KiB-aligned "
+                "and at most 1022 MiB"
             )
-        if workspace and policy != "producer_only":
-            raise ValueError("Graid read_workspace_bytes requires producer_only")
 
     def configure(self, options: dict[str, object], *, use_direct_io: bool) -> None:
         """Apply the validated Graid settings before opening the slab.
 
         Args:
-            options: Optional write policy, producer windows, and read byte budget.
+            options: Optional write window count and read workspace byte size.
             use_direct_io: Whether the slab uses direct I/O.
         Raises:
             ValueError: The options are invalid for Graid.
         """
         self.validate_config(options, use_direct_io=use_direct_io)
-        self._producer_only = options.get("foreground_write_policy") == "producer_only"
-        windows = cast(int, options.get("write_windows_per_rank", _MAX_WRITE_WINDOWS))
-        self._concurrent_write_windows = windows if self._producer_only else 1
-        self._read_max_bytes_in_flight = cast(
-            int, options.get("read_max_bytes_in_flight", 0)
+        self._concurrent_write_windows = cast(
+            int, options.get("write_windows_per_rank", _DEFAULT_WRITE_WINDOWS)
         )
-        self._read_workspace_bytes = cast(int, options.get("read_workspace_bytes", 0))
+        self._read_workspace_bytes = cast(
+            int, options.get("read_workspace_bytes", _DEFAULT_READ_WORKSPACE_BYTES)
+        )
 
     @property
     def concurrent_write_windows(self) -> int:
-        """Return the configured producer count, or one for ordinary writes."""
+        """Return the configured producer write window count."""
         return self._concurrent_write_windows
 
     def validate_foreground_device(self, device: torch.device) -> None:
@@ -520,11 +499,9 @@ class Backend(GDSBackend):
         if size <= 0 or size % 4096:
             raise ValueError("graid slab size must be positive and 4096-byte aligned")
         lib = self.library()
-        if (
-            self._read_max_bytes_in_flight
-            and getattr(lib, "graid_gds_read_sync", None) is None
-        ):
-            raise RuntimeError("Graid read prefetch requires graid_gds_read_sync")
+        read_sync = getattr(lib, "graid_gds_read_sync", None)
+        if read_sync is None:
+            raise RuntimeError("Graid direct reads require graid_gds_read_sync")
         self._ensure_driver_open()
         with ExitStack() as directory_cleanup:
             directory = os.open(location, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -548,19 +525,18 @@ class Backend(GDSBackend):
                     )
                 _check(lib.graid_gds_validate_fd(fd), "validate slab backing")
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if self._producer_only:
-                    self._negotiate_foreground(fd)
+                self._negotiate_foreground(fd)
                 os.ftruncate(fd, 0)
                 os.posix_fallocate(fd, 0, size)
-                if self._producer_only:
-                    self._allocation_ranges = _stripe_ranges(
-                        fd, size, self.foreground_transfer_alignment
-                    )
+                self._allocation_ranges = _stripe_ranges(
+                    fd, size, self.foreground_transfer_alignment
+                )
                 handle = AsyncHandle(
                     lib,
                     fd,
                     os.path.join(location, "lmcache_gds_slab.bin"),
                     self._parity_sidecars,
+                    read_sync,
                 )
                 slab_cleanup.pop_all()
                 return handle
@@ -719,12 +695,13 @@ class AsyncHandle(GDSHandle):
         fd: int,
         path: str,
         parity_sidecars: dict[int, _ParitySidecar],
+        read_sync: Callable[..., int],
     ) -> None:
         super().__init__(path)
         self._lib = library
         self._fd = fd
         self._parity_sidecars = parity_sidecars
-        self._read_sync = getattr(library, "graid_gds_read_sync", None)
+        self._read_sync = read_sync
         self._read_batch = getattr(library, "graid_gds_read_batch_sync", None)
 
     @property
@@ -734,8 +711,8 @@ class AsyncHandle(GDSHandle):
 
     @property
     def concurrent_read_windows(self) -> int:
-        """Double-buffer synchronous reads and keep legacy callbacks serial."""
-        return 2 if self._read_sync is not None else 1
+        """Use the two-segment layout for synchronous direct reads."""
+        return 2
 
     @property
     def supports_read_batch(self) -> bool:
@@ -760,7 +737,7 @@ class AsyncHandle(GDSHandle):
             )
         )
         results = (ctypes.c_int64 * len(segments))()
-        receipts = [
+        receipts: list[Submission] = [
             _GraidLeaseSubmission(segment.size, segment.file_offset, segment.buf_offset)
             for segment in segments
         ]
@@ -785,6 +762,69 @@ class AsyncHandle(GDSHandle):
         _check(result, "qualify peer read workspace")
         return True
 
+    def peer_read_state(self) -> PeerReadState:
+        """Return the live generation and eligible peer route for this slab.
+
+        Raises:
+            OSError: Geometry is changing or this VD admits neither peer route.
+        """
+        geometry = _NativeGeometry()
+        _check(
+            self._lib.graid_gds_query_geometry(self.fd, ctypes.byref(geometry)),
+            "query Graid peer read state",
+        )
+        if geometry.capabilities & _PEER_READ:
+            return PeerReadState(geometry.generation, degraded=False)
+        if geometry.capabilities & _STABLE_DEGRADED:
+            return PeerReadState(geometry.generation, degraded=True)
+        raise OSError(errno.EOPNOTSUPP, "Graid VD has no eligible peer read route")
+
+    def prepare_read_staging(self, buffer: torch.Tensor, peer: torch.device) -> None:
+        """Attach controller staging and grant the peer CUDA read access.
+
+        Args:
+            buffer: Registered controller GPU allocation.
+            peer: Local rank GPU that will copy the restored bytes.
+        Raises:
+            OSError: The peer path or native attachment is unavailable.
+        """
+        prepare = getattr(self._lib, "graid_gds_prepare_read_staging", None)
+        if (
+            prepare is None
+            or peer.index is None
+            or buffer.device.index is None
+            or not torch.cuda.can_device_access_peer(peer.index, buffer.device.index)
+        ):
+            raise OSError(errno.EOPNOTSUPP, "Graid peer read staging is unavailable")
+        _check(prepare(self.fd, buffer.data_ptr(), peer.index), "prepare read staging")
+
+    def copy_read_staging(
+        self, source: torch.Tensor, destination: torch.Tensor, stream: int
+    ) -> None:
+        """Queue a device-to-device copy from peer-readable controller staging.
+
+        Args:
+            source: Validated logical bytes on the controller GPU.
+            destination: A view of the peer rank's workspace.
+            stream: CUDA stream handle on the peer device.
+        Raises:
+            GDSUncertainCompletionError: CUDA could not issue the copy safely.
+        """
+        # Third Party
+        from cupy.cuda import runtime
+
+        try:
+            with torch.cuda.device(destination.device):
+                runtime.memcpyAsync(
+                    destination.data_ptr(),
+                    source.data_ptr(),
+                    destination.nbytes,
+                    runtime.memcpyDeviceToDevice,
+                    stream,
+                )
+        except runtime.CUDARuntimeError as error:
+            raise GDSUncertainCompletionError("Graid peer copy failed") from error
+
     def read_async(
         self,
         buf_base: int,
@@ -793,26 +833,9 @@ class AsyncHandle(GDSHandle):
         buf_offset: int,
         raw_stream: int,
     ) -> Submission:
-        """Enqueue aligned slab-to-GPU I/O; expose terminal bytes or negative errno."""
-        return self._submit("read", buf_base, size, file_offset, buf_offset, raw_stream)
-
-    def read_window(
-        self,
-        buf_base: int,
-        size: int,
-        file_offset: int,
-        buf_offset: int,
-        raw_stream: int,
-    ) -> Submission:
-        """Read into the leased window, using caller-thread I/O when available."""
+        """Read into the registered GPU range and return its terminal receipt."""
         return self._submit(
-            "read",
-            buf_base,
-            size,
-            file_offset,
-            buf_offset,
-            raw_stream,
-            read_sync=self._read_sync,
+            "read", self._read_sync, buf_base, size, file_offset, buf_offset, raw_stream
         )
 
     def write_async(
@@ -823,9 +846,26 @@ class AsyncHandle(GDSHandle):
         buf_offset: int,
         raw_stream: int,
     ) -> Submission:
-        """Enqueue aligned GPU-to-slab I/O after CUDA producer completion."""
+        """Submit a producer-parity write from a window with a parity sidecar.
+
+        Raises:
+            ValueError: The buffer lacks a parity sidecar or I/O is unaligned.
+            OSError: The native write was rejected.
+            GDSUncertainCompletionError: Graid could not prove CUDA work drained.
+        """
+        sidecar = self._parity_sidecars.get(buf_base)
+        if sidecar is None:
+            raise ValueError("Graid GPU writes require a producer parity sidecar")
+        logger.debug("Graid producer parity requested for %d bytes", size)
         return self._submit(
-            "write", buf_base, size, file_offset, buf_offset, raw_stream
+            "write",
+            sidecar.submit,
+            buf_base,
+            size,
+            file_offset,
+            buf_offset,
+            raw_stream,
+            parity_args=(sidecar.offset, sidecar.capacity, sidecar.generation),
         )
 
     def write_from_host(self, data: memoryview, offset: int, extent: int) -> None:
@@ -860,13 +900,14 @@ class AsyncHandle(GDSHandle):
     def _submit(
         self,
         operation: str,
+        submit: Callable[..., int],
         buf_base: int,
         size: int,
         file_offset: int,
         buf_offset: int,
         raw_stream: int,
         *,
-        read_sync: Callable[..., int] | None = None,
+        parity_args: tuple[int, ...] = (),
     ) -> Submission:
         if (
             size <= 0
@@ -874,23 +915,7 @@ class AsyncHandle(GDSHandle):
             or any(value % 4096 for value in (buf_base, size, file_offset, buf_offset))
         ):
             raise ValueError("graid I/O requires positive size and 4096-byte alignment")
-        submission_type = Submission
-        submit: Callable[..., int] = (
-            self._lib.graid_gds_read_async
-            if operation == "read"
-            else self._lib.graid_gds_write_async
-        )
-        parity_args: tuple[int, ...] = ()
-        sidecar = self._parity_sidecars.get(buf_base) if operation == "write" else None
-        if read_sync is not None:
-            submission_type = _GraidLeaseSubmission
-            submit = read_sync
-        elif sidecar is not None:
-            submission_type = _GraidLeaseSubmission
-            submit = sidecar.submit
-            parity_args = (sidecar.offset, sidecar.capacity, sidecar.generation)
-            logger.debug("Graid producer parity requested for %d bytes", size)
-        sub = submission_type(size, file_offset, buf_offset)
+        sub = _GraidLeaseSubmission(size, file_offset, buf_offset)
         result = submit(
             self.fd,
             ctypes.c_void_p(buf_base),
@@ -901,7 +926,7 @@ class AsyncHandle(GDSHandle):
             ctypes.byref(sub.result),
             ctypes.c_void_p(raw_stream),
         )
-        if sidecar is not None and result == -errno.EIO:
+        if parity_args and result == -errno.EIO:
             raise GDSUncertainCompletionError("Graid failed to prove CUDA work drained")
         _check(result, f"graid {operation}")
         return sub

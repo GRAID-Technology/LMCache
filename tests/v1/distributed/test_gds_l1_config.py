@@ -62,7 +62,7 @@ def test_producer_window_count(count: int | None, tagged: bool) -> None:
     add_mp_server_args(parser)
     add_storage_manager_args(parser)
     args = ["--eviction-policy", "LRU"]
-    options: dict[str, object] = {"foreground_write_policy": "producer_only"}
+    options: dict[str, object] = {}
     if count is not None:
         options["write_windows_per_rank"] = count
     if tagged:
@@ -98,14 +98,31 @@ def test_producer_window_count(count: int | None, tagged: bool) -> None:
     ("backend", "options", "extra", "error"),
     [
         ("auto", "{}", [], "explicit"),
-        ("ugds", '{"foreground_write_policy":"producer_only"}', [], "ugds"),
+        ("ugds", '{"write_windows_per_rank":32}', [], "ugds"),
         ("graid", "[]", [], "JSON object"),
         ("graid", "{", [], "JSON"),
         ("graid", '{"unknown":1}', [], "unknown"),
-        ("graid", '{"foreground_write_policy":"bad"}', [], "foreground_write_policy"),
         (
             "graid",
             '{"foreground_write_policy":"producer_only"}',
+            [],
+            "unknown options.*foreground_write_policy",
+        ),
+        (
+            "graid",
+            '{"strict_direct_reads":true}',
+            [],
+            "unknown options.*strict_direct_reads",
+        ),
+        (
+            "graid",
+            '{"read_max_bytes_in_flight":167772160}',
+            [],
+            "unknown options.*read_max_bytes_in_flight",
+        ),
+        (
+            "graid",
+            "{}",
             ["--no-gds-l1-use-direct-io"],
             "O_DIRECT",
         ),

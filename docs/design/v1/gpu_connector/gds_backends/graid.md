@@ -15,9 +15,8 @@ and verify both the directory and slab descriptor before truncating or
 preallocating the slab. Require CUDA and `O_DIRECT`. A filesystem mounted
 below the selected Graid mount must pass the same backing-device check.
 
-The MP adapter requires ABI 1 of `libgraid_gds.so` and both the native
-read and write capability bits. A read-only driver checkpoint cannot start
-an LMCache server with this backend.
+The MP adapter requires ABI 1 of `libgraid_gds.so`, synchronous direct reads,
+and the producer-parity write ABI for the configured window count.
 
 ## I/O contract
 
@@ -28,8 +27,8 @@ the driver and CUDA core in `docs/lmcache-gds-design.md`.
 
 | Operation | LMCache responsibility | Graid responsibility |
 | --- | --- | --- |
-| GPU store to GDS | Reserve an unpublished XFS slab range. Pack KV on the owning rank GPU. In producer-only mode, pad the range to complete stripes and provide the P or P/Q sidecar. | Validate the mapped range, select an eligible queue, retain DMA leases, and submit member writes and any journal I/O. |
-| GDS restore | Read through the owning rank's windows on the controller GPU, validate every receipt, then copy and scatter the logical bytes to the rank's KV pages. | Build member PRPs for direct SSD DMA to each registered read window. Reconstruct missing data on the Graid GPU when the RAID group is degraded. |
+| GPU store to GDS | Reserve an unpublished XFS slab range, pack KV on the owning rank GPU, pad to complete stripes, and provide the P or P/Q sidecar. | Validate the mapped range, select an eligible queue, retain DMA leases, and submit member writes and any journal I/O. |
+| GDS restore | Validate every receipt and scatter logical bytes from the rank workspace. For a degraded peer restore, copy validated bytes from controller staging first. | Build member PRPs for direct SSD DMA to the registered workspace or controller staging. Reconstruct missing data on the Graid GPU. |
 | RAM-to-GDS demotion | Write from aligned RAM and keep the source readable until the full write succeeds and the GDS object is published. | Apply the appropriate parity, journaling, and member submission path for the live RAID state. |
 
 GDS-only mode uses the slab as its L1 tier. In the tagged hierarchy, RAM is
@@ -40,7 +39,7 @@ for ownership and lookup ordering.
 The native interface owns registration, I/O submission, completion, and
 teardown. It keeps GPU mappings and the slab file alive through terminal
 completion. Eligible healthy RAID5 reads use member SSD DMA directly into
-the controller-local registered GPU window.
+the owning rank's registered GPU workspace.
 
 Use 4 KiB-aligned file offsets, buffer offsets, and lengths. A complete read
 returns the requested byte count after the bytes are visible to CUDA. Validate
@@ -52,12 +51,10 @@ their receipts before returning to the scatter caller. Graid opts in through
 `GDSBackend.requires_read_validation`; other backends retain stream ordering
 and their existing terminal validation.
 
-For GPU-originated writes, the new data stays in LMCache's registered staging
-allocation through parity calculation and member SSD completion. The
-controller path uses Graid scratch for parity and old inputs. The strict
-producer-only path supplies parity from the rank GPU and requires complete
-stripe coverage. Both paths retain the mapping through completion, abort,
-and client exit. The [Graid adapter](../../../../../lmcache/v1/gpu_connector/gds_backends/graid.py)
+For GPU-originated writes, new data and producer-computed parity stay in
+LMCache's registered GPU write allocation through member SSD completion.
+Writes cover complete stripes. Graid retains mappings through completion,
+abort, and client exit. The [Graid adapter](../../../../../lmcache/v1/gpu_connector/gds_backends/graid.py)
 binds the native capabilities and owns the slab and buffer handles.
 
 ## Slab capacity and lifetime
@@ -112,10 +109,8 @@ requested byte length. The common context transfers slices of at most 16 MiB.
 
 After stream completion, unregister every logical slice, then call
 `graid_gds_release_buffer` before dropping the tensor view. Failed native
-release retains ownership for retry. Migration constructs before the slab
-exists and replaces its initial staging through the owning context before first
-registration. Demand CUDA staging and hardware readback use the same allocation
-contract.
+release retains ownership for retry. Rank read workspaces, producer write
+windows, and direct hardware readback use this allocation contract.
 
 ## Native library checkpoint
 
@@ -204,26 +199,118 @@ fault that prevents the original core from acknowledging shutdown still
 requires a reboot on the tested hardware. Cooperative recovery has local
 test coverage and awaits hardware qualification.
 
-## Single-member degraded RAID5
+## Degraded RAID5 and RAID6
 
-The SIO 2.1.0 driver and GPU core admit native I/O to a stable RAID5 group
-with exactly one unavailable member. The core advertises the degraded-read
-capability when it registers its command mailbox. Healthy reads still use
-SRAID. Degraded reads go through the GPU queue so surviving SSD reads can
-supply Graid's reconstruction, which writes the missing blocks directly into
-the LMCache CUDA staging allocation.
+### Strict direct reads
+
+SIO admits native reads on a stable degraded VD when the core advertises
+`DEGRADED_READ` and the destination is registered on the controller GPU.
+RAID5 allows one unavailable member. RAID6 allows one or two.
+
+The Graid GPU queue submits member reads. Surviving SSDs DMA requested
+blocks directly into the owning TP rank's registered workspace on the
+controller GPU. If a request needs a block on a missing member, the
+surviving SSDs DMA extra reconstruction inputs into Graid-owned GPU
+scratch. The Graid GPU can also reuse requested blocks already in the
+workspace. It reconstructs missing data and writes the recovered bytes
+directly into their final offsets in the workspace. RAID5 uses P for
+one missing data block. RAID6 uses surviving P or Q for one missing
+data block and both P and Q for two. LMCache validates the read batch
+after member DMA and reconstruction complete, then scatters the KV
+into the rank's model pages.
+
+| TP rank placement | Starting with a stable degraded VD | An optimal VD loses a member while serving |
+| --- | --- | --- |
+| Controller GPU | The rank can register its workspace and restore through the GPU queue. | The driver may reuse the local registration once the VD stabilizes, provided its DMA attachments still match all surviving members. |
+| Peer GPU | LMCache qualifies controller staging and the local GPU copy path. | Direct peer reads lose eligibility. LMCache retries a drained attempt through controller staging when the VD is stably degraded. Uncertain I/O quarantines the old workspace. |
+
+Peer admission checks the whole VD state, even when the request needs
+only blocks on surviving SSDs. The peer alias on the controller GPU is
+read-only. Eligible optimal RAID5 peer reads target their registered rank
+workspace directly. Every required TP shard must validate for the restore
+to succeed.
+Uncertain DMA retains the registration and buffers under the existing
+quarantine rules.
+
+Native admission stops during rebuild and topology transitions. If a
+surviving or returning member lacks a matching DMA attachment, the
+controller-local workspace must be released and re-registered before
+native I/O resumes. See the gpuraid guide's RAID5 and RAID6 section for
+the member DMA and reconstruction paths.
+
+### Controller staging for degraded peer restores
+
+On a stable degraded RAID5 or RAID6 VD, LMCache uses a bounded registered
+staging workspace on the Graid controller GPU for peer-rank reads.
+Surviving SSDs DMA requested bytes into the staging workspace and
+any extra data or parity needed for reconstruction into the core's
+existing GPU scratch. The Graid GPU queue reconstructs missing bytes
+into the staging workspace and completes the ordinary native read.
+
+After validating all native read receipts and the admitted DG
+generation, LMCache copies the logical KV bytes to the requesting
+rank's workspace with one same-node GPU-to-GPU copy per completed
+range. The rank waits for that copy before scattering into KV pages.
+The rank workspace only needs to be a CUDA copy destination on this
+route. The data remains on GPUs throughout. Controller-local reads and
+eligible optimal RAID5 peer reads still use direct DMA to their rank
+workspaces.
+
+Route selection uses the live generation and stable-degraded bit in
+`QUERY_GEOMETRY`. The paired native library qualifies the controller
+registration with `graid_gds_prepare_read_staging` and grants CUDA
+read access to the peer. LMCache allocates one controller workspace
+per participating peer GPU, sized by `read_workspace_bytes`, when that
+peer first uses the degraded route. Rank startup checks that its
+workspace can hold the largest aligned object. Larger restores use
+bounded batches.
+
+If the DG changes before LMCache accepts a read attempt, discard that
+attempt's results. Wait for known completion of all submitted member
+DMA and CUDA operations before recycling their slots. On a stable
+degraded generation, revalidate the surviving member attachments and
+retry as a fresh staged read, or report a failed cache restore if a
+retry is unavailable. Foreground and lookup prefetch share this route.
+Keep the staging slot through native completion and synchronization of
+the GPU copy stream. Keep the peer destination through scatter. Quarantine
+ranges with uncertain completion and retain the references needed
+to prevent reuse.
+
+Software tests cover the generation transition, native read failures,
+unqualified peer copying, and retention after uncertain DMA or CUDA
+copy completion.
+
+#### RAID5 hardware validation on two H100s
+
+On 2026-12-10, the test used the existing three-member RAID5 VD on
+`/mnt/graid` at `172.17.2.24`, two H100s with MPS enabled, and a
+separate test slab. Both ranks restored 24 MiB byte for byte through
+direct DMA while DG0 was optimal.
+
+For the transition probe, PD1 went offline after native SSD AIO had
+completed and before LMCache accepted the healthy peer result.
+LMCache discarded that attempt, reread the same extent into the
+controller workspace, and copied 24 MiB to the peer. The bytes matched.
+Four further reads per rank matched with PD1 offline. A fresh peer
+workspace also qualified and restored data while the DG was degraded.
+
+On stable degraded RAID5, Qwen TP=2 replayed an 11,767-token prompt after
+clearing vLLM's prefix cache. LMCache reported 6,400 restored tokens on
+each rank. The native AIO trace recorded 15 segments and 104,501,248
+bytes per route into TP0's workspace and controller staging for TP1.
+The peer rank's workspace received the logical KV through a GPU copy.
+The original driver and XFS mount were restored and PD1 began rebuilding.
+Evidence is in `/root/graid24-controller-staging.jDhH4B/` on the test node.
+Hardware validation for RAID6 peer staging and member loss with active
+SSD DMA remains open. Cross-node P2P testing remains deferred.
+
+### Degraded RAID5 writes
 
 Degraded writes read new data from the LMCache allocation and use Graid GPU
 scratch for old data and parity. The RAID5 journal resolves new-data addresses
 through the request's CUDA mapping. Journal-data completion precedes the
 metadata and final data commits. The driver retains the DMA lease through
 terminal completion.
-
-During rebuild or topology transitions, native requests fail closed. A
-registration can survive the loss of a member if all surviving peers still
-match the original DMA attachments. Releasing and re-registering the staging
-allocation is required when the active group gains a peer absent from its
-DMA attachments.
 
 ## RAM-to-GDS demotion
 
@@ -282,26 +369,28 @@ Cross-node P2P testing remains deferred.
 
 ## Producer-only foreground writes and local TP restores
 
-Select this policy on an LMCache MP server with a whole-VD RAID5 or RAID6 XFS
-slab. The matched Graid driver, core, and native library must expose the slab's
-live geometry and strict write support. Enable
+Native Graid GDS requires a whole-VD RAID5 or RAID6 XFS slab with 4 KiB
+strips and `O_DIRECT`. The matched Graid driver, core, and native library must
+expose live geometry, producer-parity writes, and synchronous direct reads. Enable
 `GRAID_GDS_EXPERIMENTAL_FULL_STRIPE_PARITY=1` in the Graid core service. For
 ranks on peer GPUs, also enable `GRAID_GDS_EXPERIMENTAL_PEER_WRITE=1` and
 make the Graid controller GPU and the selected rank GPUs visible to MP.
 
-Put Graid write settings in the backend config JSON. Use
-`--gds-l1-backend-config` with standalone GDS flags or the `backend_config`
-field on a tagged GDS manager. Both require the explicit `graid` backend
-when using Graid options. `foreground_write_policy` defaults to `default`,
-and `producer_only` requires `O_DIRECT`. The commands below use an existing
-private XFS directory on the validated Graid VD.
+Use the explicit `graid` backend. It always uses producer parity for GPU writes
+and direct reads into the rank's registered workspace. The optional
+`--gds-l1-backend-config` JSON, or `backend_config` on a tagged GDS manager,
+configures `write_windows_per_rank` and `read_workspace_bytes`. The examples
+use the defaults of 32 write windows and a 160 MiB read workspace per rank.
+
+Remove `foreground_write_policy`, `strict_direct_reads`, and
+`read_max_bytes_in_flight` from existing Graid backend JSON. Keep any custom
+`write_windows_per_rank` and `read_workspace_bytes` values.
 
 ```bash
 lmcache server --supported-transfer-mode lmcache_driven \
   --chunk-size 1600 --separate-object-groups --eviction-policy LRU \
   --l1-size-gb 2048 --gds-l1-path /mnt/graid/lmcache-slab \
-  --gds-l1-backend graid \
-  --gds-l1-backend-config '{"foreground_write_policy":"producer_only","write_windows_per_rank":32}'
+  --gds-l1-backend graid
 ```
 
 Use tagged tiers for RAM-first placement, with foreground GDS spills and
@@ -310,7 +399,7 @@ host-direct RAM demotion.
 ```bash
 lmcache server --supported-transfer-mode lmcache_driven --eviction-policy LRU \
   --l1-manager '{"type":"DRAM","tag":"ram","size_gb":16}' \
-  --l1-manager '{"type":"GDS","tag":"gds","size_gb":32,"path":"/mnt/graid","backend":"graid","backend_config":{"foreground_write_policy":"producer_only"}}' \
+  --l1-manager '{"type":"GDS","tag":"gds","size_gb":32,"path":"/mnt/graid","backend":"graid"}' \
   --local-hierarchy '{"ram_tag":"ram","gds_tag":"gds","p2p_receive_reserve_gb":0,"demotion":true}'
 ```
 
@@ -324,90 +413,38 @@ parity from that producer window. A rejected or short write leaves the
 GDS object unpublished. A controller or DG generation change requires an MP
 restart to pick up new geometry.
 
-Native restores keep up to 16 MiB of native read payload in flight per rank.
-With `graid_gds_read_sync`, MP allocates up to two independently registered
-8 MiB windows and streams on demand per destination device. Large-object
-restores submit both segments to native I/O workers. Each completed segment
-is validated and copied into the rank workspace while the other window can
-service storage I/O. A peer rank uses a same-node CUDA copy from the controller
-GPU. A window can be reused after its copy completes. Different ranks retain
-separate windows.
+#### Direct restores
 
-On failure, drain the outstanding native reads before releasing the rank lease.
-A terminal short read fails the restore before that segment is copied. An
-uncertain completion quarantines the slab. Shutdown drains all active leases
-before releasing registrations. Older ABI 1 libraries use one window per rank
-with a 16 MiB window and the CUDA host callback. Ordinary stream-ordered reads
-keep the async ABI.
-This routing supports local TP=1/2/4/8.
+LMCache allocates one 160 MiB GPU workspace per TP rank. Set
+`read_workspace_bytes` to override that size in 4 KiB increments. The Graid
+pin includes 2 MiB of alignment allowance, so the maximum usable workspace is
+1022 MiB. Rank registration requires an eligible native read route and
+capacity for the largest 4 KiB-aligned KV object, including any sliding-window
+lead blocks. This routing supports local TP=1/2/4/8 when each rank qualifies.
 
-Controller-local object groups that fit the default 30 MiB per-object budget
-can use an independently allocated, registered LMCache workspace as the
-read destination. A rank reads the object directly into this workspace and
-validates every aligned segment before scattering KV into the engine pages.
-The workspace owns its last-page padding. Each pinned slot replaces the
-corresponding region in the flat allocation. The remaining flat workspace
-holds all unpinned slots and has room for the largest supported unfull chunk
-with lead blocks. On healthy RAID5, the native library can also attach a
-peer rank's eligible workspace as a direct SSD DMA destination. The driver
-validates the registered VD and member topology and retains the mapping through
-member completion. A compatible Graid core can also submit healthy RAID5 reads
-through its GPU queue when SRAID runs out of resources before member commands
-are published. Both executors use the rank's pinned BAR1 destination. The rank
-uses staging when peer-read qualification is unavailable. Under the default
-per-object policy, larger groups use the windowed restore path.
-The direct path issues up to two 8 MiB reads into disjoint workspace ranges.
-It drains the rank stream before reusing a slot and joins both reads before
-the scatter can consume it.
+Each scatter processes up to four regular objects, bounded by workspace
+capacity. Large restores reuse slots in subsequent batches after SSD reads
+and GPU scatter complete. Graid registers the workspace for SSD DMA and can
+attach an eligible peer rank's mapping to an optimal RAID5 VD. Healthy
+RAID5 can use SRAID or the Graid GPU queue under load. Both routes DMA to
+the same BAR1-backed rank workspace. See [strict direct reads on a
+degraded VD](#strict-direct-reads) for controller-local reconstruction and
+current peer rank admission, and [controller
+staging](#controller-staging-for-degraded-peer-restores) for
+same-node peer ranks on stable degraded RAID5/6.
 
-Set `read_workspace_bytes` in the Graid backend config to pin one workspace
-per TP rank in producer-only mode. For example, `167772160` reserves 160 MiB
-of DMA-usable space per rank. LMCache places 4 KiB-aligned object slots in the
-workspace and uses ordinary staging for slots that do not fit. The Graid
-registration limit includes 2 MiB of alignment padding, so a 1 GiB pin can
-expose at most 1022 MiB of usable space. The workspace capacity is independent
-of the read submission budget.
-
-Set `read_max_bytes_in_flight` in the Graid backend config to prefetch
-multiple KV objects per rank. It accepts a 4 KiB-aligned byte count. Zero
-retains the per-object restore path. A positive value requires producer-only
-mode and `graid_gds_read_sync`.
-
-The prefetch path interleaves aligned segments from the objects in a rank's
-current scatter batch. A completed direct read makes its budget available
-immediately. A completed staged read keeps its budget and controller window
-until its GPU copy finishes. The rank can then admit another segment while
-other reads are still running. The default limit is 16 MiB and eight reads
-per rank, with each transfer up to 8 MiB. On failure, the rank
-stops admission, drains outstanding work and reports the failure before the
-batch can scatter into the inference engine's KV cache.
-
-With a shared workspace and a Graid build that supports healthy RAID5 GPU-queue
-fallback, setting `read_max_bytes_in_flight` above 16 MiB enables up to 22 native
-reads per rank into direct buffers. LMCache combines nonoverlapping reader slots
-across regular and trailing chunk groups. Scatter runs after its reads validate.
-A slot reuse, owner change, or staged operation drains the pending batch first.
-Use `read_workspace_bytes=167772160` and `read_max_bytes_in_flight=167772160`
-for the 160 MiB per-rank configuration. Staged buffers retain the 16 MiB limit.
-
-When the native library exports `graid_gds_read_batch_sync`, LMCache submits
-eligible direct segments in batches of up to 22. The 160 MiB workspace and
-the configured byte budget still bound each rank. Eight shared native CPU
-workers submit Linux AIO for both ranks. Each rank's existing MP worker
-collects completions in its native call. LMCache starts the next batch after
-validating the current batch's receipts. It schedules the KV scatter after
-all reads for the scatter have completed.
-
-The library uses the registered GPU alias and the slab's `O_DIRECT` file
-descriptor. Graid keeps the same member DMA path on SRAID and on GPU-queue
-fallback. The library retains accepted reads' mappings until completion and
-quarantines uncertain transfers. Staged reads and older native libraries use
-the caller-thread read path described above.
+The workspace capacity sets the read byte budget. LMCache can keep up to
+22 segments in flight per rank, each up to 8 MiB. With
+`graid_gds_read_batch_sync`, eight shared native CPU workers submit Linux AIO.
+Each rank's MP worker collects and validates the completions before scatter.
+Libraries with synchronous direct reads use caller-thread submissions when
+the batch symbol is unavailable. LMCache drains outstanding reads on error
+and quarantines uncertain DMA before releasing any mappings.
 
 #### Start native AIO at lookup
 
-With native AIO and a configured shared read workspace, each eligible MP
-worker can reserve one additional workspace of the same size for one lookup
+With native AIO, each eligible MP worker can reserve one additional
+workspace of the same size for one lookup
 at a time. The worker registers its logical rank alongside the KV layout so
 the scheduler's model-wide lookup can resolve each local DMA destination.
 When the L1 lookup has locked the objects, MP pins the slab extents and
@@ -518,13 +555,9 @@ p95 TTFT and 189.2 output tokens/s. TP1 staged reported 1.59 s and 192.2
 output tokens/s. TP1 p95 LMCache restore time was 181 ms direct and 183 ms
 staged. Both modes reached four active requests with 126 KV blocks per rank.
 
-Move values from the former `--gds-l1-write-policy` and
-`--gds-l1-write-windows-per-rank` flags into the backend config object.
-In tagged JSON, move the two former top-level fields into `backend_config`.
-
-In producer-only mode, MP leases up to `write_windows_per_rank` producer
-windows per participating CUDA device. The range is 1 through 32 and the
-default is 32. Windows are allocated on demand. Counts above one require
+MP leases up to `write_windows_per_rank` producer windows per participating
+CUDA device. The range is 1 through 32 and the default is 32.
+Windows are allocated in groups on demand. Counts above one require
 `graid_gds_write_producer_sync` in `libgraid_gds`. Set the count to `1` to use
 the single-window producer path with an older library. Each Graid allocation
 packs several data windows and their separate parity sidecars under one BAR1

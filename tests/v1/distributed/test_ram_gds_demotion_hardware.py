@@ -47,6 +47,7 @@ from lmcache.v1.gpu_connector import gpu_ops
 from lmcache.v1.gpu_connector.gds_context import (
     allocate_gds_staging_buffer,
     deregister_gds_gpu_buffer,
+    get_l1_gds_context,
     register_gds_gpu_buffer,
     release_gds_staging_buffer,
 )
@@ -265,11 +266,18 @@ def _assert_gpu_readback(
     if storage.hierarchy_enabled and result.read_deadline is None:
         raise AssertionError("The hierarchy prefetch result has no read deadline")
 
-    buffer = allocate_gds_staging_buffer(
-        layout.shapes[0].numel(), torch.device("cuda", device_index)
-    )
-    register_gds_gpu_buffer(buffer)
+    context = get_l1_gds_context(gds.l1_manager_id)
+    direct = context.backend.requires_registered_read_workspace
+    device = torch.device("cuda", device_index)
+    nbytes = layout.shapes[0].numel()
+    buffer: torch.Tensor | None = None
     try:
+        if direct:
+            buffer = context.allocate_direct_read_workspace(nbytes, device)
+            assert buffer is not None, f"{device} could not register a read workspace"
+        else:
+            buffer = allocate_gds_staging_buffer(nbytes, device)
+            register_gds_gpu_buffer(buffer)
         with storage.read_prefetched_results(
             [key],
             l1_owners=result.l1_owners,
@@ -291,8 +299,12 @@ def _assert_gpu_readback(
             l1_owners=result.l1_owners,
             read_deadline=result.read_deadline,
         )
-        deregister_gds_gpu_buffer(buffer)
-        release_gds_staging_buffer(buffer)
+        if buffer is not None:
+            if direct:
+                context.release_direct_read_workspace(buffer)
+            else:
+                deregister_gds_gpu_buffer(buffer)
+                release_gds_staging_buffer(buffer)
 
 
 def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches(
@@ -414,7 +426,6 @@ def producer_only_config() -> Iterator[tuple[GdsL1Config, int]]:
                 size_in_bytes=max(_GDS_SLAB_BYTES, ranks * (48 << 20)),
                 backend="graid",
                 backend_config={
-                    "foreground_write_policy": "producer_only",
                     "write_windows_per_rank": int(
                         os.environ.get("LMCACHE_GRAID_TEST_WRITE_WINDOWS", "32")
                     ),

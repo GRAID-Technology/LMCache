@@ -16,11 +16,12 @@ from collections import deque
 from collections.abc import Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from typing import Optional
 import bisect
 import enum
+import errno
 import functools
 import threading
 
@@ -36,6 +37,7 @@ from lmcache.v1.gpu_connector.gds_backends.base import (
     GDSBackend,
     GDSHandle,
     GDSUncertainCompletionError,
+    PeerReadState,
     ReadSegment,
     Submission,
 )
@@ -181,26 +183,50 @@ def allocate_gds_read_workspace(
     return None
 
 
-def allocate_shared_gds_read_workspace(device: torch.device) -> torch.Tensor | None:
-    """Allocate one rank's configured direct-read workspace on its current stream.
+def gds_requires_registered_read_workspace() -> bool:
+    """Return whether the process's configured GDS slab requires direct restores."""
+    with _owner_contexts_lock:
+        return any(
+            context.initialized and context.backend.requires_registered_read_workspace
+            for context in (get_gds_context(), *_owner_contexts.values())
+        )
+
+
+def allocate_shared_gds_read_workspace(
+    device: torch.device, *, minimum_bytes: int = 0
+) -> torch.Tensor | None:
+    """Allocate one rank's configured native-read workspace on its current stream.
 
     Args:
         device: Accelerator device that owns the workspace.
+        minimum_bytes: Largest aligned object when the workspace is required.
     Returns:
-        The registered workspace, or None when disabled or ineligible.
+        The qualified workspace, or None when disabled or ineligible.
     Raises:
         OSError: Native allocation or registration fails.
+        ValueError: A required workspace cannot fit an object or qualify the rank GPU.
     """
     with _owner_contexts_lock:
         contexts = [get_gds_context(), *_owner_contexts.values()]
     for context in contexts:
         if context.initialized:
             capacity = context.backend.read_workspace_bytes
-            return (
+            required = context.backend.requires_registered_read_workspace
+            if required and capacity < minimum_bytes:
+                raise ValueError(
+                    f"Strict GDS read workspace on {device} has {capacity} bytes, "
+                    f"but the largest aligned object requires {minimum_bytes} bytes"
+                )
+            workspace = (
                 context.allocate_direct_read_workspace(capacity, device)
                 if capacity
                 else None
             )
+            if required and workspace is None:
+                raise ValueError(
+                    f"Strict GDS read workspace on {device} could not be registered"
+                )
+            return workspace
     return None
 
 
@@ -327,7 +353,9 @@ class GDSContext:
         self._active_windows: set[tuple[SlabDirection, torch.device] | None] = set()
         self._window_closing = False
         self._read_windows: dict[torch.device, list[_ReadWindow]] = {}
-        self._direct_read_workspaces: dict[int, torch.Tensor] = {}
+        self._rank_read_workspaces: dict[int, torch.Tensor] = {}
+        self._copy_only_read_workspaces: set[int] = set()
+        self._controller_read_windows: dict[torch.device, tuple[int, _ReadWindow]] = {}
         self._read_executor: ThreadPoolExecutor | None = None
         self._write_windows: dict[torch.device, list[torch.Tensor]] = {}
         self._write_windows_per_rank = 1
@@ -376,7 +404,11 @@ class GDSContext:
                 prefetch_reads = (
                     _MAX_DIRECT_PREFETCH_READS_PER_RANK
                     if (
-                        self._backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+                        (
+                            self._backend.requires_registered_read_workspace
+                            or self._backend.direct_read_max_bytes_in_flight
+                            > _MAX_GDS_REGION
+                        )
                         and self._slab_handle.supports_read_batch is not True
                     )
                     else _MAX_PREFETCH_READS_PER_RANK
@@ -467,11 +499,12 @@ class GDSContext:
     def allocate_direct_read_workspace(
         self, nbytes: int, device: torch.device
     ) -> torch.Tensor | None:
-        """Allocate an aligned, exclusively owned read destination on this stream.
+        """Allocate a rank workspace for native direct or degraded peer reads.
 
         The returned slice holds ``nbytes`` of logical data. Its registered
-        backing also owns the last page's padding. An ineligible device or
-        object size returns None. Native allocation failures propagate.
+        backing also owns the last page's padding. A stable degraded peer
+        uses qualified controller staging. An ineligible device or object
+        size returns None. Native allocation failures propagate.
         """
         handle = self._slab_handle
         if handle is None or not self.backend.uses_windowed_transfers:
@@ -479,26 +512,39 @@ class GDSContext:
         extent = (nbytes + _GDS_ALIGNMENT - 1) // _GDS_ALIGNMENT * _GDS_ALIGNMENT
         if (
             not 0 < extent <= self.backend.direct_read_workspace_limit
-            or not self.backend.supports_direct_read_workspace(device)
             or handle.concurrent_read_windows <= 1
         ):
             return None
         with self._lease_window((SlabDirection.READ, device)):
+            state = self._peer_read_state(device)
+            if state is None and not self.backend.supports_direct_read_workspace(
+                device
+            ):
+                return None
+            if state is not None and state.degraded:
+                self._get_controller_read_window(device, state.generation)
+                copy_only = True
+            else:
+                copy_only = False
             allocation = self.allocate_staging_buffer(extent, device)
-            self.register_gpu_buffer(allocation)
-            if device != self.backend.restore_device:
-                qualified = False
+            try:
+                qualified = copy_only or self._register_rank_read_workspace(
+                    allocation, device
+                )
+            except (OSError, RuntimeError, ValueError):
                 try:
-                    qualified = handle.prepare_peer_read_workspace(allocation)
-                finally:
-                    if not qualified:
-                        self.deregister_gpu_buffer(allocation)
-                        self.release_staging_buffer(allocation)
-                if not qualified:
-                    return None
-            self._direct_read_workspaces[allocation.data_ptr()] = allocation
+                    self.release_staging_buffer(allocation)
+                except OSError:
+                    logger.exception("GDS workspace is still registered after rollback")
+                raise
+            if not qualified:
+                self.release_staging_buffer(allocation)
+                return None
+            if copy_only:
+                self._copy_only_read_workspaces.add(allocation.data_ptr())
+            self._rank_read_workspaces[allocation.data_ptr()] = allocation
         logger.info(
-            "GDSContext: direct read workspace on %s, %d bytes at %#x",
+            "GDSContext: read workspace on %s, %d bytes at %#x",
             device,
             nbytes,
             allocation.data_ptr(),
@@ -506,14 +552,21 @@ class GDSContext:
         return allocation[:nbytes]
 
     def release_direct_read_workspace(self, workspace: torch.Tensor) -> None:
-        """Deregister and release an idle workspace allocated by this context."""
+        """Drain and release an idle workspace allocated by this context."""
         base = workspace.data_ptr()
-        if base in self._direct_read_workspaces:
+        if base in self._rank_read_workspaces:
             with self._lease_window((SlabDirection.READ, workspace.device)):
-                allocation = self._direct_read_workspaces[base]
-                self.deregister_gpu_buffer(allocation)
+                allocation = self._rank_read_workspaces[base]
+                if base in self._copy_only_read_workspaces:
+                    platform_stream.synchronize_stream(
+                        workspace.device,
+                        platform_stream.current_stream(workspace.device),
+                    )
+                else:
+                    self.deregister_gpu_buffer(allocation)
                 self.release_staging_buffer(allocation)
-                del self._direct_read_workspaces[base]
+                self._copy_only_read_workspaces.discard(base)
+                del self._rank_read_workspaces[base]
 
     @property
     def supports_lookup_prefetch(self) -> bool:
@@ -523,7 +576,10 @@ class GDSContext:
             handle is not None
             and handle.supports_read_batch
             and self.backend.read_workspace_bytes > 0
-            and self.backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+            and (
+                self.backend.requires_registered_read_workspace
+                or self.backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+            )
         )
 
     def allocate_lookup_prefetch_workspace(
@@ -635,8 +691,8 @@ class GDSContext:
         applies: uGDS requires file offsets and lengths to be multiples of the
         namespace LBA size, and GPU buffer offsets to be controller-page
         aligned. Ordinary backends remain stream-ordered without synchronization.
-        Windowed backends lease bounded staging, wait for each DMA receipt and
-        workspace copy, and transfer only logical bytes to the rank workspace.
+        Windowed backends read into eligible registered destinations or lease
+        bounded staging. Strict mode requires a qualified rank workspace.
         Different producer devices can write concurrently. Each write initializes
         its stripe-aligned physical padding before submission.
 
@@ -648,7 +704,7 @@ class GDSContext:
                 windowed transfers. Registered migration buffers retain their
                 original direct DMA path.
             direction: :attr:`SlabDirection.READ` or ``.WRITE``.
-            for_migration: Use the dedicated registered RAM-demotion window.
+            for_migration: Use the dedicated registered RAM-demotion write window.
 
         Returns:
             A receipt retaining every native region's result. The caller must
@@ -662,7 +718,17 @@ class GDSContext:
                 quarantined until context teardown.
         """
         if self.backend.uses_windowed_transfers is True:
-            if not for_migration:
+            if (
+                direction is SlabDirection.READ
+                and self.backend.requires_registered_read_workspace
+                and gpu_buffer.device != self.backend.restore_device
+                and self.backend.read_max_bytes_in_flight
+            ):
+                return self.prefetch_reads([(memory_obj, gpu_buffer)])[0]
+            if not for_migration or (
+                direction is SlabDirection.READ
+                and self.backend.requires_registered_read_workspace
+            ):
                 return self._transfer_windowed(memory_obj, gpu_buffer, direction)
             with self._window_condition:
                 self._check_window_health()
@@ -696,15 +762,18 @@ class GDSContext:
         return GDSCompletion(tuple(submissions))
 
     def can_combine_direct_reads(self, buffers: Sequence[torch.Tensor]) -> bool:
-        """Check whether each destination is eligible for a combined direct batch.
+        """Check whether each workspace can participate in a combined native batch.
 
         Args:
             buffers: Logical destination views with their own final-page padding.
         Returns:
-            True when elevated prefetch is enabled and every view is registered.
+            True when elevated prefetch is enabled and every view is managed.
         """
-        return self.backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION and all(
-            self._direct_read_view(
+        return (
+            self.backend.requires_registered_read_workspace
+            or self.backend.direct_read_max_bytes_in_flight > _MAX_GDS_REGION
+        ) and all(
+            self._read_workspace_view(
                 buffer, (buffer.nbytes + _GDS_ALIGNMENT - 1) & -_GDS_ALIGNMENT
             )
             is not None
@@ -723,7 +792,8 @@ class GDSContext:
             Terminal receipts in object order. Buffers may be read on the
             current stream after return.
         Raises:
-            ValueError: A destination overlaps or an extent is invalid.
+            ValueError: A destination overlaps, an extent is invalid, or strict
+                mode received an unregistered destination.
             OSError: Native read is rejected or completes short.
             GDSUncertainCompletionError: I/O or GPU copy may still be active.
         """
@@ -741,10 +811,16 @@ class GDSContext:
                 extent = self._windowed_extent(obj, buffer, _GDS_ALIGNMENT)
                 address = buffer.data_ptr()
                 direct = self._direct_read_view(buffer, extent)
+                owned = (
+                    direct is not None
+                    or self._read_workspace_view(buffer, extent) is not None
+                )
+                if not owned and self.backend.requires_registered_read_workspace:
+                    raise ValueError("Strict GDS reads require a registered workspace")
                 ranges.append(
                     (
                         address,
-                        address + (extent if direct is not None else buffer.nbytes),
+                        address + (extent if owned else buffer.nbytes),
                     )
                 )
                 targets.append(
@@ -759,6 +835,9 @@ class GDSContext:
             if any(end > following for (_, end), (following, _) in pairwise(ranges)):
                 raise ValueError("GDS prefetch workspaces overlap")
             try:
+                state = self._peer_read_state(device)
+                if state is not None:
+                    return self._prefetch_peer_reads(device, targets, state)
                 return self._prefetch_windowed(device, targets)
             except RuntimeError as error:
                 with self._window_condition:
@@ -788,6 +867,10 @@ class GDSContext:
             self._write_executor.shutdown()
             self._write_executor = None
         devices = {str(buffer.device): buffer.device for buffer in self._buffers}
+        devices.update(
+            (str(buffer.device), buffer.device)
+            for buffer in self._rank_read_workspaces.values()
+        )
         devices.update((str(device), device) for device in self._read_windows)
         for device in devices.values():
             platform_stream.synchronize_device(device)
@@ -819,7 +902,9 @@ class GDSContext:
             except Exception as e:
                 logger.warning("GDSContext.close: driver close failed: %s", e)
         self._read_windows.clear()
-        self._direct_read_workspaces.clear()
+        self._rank_read_workspaces.clear()
+        self._copy_only_read_workspaces.clear()
+        self._controller_read_windows.clear()
         self._write_windows.clear()
         self._write_windows_per_rank = 1
         self._window_failed = False
@@ -888,6 +973,8 @@ class GDSContext:
                     return self._transfer_direct_read(
                         memory_obj.slab_offset, direct, extent
                     )
+                if self.backend.requires_registered_read_workspace:
+                    raise ValueError("Strict GDS reads require a registered workspace")
             with self._window_condition:
                 self._check_window_health()
                 if direction is SlabDirection.READ:
@@ -998,14 +1085,170 @@ class GDSContext:
         self, buffer: torch.Tensor, extent: int
     ) -> torch.Tensor | None:
         """Resolve a logical object view and its tail padding inside one pin."""
+        if buffer.untyped_storage().data_ptr() in self._copy_only_read_workspaces:
+            return None
+        return self._read_workspace_view(buffer, extent)
+
+    def _read_workspace_view(
+        self, buffer: torch.Tensor, extent: int
+    ) -> torch.Tensor | None:
+        """Resolve an aligned view inside an owned native read workspace."""
         base = buffer.untyped_storage().data_ptr()
-        allocation = self._direct_read_workspaces.get(base)
+        allocation = self._rank_read_workspaces.get(base)
         if allocation is None:
             return None
         offset = buffer.data_ptr() - base
         if offset % _GDS_ALIGNMENT or offset + extent > allocation.nbytes:
             return None
         return allocation[offset : offset + extent]
+
+    def _peer_read_state(self, device: torch.device) -> PeerReadState | None:
+        """Read live routing only for strict restores on a peer GPU."""
+        if (
+            self.backend.requires_registered_read_workspace
+            and device != self.backend.restore_device
+        ):
+            assert self._slab_handle is not None
+            return self._slab_handle.peer_read_state()
+        return None
+
+    def _register_rank_read_workspace(
+        self, buffer: torch.Tensor, device: torch.device
+    ) -> bool:
+        """Register the rank workspace and attach it if it is on a peer GPU."""
+        self.register_gpu_buffer(buffer)
+        if device == self.backend.restore_device:
+            return True
+        assert self._slab_handle is not None
+        qualified = False
+        try:
+            qualified = self._slab_handle.prepare_peer_read_workspace(buffer)
+            return qualified
+        finally:
+            if not qualified:
+                self.deregister_gpu_buffer(buffer)
+
+    def _get_controller_read_window(
+        self, peer: torch.device, generation: int
+    ) -> _ReadWindow:
+        """Lease controller staging for this peer under its existing rank lock."""
+        controller = self.backend.restore_device
+        assert controller is not None and self._slab_handle is not None
+        current = self._controller_read_windows.get(peer)
+        if current is not None:
+            previous, window = current
+            if previous == generation:
+                return window
+            with platform_stream.stream_context(controller, window.stream):
+                self.deregister_gpu_buffer(window.buffer)
+                self.release_staging_buffer(window.buffer)
+            del self._controller_read_windows[peer]
+
+        stream = torch_dev.Stream(device=controller)
+        with platform_stream.stream_context(controller, stream):
+            buffer = self.allocate_staging_buffer(
+                self.backend.read_workspace_bytes, controller
+            )
+            try:
+                self.register_gpu_buffer(buffer)
+                self._slab_handle.prepare_read_staging(buffer, peer)
+            except (OSError, RuntimeError, ValueError):
+                self.deregister_gpu_buffer(buffer)
+                self.release_staging_buffer(buffer)
+                raise
+        window = _ReadWindow(buffer, stream)
+        self._controller_read_windows[peer] = generation, window
+        logger.info(
+            "GDSContext: registered %d bytes of degraded read staging on %s for %s "
+            "at DG generation %d",
+            buffer.nbytes,
+            controller,
+            peer,
+            generation,
+        )
+        return window
+
+    def _prefetch_peer_reads(
+        self,
+        peer: torch.device,
+        targets: Sequence[_PrefetchTarget],
+        state: PeerReadState,
+    ) -> list[GDSCompletion]:
+        """Accept a direct attempt or retry it after a stable degraded transition."""
+        if state.degraded:
+            return self._prefetch_controller_staged(peer, targets, state)
+
+        direct_targets = []
+        for target in targets:
+            if target.direct is None:
+                base = target.workspace.untyped_storage().data_ptr()
+                allocation = self._rank_read_workspaces[base]
+                if base in self._copy_only_read_workspaces:
+                    if not self._register_rank_read_workspace(allocation, peer):
+                        raise OSError(errno.EOPNOTSUPP, "Graid peer DMA attach failed")
+                    self._copy_only_read_workspaces.remove(base)
+                direct = self._direct_read_view(target.workspace, target.extent)
+                assert direct is not None
+                target = replace(target, direct=direct)
+            direct_targets.append(target)
+
+        try:
+            receipts = self._prefetch_windowed(peer, direct_targets)
+        except OSError:
+            # Native OSError is terminal. Uncertain DMA raises separately
+            # and must keep the original workspace out of the retry.
+            current = self._peer_read_state(peer)
+            if current is not None and current.degraded and current != state:
+                return self._prefetch_controller_staged(peer, targets, current)
+            raise
+        current = self._peer_read_state(peer)
+        if current == state:
+            return receipts
+        if current is not None and current.degraded:
+            return self._prefetch_controller_staged(peer, targets, current)
+        raise OSError(errno.ESTALE, "Graid peer read generation changed")
+
+    def _prefetch_controller_staged(
+        self,
+        peer: torch.device,
+        targets: Sequence[_PrefetchTarget],
+        state: PeerReadState,
+    ) -> list[GDSCompletion]:
+        """Read into leased controller staging, then copy validated logical bytes."""
+        controller = self.backend.restore_device
+        handle = self._slab_handle
+        assert controller is not None and handle is not None
+        window = self._get_controller_read_window(peer, state.generation)
+        capacity = window.buffer.nbytes
+        if any(target.extent > capacity for target in targets):
+            raise ValueError("Graid controller staging cannot hold one aligned object")
+        stream = platform_stream.current_stream(peer)
+        raw_stream = platform_stream.stream_handle(peer, stream)
+        platform_stream.synchronize_stream(peer, stream)
+        receipts = []
+        pending = iter(targets)
+        target = next(pending, None)
+        while target is not None:
+            offset = 0
+            staged = []
+            destinations = []
+            while target is not None and offset + target.extent <= capacity:
+                region = window.buffer[offset : offset + target.extent]
+                staged.append(replace(target, workspace=region, direct=region))
+                destinations.append(target.workspace)
+                offset += target.extent
+                target = next(pending, None)
+            with platform_stream.stream_context(controller, window.stream):
+                batch = self._prefetch_windowed(controller, staged)
+            if self._peer_read_state(peer) != state:
+                raise OSError(errno.ESTALE, "Graid staged read generation changed")
+            for item, destination in zip(staged, destinations, strict=True):
+                handle.copy_read_staging(
+                    item.workspace[: destination.nbytes], destination, raw_stream
+                )
+            platform_stream.synchronize_stream(peer, stream)
+            receipts.extend(batch)
+        return receipts
 
     def _prefetch_windowed(
         self, device: torch.device, targets: Sequence[_PrefetchTarget]
@@ -1015,8 +1258,9 @@ class GDSContext:
         budget = min(self.backend.read_max_bytes_in_flight, _MAX_GDS_REGION)
         max_pending = _MAX_PREFETCH_READS_PER_RANK
         direct_budget = self.backend.direct_read_max_bytes_in_flight
-        if direct_budget > budget and all(
-            target.direct is not None for target in targets
+        if self.backend.requires_registered_read_workspace or (
+            direct_budget > budget
+            and all(target.direct is not None for target in targets)
         ):
             budget = direct_budget
             max_pending = _MAX_DIRECT_PREFETCH_READS_PER_RANK

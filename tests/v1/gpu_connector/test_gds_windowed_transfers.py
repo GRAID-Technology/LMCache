@@ -9,23 +9,31 @@ from contextvars import ContextVar
 from itertools import count
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import Mock
 import ctypes
+import errno
+import sys
 
 # Third Party
 import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.gpu_connector import gds_context, gpu_ops
 from lmcache.v1.gpu_connector.gds_backends.base import (
     GDSBackend,
     GDSUncertainCompletionError,
+    PeerReadState,
+    ReadSegment,
     Submission,
 )
 from lmcache.v1.gpu_connector.gds_context import GDSContext, SlabDirection
 from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.multiprocess.object_group_transfer import nvme_dma, staged
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+from lmcache.v1.platform.devices.cuda import cache_context
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -51,6 +59,7 @@ def windowed(
     write_windows, read_windows, *budget = getattr(request, "param", (1, 1))
     backend.read_max_bytes_in_flight = budget[0] if budget else 0
     backend.direct_read_max_bytes_in_flight = budget[1] if len(budget) > 1 else 0
+    backend.requires_registered_read_workspace = False
     backend.concurrent_write_windows = write_windows
     backend.restore_device = torch.device("cpu")
     backend.direct_read_workspace_limit = 30 << 20
@@ -69,6 +78,8 @@ def windowed(
     )
     handle = Mock(path="fake")
     handle.concurrent_read_windows = read_windows
+    handle.supports_read_batch = False
+    handle.peer_read_state.return_value = None
     handle.prepare_peer_read_workspace.return_value = False
     backend.open_slab.return_value = handle
     context = GDSContext(backend)
@@ -148,6 +159,197 @@ def windowed(
         synchronized=synchronized,
     )
     context.close()
+
+
+@pytest.fixture
+def strict_rank(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> SimpleNamespace:
+    """Run the worker's public cache-context API with CPU tensors and fake DMA."""
+    windowed.backend.requires_registered_read_workspace = True
+    windowed.backend.read_workspace_bytes = 8192
+    monkeypatch.setattr(gds_context, "get_gds_context", lambda: windowed.context)
+    monkeypatch.setattr(nvme_dma, "get_l1_gds_context", lambda owner: windowed.context)
+    stream = SimpleNamespace(cuda_stream=7, synchronize=lambda: None)
+    monkeypatch.setattr(
+        cache_context,
+        "torch_dev",
+        SimpleNamespace(
+            Stream=lambda device: stream,
+            stream=lambda s: gds_context.platform_stream.stream_context(
+                torch.device("cpu"), s.cuda_stream
+            ),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "cupy",
+        SimpleNamespace(
+            cuda=SimpleNamespace(
+                ExternalStream=lambda *args: SimpleNamespace(
+                    launch_host_func=lambda *args: None
+                )
+            )
+        ),
+    )
+    return windowed
+
+
+def register_strict_rank(
+    *, chunk_tokens: int = 32, sliding_window: bool = False
+) -> cache_context.GPUCacheContext:
+    """Register 128 bytes per token with a 32-token sliding window if enabled."""
+    kv = torch.empty((2, 16, 16, 1, 32), dtype=torch.float16)
+    wrapper = Mock()
+    wrapper.to_tensor.return_value = kv
+    return cache_context.GPUCacheContext(
+        [wrapper],
+        lmcache_tokens_per_chunk=chunk_tokens,
+        layout_hints={"kv_layout": "NHD"},
+        engine_group_infos=(
+            [EngineGroupInfo(0, (0,), tokens_per_block=16, sw_size_tokens=32)]
+            if sliding_window
+            else []
+        ),
+    )
+
+
+@pytest.mark.parametrize("windowed", [(1, 2)], indirect=True)
+@pytest.mark.parametrize("failure", ["ineligible", "native", "full", "unfull"])
+def test_strict_gds_rejects_worker_startup(
+    strict_rank: SimpleNamespace,
+    failure: Literal["ineligible", "native", "full", "unfull"],
+) -> None:
+    """A rank is rejected if direct DMA or the largest aligned object cannot fit."""
+    if failure == "ineligible":
+        strict_rank.backend.supports_direct_read_workspace.return_value = False
+        strict_rank.backend.supports_direct_read_workspace.side_effect = None
+    elif failure == "native":
+        strict_rank.backend.register_buffer.side_effect = OSError("pin failed")
+    else:
+        strict_rank.backend.read_workspace_bytes = 4096
+    with pytest.raises((OSError, ValueError), match="workspace|pin failed"):
+        register_strict_rank(
+            chunk_tokens=64 if failure in ("full", "unfull") else 32,
+            sliding_window=failure == "unfull",
+        )
+    if failure == "native":
+        strict_rank.backend.release_staging_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 8192, 8192)], indirect=True)
+@pytest.mark.parametrize("aio", [False, True])
+def test_strict_gds_worker_batches_larger_restore(
+    strict_rank: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, aio: bool
+) -> None:
+    """A five-object restore batches two per DMA and drains scatter before reuse."""
+    rank = register_strict_rank()
+    size = 4096
+    objects = [slab_object(size, size, index * size) for index in range(5)]
+    for index, obj in enumerate(objects):
+        obj.get_l1_manager.return_value = 1
+        strict_rank.storage[index * size : (index + 1) * size] = bytes([index]) * size
+
+    def native_read_batch(
+        segments: Sequence[ReadSegment], stream: int
+    ) -> list[Submission]:
+        return [
+            strict_rank.handle.read_window(
+                segment.buf_base,
+                segment.size,
+                segment.file_offset,
+                segment.buf_offset,
+                stream,
+            )
+            for segment in segments
+        ]
+
+    strict_rank.handle.supports_read_batch = aio
+    strict_rank.handle.read_batch.side_effect = native_read_batch
+
+    pending_scatter: list[list[int]] = []
+    observed: list[list[int]] = []
+
+    def complete_scatter(device: torch.device, stream: object) -> None:
+        while pending_scatter:
+            pointers = pending_scatter.pop(0)
+            observed.append(
+                [ctypes.c_uint8.from_address(ptr).value for ptr in pointers]
+            )
+
+    def scatter(kv_pointers: torch.Tensor, buffers: list[int], *args: object) -> None:
+        pending_scatter.append(buffers)
+
+    monkeypatch.setattr(
+        gds_context.platform_stream, "synchronize_stream", complete_scatter
+    )
+    monkeypatch.setattr(
+        staged, "device_ops", SimpleNamespace(multi_layer_block_kv_transfer=scatter)
+    )
+    try:
+        with nvme_dma.scope_direct_read_batch([], True) as batch:
+            rank.transfer_object_group(
+                [torch.arange(10)],
+                objects,
+                object_group_id=0,
+                batch_size=rank.max_batch_size,
+                skip_first_n_tokens=0,
+                direction=lmcache_native.TransferDirection.H2D,
+                transfer_key="strict-restore",
+            )
+            assert batch is not None
+            batch.flush()
+        complete_scatter(rank.device, rank.stream)
+        assert observed == [[0, 1], [2, 3], [4]]
+        if aio:
+            assert [
+                len(call.args[0])
+                for call in strict_rank.handle.read_batch.call_args_list
+            ] == [2, 2, 1]
+        strict_rank.backend.allocate_staging_buffer.assert_called_once_with(
+            8192, rank.device
+        )
+    finally:
+        rank.close()
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 8192)], indirect=True)
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_strict_gds_rejects_unregistered_restore_destination(
+    strict_rank: SimpleNamespace, prefetch: bool
+) -> None:
+    """Both restore entry points reject an unregistered buffer before any I/O."""
+    obj = slab_object(4096, 4096)
+    buffer = torch.empty(4096, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="registered"):
+        if prefetch:
+            strict_rank.context.prefetch_reads([(obj, buffer)])
+        else:
+            strict_rank.context.transfer_async(obj, buffer, SlabDirection.READ)
+    strict_rank.handle.read_window.assert_not_called()
+    strict_rank.backend.allocate_staging_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 8192)], indirect=True)
+def test_gds_read_cannot_bypass_workspace_requirement_for_migration(
+    strict_rank: SimpleNamespace,
+) -> None:
+    """A general DMA registration is insufficient for a required rank workspace."""
+    context = strict_rank.context
+    buffer = torch.empty(4096, dtype=torch.uint8)
+    context.register_gpu_buffer(buffer)
+    try:
+        with pytest.raises(ValueError, match="require a registered workspace"):
+            context.transfer_async(
+                slab_object(4096, 4096),
+                buffer,
+                SlabDirection.READ,
+                for_migration=True,
+            )
+        strict_rank.handle.read_async.assert_not_called()
+        strict_rank.handle.read_window.assert_not_called()
+    finally:
+        context.deregister_gpu_buffer(buffer)
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -375,6 +577,7 @@ def test_restore_into_an_interior_workspace_slice(
     completion.validate()
     assert torch.all(view == 0x42)
     assert windowed.backend.allocate_staging_buffer.call_count == 1
+    windowed.handle.peer_read_state.assert_not_called()
     context.release_direct_read_workspace(pool)
 
 
@@ -468,6 +671,148 @@ def test_peer_read_workspace_requires_native_qualification(
         assert workspace is None
     windowed.handle.prepare_peer_read_workspace.assert_called_once()
     windowed.backend.release_staging_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("windowed", [(1, 2, 8192, 8192)], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "healthy",
+        "degraded-start",
+        "transition",
+        "terminal-transition",
+        "unsettled",
+        "short",
+        "uncertain",
+        "copy-failure",
+        "recovered",
+        "unqualified",
+    ],
+)
+def test_peer_restore_uses_controller_staging_after_degradation(
+    windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Exercise normal peer restore and a member loss while native AIO is pending."""
+    controller = torch.device("cuda", 0)
+    peer = torch.device("cpu")
+    backend, io, context = windowed.backend, windowed.handle, windowed.context
+    backend.restore_device = controller
+    backend.requires_registered_read_workspace = True
+    backend.read_workspace_bytes = 8192
+    backend.supports_direct_read_workspace.return_value = True
+    backend.supports_direct_read_workspace.side_effect = None
+    placements: dict[int, torch.device] = {}
+
+    def alloc(size: int, device: torch.device) -> torch.Tensor:
+        buffer = torch.empty(size, dtype=torch.uint8)
+        placements[buffer.data_ptr()] = device
+        return buffer
+
+    backend.allocate_staging_buffer.side_effect = alloc
+    io.prepare_peer_read_workspace.return_value = True
+    io.supports_read_batch = True
+
+    def copy(source: torch.Tensor, destination: torch.Tensor, stream: int) -> None:
+        if case == "copy-failure":
+            raise RuntimeError("CUDA copy failed")
+        destination.copy_(source)
+
+    io.copy_read_staging.side_effect = copy
+    generation = (
+        2
+        if case
+        in {"degraded-start", "short", "copy-failure", "recovered", "unqualified"}
+        else 1
+    )
+
+    def state() -> PeerReadState:
+        if generation == 0:
+            raise OSError(errno.EAGAIN, "DG state is changing")
+        return PeerReadState(generation=generation, degraded=generation == 2)
+
+    io.peer_read_state.side_effect = state
+    if case == "unqualified":
+        io.prepare_read_staging.side_effect = OSError(errno.EOPNOTSUPP, "no peer copy")
+        with pytest.raises(OSError, match="no peer copy"):
+            context.allocate_direct_read_workspace(8192, peer)
+        io.prepare_peer_read_workspace.assert_not_called()
+        io.read_batch.assert_not_called()
+        return
+    workspace = context.allocate_direct_read_workspace(8192, peer)
+    assert workspace is not None
+    if case == "recovered":
+        io.prepare_peer_read_workspace.assert_not_called()
+        generation = 3
+    workspace.fill_(0)
+    monkeypatch.setattr(gpu_ops, "get_l1_gds_context", lambda owner: context)
+    observed: list[torch.device] = []
+
+    def batch(segments: Sequence[ReadSegment], stream: int) -> list[Submission]:
+        nonlocal generation
+        receipts = []
+        for segment in segments:
+            device = placements[segment.buf_base]
+            observed.append(device)
+            value = 0x71 if device == peer else 0x72
+            if case != "terminal-transition" or device != peer:
+                ctypes.memset(
+                    segment.buf_base + segment.buf_offset, value, segment.size
+                )
+            receipt = Submission(segment.size, segment.file_offset, segment.buf_offset)
+            receipt.result.value = (
+                segment.size - 4096 if case == "short" else segment.size
+            )
+            receipts.append(receipt)
+        if generation == 1 and case in {
+            "transition",
+            "terminal-transition",
+            "uncertain",
+        }:
+            generation = 2
+            if case == "uncertain":
+                raise GDSUncertainCompletionError("DMA is still active")
+            if case == "terminal-transition":
+                raise OSError(errno.EAGAIN, "native work did not enter the queue")
+        if case == "unsettled" and generation == 1:
+            generation = 0
+        return receipts
+
+    io.read_batch.side_effect = batch
+    obj = slab_object(4097, 8192)
+    if case in {"short", "uncertain", "copy-failure", "unsettled"}:
+        error = (
+            OSError if case in {"short", "unsettled"} else GDSUncertainCompletionError
+        )
+        with pytest.raises(error):
+            gpu_ops.lmcache_memcpy_async_h2d(obj, workspace[:4097])
+        assert observed == [controller if case in {"short", "copy-failure"} else peer]
+        if case in {"short", "copy-failure"}:
+            assert torch.all(workspace == 0)
+        if case == "unsettled":
+            generation = 2
+            result = gpu_ops.lmcache_memcpy_async_h2d(obj, workspace[:4097])
+            assert result is not None
+            result.validate()
+            assert observed == [peer, controller]
+            assert torch.all(workspace[:4097] == 0x72)
+    else:
+        result = gpu_ops.lmcache_memcpy_async_h2d(obj, workspace[:4097])
+        assert result is not None
+        result.validate()
+        direct = case in {"healthy", "recovered"}
+        expected = [peer] if direct else [controller]
+        if case in {"transition", "terminal-transition"}:
+            expected.insert(0, peer)
+        assert observed == expected
+        assert torch.all(workspace[:4097] == (0x71 if direct else 0x72))
+        if case == "degraded-start":
+            assert torch.all(workspace[4097:] == 0)
+            io.prepare_peer_read_workspace.assert_not_called()
+    if case in {"uncertain", "copy-failure"}:
+        with pytest.raises(OSError, match="quarantined"):
+            context.release_direct_read_workspace(workspace)
+    else:
+        context.release_direct_read_workspace(workspace)
 
 
 @pytest.mark.parametrize("windowed", [(1, 2)], indirect=True)
@@ -757,8 +1102,6 @@ def test_combined_direct_batches_fill_22_slots_before_scatter(
     windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Distinct slots from successive groups can be DMA destinations together."""
-    from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
-
     size = 1 << 20
     device = torch.device("cpu")
     context = windowed.context
@@ -790,8 +1133,6 @@ def test_combined_direct_batches_scatter_before_overwriting_a_slot(
     windowed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A reused slot drains its previous contents before accepting more DMA."""
-    from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
-
     context = windowed.context
     workspace = context.allocate_direct_read_workspace(4096, torch.device("cpu"))
     assert workspace is not None

@@ -30,6 +30,14 @@ class ReadSegment:
     buf_offset: int
 
 
+@dataclass(frozen=True)
+class PeerReadState:
+    """Live generation and route of an eligible same-node peer read."""
+
+    generation: int
+    degraded: bool
+
+
 class Submission:
     """Native IO arguments retained until the issuing stream completes.
 
@@ -114,6 +122,11 @@ class GDSBackend(ABC):
     def read_workspace_bytes(self) -> int:
         """Return the shared read workspace capacity per rank, or zero."""
         return 0
+
+    @property
+    def requires_registered_read_workspace(self) -> bool:
+        """Whether slab restores must target a registered rank workspace."""
+        return False
 
     @property
     def direct_read_max_bytes_in_flight(self) -> int:
@@ -322,6 +335,39 @@ class GDSHandle(ABC):
             OSError: Native registration failed unexpectedly.
         """
         return False
+
+    def peer_read_state(self) -> PeerReadState | None:
+        """Return the current peer route, or None for backends without live routing.
+
+        Raises:
+            OSError: The current storage state admits neither peer route.
+        """
+        return None
+
+    def prepare_read_staging(self, buffer: torch.Tensor, peer: torch.device) -> None:
+        """Qualify the registered controller buffer for storage and peer copying.
+
+        Args:
+            buffer: Storage destination on the controller GPU.
+            peer: Rank GPU that reads the completed staging buffer.
+        Raises:
+            OSError: Native or peer-copy qualification fails.
+        """
+        raise NotImplementedError
+
+    def copy_read_staging(
+        self, source: torch.Tensor, destination: torch.Tensor, stream: int
+    ) -> None:
+        """Enqueue logical bytes from qualified staging onto the peer GPU.
+
+        Args:
+            source: Completed byte view of the controller allocation.
+            destination: Equally sized byte view on the peer GPU.
+            stream: CUDA stream handle on the peer GPU.
+        Raises:
+            RuntimeError: The GPU copy could not be issued safely.
+        """
+        raise NotImplementedError
 
     def write_from_host(self, data: memoryview, offset: int, extent: int) -> None:
         """Complete a synchronous host write and initialize the extent's padding.
