@@ -285,27 +285,27 @@ class MessageQueueServer(RequestServer):
             except Exception as exc:
                 operation = decode_operation(prefix_frames[2])
                 logger.exception("Error in blocking handler %s", operation)
-                error_code = (
-                    "invalid_argument"
-                    if isinstance(exc, ValueError)
-                    else "handler_error"
-                )
-                self.output_queue.put(
-                    prefix_frames[:2]
-                    + [
-                        encode_operation(ZMQ_ERROR_OPERATION),
-                        encode_error_response(
-                            ZmqErrorResponse(
-                                code=error_code,
-                                operation=operation,
-                                message=str(exc),
-                            )
-                        ),
-                    ]
-                )
-                self._output_efd.notify()
+                self._queue_handler_error(prefix_frames[:2], operation, exc)
 
         future.add_done_callback(_notify_response)
+
+    def _queue_handler_error(
+        self, address: list[bytes], operation: RpcOperation, exc: Exception
+    ) -> None:
+        """Report handler failure to the client's waiting future."""
+        error = ZmqErrorResponse(
+            code="invalid_argument" if isinstance(exc, ValueError) else "handler_error",
+            operation=operation,
+            message=str(exc),
+        )
+        self.output_queue.put(
+            [
+                *address,
+                encode_operation(ZMQ_ERROR_OPERATION),
+                encode_error_response(error),
+            ]
+        )
+        self._output_efd.notify()
 
     def _call_handler(
         self,
@@ -363,8 +363,9 @@ class MessageQueueServer(RequestServer):
                     payloads=payloads,
                     prefix_frames=[identity, b_request_uid, b_operation],
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception("Error handling operation %s", operation)
+                self._queue_handler_error([identity, b_request_uid], operation, exc)
         else:
             message = (
                 f"Operation {operation!r} is not enabled on this server. "

@@ -31,6 +31,8 @@ from lmcache.v1.common.custom_types import (
     BlockAllocationRecord,
     IPCCacheServerKey,
 )
+from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.utils import LayoutHints
 from lmcache.v1.distributed.api import get_request_tags
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.request_handler import HandlerType
@@ -42,6 +44,7 @@ from lmcache.v1.multiprocess.transport.zmq_impl.server import (
     add_handler_helper,
     build_zmq_request_server,
 )
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 
 # Test helpers
@@ -826,6 +829,46 @@ def test_unregistered_operation_returns_remote_error() -> None:
     finally:
         client.close()
         server.close()
+
+
+def test_kv_registration_rejection_reaches_worker() -> None:
+    """Serialized registration reports its cause without a client timeout."""
+
+    def register(
+        instance_id: int,
+        kv_caches: KVCache,
+        model_name: str,
+        world_size: int,
+        engine_type: EngineType,
+        layout_hints: LayoutHints,
+        engine_group_infos: list[EngineGroupInfo],
+    ) -> None:
+        if instance_id == 1:
+            raise ValueError("GDS workspace cannot hold the largest aligned object")
+
+    url = "inproc://test-kv-registration-rejection"
+    with zmq.Context() as context:
+        server = MessageQueueServer(url, context)
+        server.add_handler("register_kv_cache", HandlerType.SERIALIZED, register)
+        server.start()
+        client = MessageQueueClient(url, context)
+        try:
+            invalid = client.submit_request(
+                "register_kv_cache", [1, [], "model", 2, EngineType.VLLM, {}, []]
+            )
+            assert isinstance(invalid, MessagingFuture)
+            with pytest.raises(
+                MPRequestError, match="invalid_argument.*largest aligned object"
+            ):
+                invalid.result(timeout=1)
+            valid = client.submit_request(
+                "register_kv_cache", [0, [], "model", 2, EngineType.VLLM, {}, []]
+            )
+            assert isinstance(valid, MessagingFuture)
+            assert valid.result(timeout=1) is None
+        finally:
+            client.close()
+            server.close()
 
 
 def test_blocking_handler_value_error_returns_remote_error() -> None:
