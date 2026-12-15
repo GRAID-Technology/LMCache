@@ -9,6 +9,7 @@ This module provides GPU-side KV cache management functionality, including:
 
 # Standard
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 import array
 
@@ -38,8 +39,21 @@ from lmcache.v1.gpu_connector.gds_context import (
     register_gds_gpu_buffer,
 )
 from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
+from lmcache.v1.multiprocess.read_preparation import ReadPreparationPool
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.devices.cuda.gds_workspace import (
+    SharedWorkspace,
+    attach_workspace,
+    detach_workspace,
+)
+from lmcache.v1.platform.devices.cuda.read_preparation import (
+    create_read_preparation_pool,
+)
+from lmcache.v1.platform.devices.cuda.write_group import write_group_scope
+from lmcache.v1.platform.ops_types import TransferCompletion
+import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
 
@@ -358,7 +372,13 @@ class GPUCacheContext(BaseCacheContext):
         engine_type: EngineType = EngineType.VLLM,
         separate_object_groups: bool = True,
         full_sw_kv: bool = False,
-    ):
+        gds_workspace_bytes: int | None = None,
+        gds_lookup_prefetch: bool = False,
+    ) -> None:
+        self._workspace_budget = gds_workspace_bytes
+        self._lookup_prefetch = gds_lookup_prefetch
+        self.gds_workspace: SharedWorkspace | None = None
+        self._registered = False
         # Kept for close(): raw-IPC wrappers hold driver-level mappings
         # that pin the exporter's device memory until explicitly closed.
         self._kv_wrappers: KVCache = list(kv_caches)
@@ -376,6 +396,7 @@ class GPUCacheContext(BaseCacheContext):
             # Partial construction may have imported some mappings
             # already; roll them back so a failed registration does not
             # pin the worker's KV pool.
+            self._release_workspace()
             self._close_kv_wrappers()
             raise
 
@@ -440,22 +461,37 @@ class GPUCacheContext(BaseCacheContext):
             self._group_kv_pointer_lists.append(list(ptrs))
             self.group_kv_pointers_.append(list_to_gpu_tensor(ptrs, self.device_))
 
-        # Temporary GPU buffer for transfers — a single flat uint8 buffer
+        # A sub-chunk sliding window may need one extra lead block.
+        slots = 4
+        if self._workspace_budget is not None:
+            slots = 1 + int(
+                any(
+                    kv_layer_groups_manager.get_subchunk_sw_size_tokens(i)
+                    < lmcache_tokens_per_chunk
+                    for i in range(kv_layer_groups_manager.num_kernel_groups)
+                )
+            )
         self._temp_buffer = self._make_temp_buffer(
             kv_layer_groups_manager=self.kv_layer_groups_manager_,
             lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
             device=self.device_,
-            max_batch_size=4,
+            max_batch_size=slots,
             full_sw_kv=full_sw_kv,
         )
 
         # GPU streams
         self.cuda_stream_ = torch_dev.Stream(device=self.device_)
 
+        if self._workspace_budget is not None:
+            self.gds_workspace = attach_workspace(
+                self.device_, self._workspace_budget, self._temp_buffer.buffer.nbytes
+            )
+
         # Register the staging buffer with the GDS cuFile context on the
         # context's CUDA stream.
         with torch_dev.stream(self.cuda_stream_):
             register_gds_gpu_buffer(self._temp_buffer.buffer)
+            self._registered = True
 
         # Third Party
         import cupy
@@ -508,9 +544,17 @@ class GPUCacheContext(BaseCacheContext):
         right after this call.
         """
         self.cuda_stream_.synchronize()
-        with torch_dev.stream(self.cuda_stream_):
-            deregister_gds_gpu_buffer(self._temp_buffer.buffer)
+        self._release_workspace()
         self._close_kv_wrappers()
+
+    def _release_workspace(self) -> None:
+        if self._registered:
+            with torch_dev.stream(self.cuda_stream_):
+                deregister_gds_gpu_buffer(self._temp_buffer.buffer)
+            self._registered = False
+        if self.gds_workspace is not None:
+            detach_workspace(self.gds_workspace, self._temp_buffer.buffer.nbytes)
+            self.gds_workspace = None
 
     def _close_kv_wrappers(self) -> None:
         """Close every KV wrapper, continuing past per-wrapper failures."""
@@ -527,6 +571,84 @@ class GPUCacheContext(BaseCacheContext):
         Returns the GPU stream for KV cache operations
         """
         return self.cuda_stream_
+
+    @property
+    def read_preparation_stream(self) -> int:
+        """Return the already registered stream identifying this CUDA context."""
+        return self.cuda_stream_.cuda_stream
+
+    def transfer_object_group(
+        self,
+        block_ids_gpu: list[torch.Tensor],
+        memory_objs: Sequence[MemoryObj | None],
+        *,
+        object_group_id: int,
+        batch_size: int,
+        skip_first_n_tokens: int,
+        direction: lmcache_native.TransferDirection,
+        transfer_key: str,
+        block_ids_host: Sequence[Sequence[int]] = (),
+    ) -> list[TransferCompletion]:
+        """Transfer a group with an optional native producer-write scope.
+
+        Arguments and results follow BaseCacheContext.transfer_object_group.
+        A selected native scope joins every storage terminal event before this
+        method returns, including when a producer raises. Reads and unsupported
+        storage retain the ordinary transfer path and completion contract.
+
+        Raises:
+            OSError: Native scope admission or final fencing fails.
+            RuntimeError: The selected storage library lacks its scope ABI.
+        """
+        scope = (
+            write_group_scope(memory_objs, self.cuda_stream_.cuda_stream)
+            if self.gds_workspace is None
+            and direction == lmcache_native.TransferDirection.D2H
+            else nullcontext()
+        )
+        with scope:
+            return super().transfer_object_group(
+                block_ids_gpu,
+                memory_objs,
+                object_group_id=object_group_id,
+                batch_size=batch_size,
+                skip_first_n_tokens=skip_first_n_tokens,
+                direction=direction,
+                transfer_key=transfer_key,
+                block_ids_host=block_ids_host,
+            )
+
+    def create_read_preparation_pool(
+        self, memory_obj: MemoryObj
+    ) -> ReadPreparationPool | None:
+        """Select shared MP preparation or the legacy backend pool.
+
+        Args:
+            memory_obj: Object selecting the storage backend to prepare from.
+
+        Returns:
+            A pool borrowing the device budget when LOOKUP is enabled, the
+            optional legacy pool when no budget is configured, or None.
+
+        Raises:
+            OSError: Native allocation or registration fails.
+            RuntimeError: A selected backend lacks the required native ABI.
+        """
+        if self.gds_workspace is not None:
+            if self._lookup_prefetch and isinstance(memory_obj, GDSMemoryObject):
+                return self.gds_workspace
+            return None
+        group_sizes = [
+            self.get_temp_object_group_buffer(0, group).nbytes
+            for group in range(self.kv_layer_groups_manager.num_object_groups)
+        ]
+        return create_read_preparation_pool(
+            memory_obj,
+            self.device,
+            self.stream,
+            max(group_sizes),
+            sum(group_sizes) * self.max_batch_size,
+        )
 
     @property
     def cupy_stream(self) -> "cupy.cuda.Stream":

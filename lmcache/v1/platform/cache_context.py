@@ -81,6 +81,8 @@ def create_cache_context(
     engine_type: EngineType = EngineType.VLLM,
     separate_object_groups: bool = True,
     full_sw_kv: bool = False,
+    gds_workspace_bytes: int | None = None,
+    gds_lookup_prefetch: bool = False,
 ) -> BaseCacheContext:
     """Create the appropriate cache context for *kv_caches*.
 
@@ -95,6 +97,8 @@ def create_cache_context(
     the same code path -- no ``isinstance`` / ``if-elif`` chain.
 
     Args:
+        gds_workspace_bytes: Shared GDS budget in bytes per device.
+        gds_lookup_prefetch: Allow speculative reads in this budget.
         kv_caches: KV cache tensor wrappers from the serving engine.
             Must be non-empty.
         lmcache_tokens_per_chunk: Number of tokens per LMCache chunk.
@@ -129,6 +133,12 @@ def create_cache_context(
             "entry point provides a DeviceSpec whose ``create_cache_context`` "
             "hook returns a BaseCacheContext instance." % device_type
         )
+    options = {}
+    if gds_workspace_bytes is not None:
+        options = dict(
+            gds_workspace_bytes=gds_workspace_bytes,
+            gds_lookup_prefetch=gds_lookup_prefetch,
+        )
     return spec.create_cache_context(
         kv_caches,
         lmcache_tokens_per_chunk,
@@ -137,4 +147,5 @@ def create_cache_context(
         engine_type,
         separate_object_groups,
         full_sw_kv,
+        **options,
     )
