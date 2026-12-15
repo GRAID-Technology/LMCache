@@ -3,7 +3,8 @@
 as one native plan (host-memory objects only) or one batch at a time."""
 
 # Standard
-from typing import Any, Sequence
+from contextlib import nullcontext
+from typing import Any, Mapping, Sequence
 
 # Third Party
 import torch
@@ -22,8 +23,10 @@ from lmcache.v1.mp_observability.event_bus import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
+    select_engine,
     stage,
 )
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import read_group_scope
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     resolve_chunk_range,
@@ -37,6 +40,43 @@ _HAS_NATIVE_OBJECT_GROUP_TRANSFER: bool = hasattr(
     device_ops, "execute_object_group_transfer"
 )
 _HAS_TRANSFER_PHASE_TIMING: bool = hasattr(device_ops, "pop_completed_phase_timings")
+
+
+def validate_prepared_buffers(
+    cache_context: BaseCacheContext,
+    memory_objs: Sequence[MemoryObj | None],
+    direction: "lmcache_native.TransferDirection",
+    prepared_buffers: Mapping[int, torch.Tensor] | None,
+) -> None:
+    """Validate prepared scatter inputs before any transfer is submitted.
+
+    Args:
+        cache_context: Target cache context and device.
+        memory_objs: Globally indexed objects for this group.
+        direction: Transfer direction; prepared workspaces require H2D.
+        prepared_buffers: Already ordered native workspaces by global chunk index.
+
+    Raises:
+        ValueError: An entry has invalid index, direction, engine, size,
+            contiguity, or device placement.
+    """
+    if not prepared_buffers:
+        return
+    if direction != lmcache_native.TransferDirection.H2D:
+        raise ValueError("prepared buffers require H2D retrieval")
+    for index, buffer in prepared_buffers.items():
+        if not 0 <= index < len(memory_objs):
+            raise ValueError("prepared buffer index is outside the object range")
+        memory_obj = memory_objs[index]
+        if (
+            memory_obj is None
+            or select_engine(memory_obj) is not TransferEngine.NVME_DMA
+        ):
+            raise ValueError("prepared buffers require NVMe-backed objects")
+        if buffer.nbytes != memory_obj.get_size():
+            raise ValueError("prepared buffer and object have different sizes")
+        if not buffer.is_contiguous() or buffer.device != cache_context.device:
+            raise ValueError("prepared buffer must be contiguous on the cache device")
 
 
 def native_plan_available() -> bool:
@@ -247,6 +287,7 @@ def _launch_batch_kernels(
     batch_len: int,
     skip_tokens_in_chunk: int,
     direction: "lmcache_native.TransferDirection",
+    object_buffers: Sequence[torch.Tensor] | None = None,
 ) -> None:
     """Launch the block kernel for one staged batch, once per kernel group.
 
@@ -258,6 +299,8 @@ def _launch_batch_kernels(
         batch_len: Chunks in the batch; chunk ``i`` is in staging slot ``i``.
         skip_tokens_in_chunk: Leading tokens of the batch not written.
         direction: H2D (retrieve) or D2H (store).
+        object_buffers: Full object buffers for this batch; None uses the
+            context's temporary kernel-group buffers.
     """
     lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
     kv_groups_manager = cache_context.kv_layer_groups_manager
@@ -299,10 +342,20 @@ def _launch_batch_kernels(
         group_lmcache_chunk_size = cache_context.get_slots_per_chunk_in_sw(
             kernel_group_id
         )
-        tmp_gpu_buffers_batched = [
-            cache_context.get_temp_kernel_group_buffer(i, kernel_group_id).data_ptr()
-            for i in range(batch_len)
-        ]
+        if object_buffers is None:
+            tmp_gpu_buffers_batched = [
+                cache_context.get_temp_kernel_group_buffer(
+                    i, kernel_group_id
+                ).data_ptr()
+                for i in range(batch_len)
+            ]
+        else:
+            group_offset = cache_context.get_kernel_group_offset_in_object(
+                object_group_id, kernel_group_id
+            )
+            tmp_gpu_buffers_batched = [
+                buffer.data_ptr() + group_offset for buffer in object_buffers
+            ]
         device_ops.multi_layer_block_kv_transfer(
             group_kv_pointers,
             tmp_gpu_buffers_batched,
@@ -327,6 +380,7 @@ def run_staged_loop(
     *,
     engine: TransferEngine,
     chunk_range: tuple[int, int] | None = None,
+    prepared_buffers: Mapping[int, torch.Tensor] | None = None,
 ) -> list[TransferCompletion]:
     """Stage and transfer chunks one batch at a time, with any engine.
 
@@ -341,11 +395,20 @@ def run_staged_loop(
         direction: H2D (retrieve) or D2H (store).
         engine: The engine of every object in the range.
         chunk_range: ``[start, end)`` chunks to move; None means all.
+        prepared_buffers: Native GPU workspaces by global chunk index. The caller
+            must order readiness on the transfer stream before calling and retain
+            them through scatter completion. Matching NVMe reads are skipped.
 
     Raises:
-        ValueError: If a None entry is found on retrieve.
+        ValueError: If a None entry is found on retrieve or prepared inputs have
+            invalid indices, direction, engine, byte size, contiguity, or device.
         NotImplementedError: If an object is owned by a peer.
     """
+    validate_prepared_buffers(cache_context, memory_objs, direction, prepared_buffers)
+    if prepared_buffers and engine is not TransferEngine.NVME_DMA:
+        start, end = (0, len(memory_objs)) if chunk_range is None else chunk_range
+        if any(start <= index < end for index in prepared_buffers):
+            raise ValueError("prepared buffers require the NVMe transfer engine")
     lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
     kv_groups_manager = cache_context.kv_layer_groups_manager
     is_h2d = direction == lmcache_native.TransferDirection.H2D
@@ -392,25 +455,67 @@ def run_staged_loop(
         # On retrieve the kernel skips the chunks before the first one it
         # writes, so they are not staged.
         first = skip_tokens_in_chunk // lmcache_chunk_size if is_h2d else 0
-        staged_objs = memory_object_batch[first:]
-        staged_buffers = [
-            cache_context.get_temp_object_group_buffer(chunk_idx, object_group_id)
-            for chunk_idx in range(first, batch_len)
-        ]
-
-        if is_h2d:
-            receipts.extend(stage(engine, staged_objs, staged_buffers, direction))
-
-        _launch_batch_kernels(
-            cache_context,
-            block_ids_gpu,
-            object_group_id,
-            start_object_idx,
-            batch_len,
-            skip_tokens_in_chunk,
-            direction,
+        workspace = (
+            cache_context.gds_workspace
+            if engine is TransferEngine.NVME_DMA
+            and isinstance(cache_context, BaseCacheContext)
+            else None
         )
+        prepared = prepared_buffers or {}
+        missing_slots = [
+            slot
+            for slot in range(first, batch_len)
+            if start_object_idx + slot not in prepared
+        ]
+        staged_objs = [memory_object_batch[slot] for slot in missing_slots]
+        staged_buffers = [
+            cache_context.get_temp_object_group_buffer(slot, object_group_id)
+            for slot in missing_slots
+        ]
+        if workspace is not None and staged_objs:
+            scope = workspace.batch(
+                staged_objs, staged_buffers, cache_context.stream, is_h2d, receipts
+            )
+        elif is_h2d and staged_objs and engine is TransferEngine.NVME_DMA:
+            scope = read_group_scope(
+                staged_objs, cache_context.device, cache_context.stream
+            )
+        else:
+            scope = nullcontext()
 
-        if not is_h2d:
+        with scope:
+            if workspace is None and is_h2d and staged_objs:
+                receipts.extend(stage(engine, staged_objs, staged_buffers, direction))
+
+            # The workspace may replace reserved slots with borrowed views.
+            # Keep the prepared and foreground destinations in logical order.
+            object_buffers = None
+            if workspace is not None or prepared:
+                views = dict(zip(missing_slots, staged_buffers, strict=True))
+                object_buffers = []
+                for slot in range(batch_len):
+                    buffer = prepared.get(start_object_idx + slot)
+                    if buffer is None:
+                        # Only skipped, unprepared slots need a placeholder.
+                        buffer = (
+                            cache_context.get_temp_object_group_buffer(
+                                slot, object_group_id
+                            )
+                            if slot < first
+                            else views[slot]
+                        )
+                    object_buffers.append(buffer)
+            _launch_batch_kernels(
+                cache_context,
+                block_ids_gpu,
+                object_group_id,
+                start_object_idx,
+                batch_len,
+                skip_tokens_in_chunk,
+                direction,
+                object_buffers=object_buffers,
+            )
+
+        if workspace is None and not is_h2d:
             receipts.extend(stage(engine, staged_objs, staged_buffers, direction))
     return receipts

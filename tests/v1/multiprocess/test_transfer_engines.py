@@ -88,6 +88,21 @@ def test_chunks_split_into_consecutive_same_engine_runs(pattern, expected):
     assert split_into_runs(_objects(pattern)) == expected
 
 
+def _record_staged_loop(
+    monkeypatch: pytest.MonkeyPatch, calls: list[tuple[str, tuple[int, int]]]
+) -> None:
+    def staged_loop(
+        *args: object,
+        engine: TransferEngine,
+        chunk_range: tuple[int, int],
+        **kwargs: object,
+    ) -> list[object]:
+        calls.append((engine.value, chunk_range))
+        return []
+
+    monkeypatch.setattr(dispatch, "run_staged_loop", staged_loop)
+
+
 def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
     """Run the dispatcher with the copy paths stubbed and no direct copy;
     return each run's path and chunk range, in call order."""
@@ -99,11 +114,7 @@ def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
         "run_object_group_transfer_plan",
         lambda *a, **k: calls.append(("plan", k["chunk_range"])),
     )
-    monkeypatch.setattr(
-        dispatch,
-        "run_staged_loop",
-        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])),
-    )
+    _record_staged_loop(monkeypatch, calls)
     transfer_kv_per_object_group(
         MagicMock(),
         block_ids_gpu=[MagicMock()],
@@ -141,11 +152,7 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
     calls: list[tuple[str, tuple[int, int]]] = []
     monkeypatch.setattr(dispatch, "batch_memcpy_available", lambda: False)
     monkeypatch.setattr(dispatch, "native_plan_available", lambda: False)
-    monkeypatch.setattr(
-        dispatch,
-        "run_staged_loop",
-        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])),
-    )
+    _record_staged_loop(monkeypatch, calls)
     transfer_kv_per_object_group(
         MagicMock(),
         block_ids_gpu=[MagicMock()],

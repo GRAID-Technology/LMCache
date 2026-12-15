@@ -4,6 +4,8 @@ kernel launch gets, and the order of staging and kernels. The engine and
 the kernel are faked, so these run without CUDA."""
 
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -46,6 +48,7 @@ def harness(monkeypatch):
 
     def fake_stage(engine, memory_objs, buffers, direction):
         log.append(("stage", [obj.name for obj in memory_objs], list(buffers)))
+        return []
 
     def fake_kernel(pointers, buffers, block_ids, device, direction, *rest):
         log.append(("kernel", block_ids.tolist(), rest[-1]))
@@ -88,6 +91,34 @@ def test_retrieve_stages_each_batch_before_its_kernel(harness):
         ("kernel", list(range(0, 8)), 0),
         ("stage", ["c2"], [0]),
         ("kernel", list(range(8, 12)), 0),
+    ]
+
+
+def test_retrieve_scopes_each_nvme_batch_through_its_scatter(
+    harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next reuse boundary starts after the preceding scatter is enqueued."""
+    cc, log = harness
+
+    @contextmanager
+    def read_group_scope(*args: object) -> Iterator[None]:
+        log.append(("begin",))
+        try:
+            yield
+        finally:
+            log.append(("end",))
+
+    monkeypatch.setattr(staged, "read_group_scope", read_group_scope, raising=False)
+    _run(cc, _objects(3), H2D)
+    assert [event[0] for event in log] == [
+        "begin",
+        "stage",
+        "kernel",
+        "end",
+        "begin",
+        "stage",
+        "kernel",
+        "end",
     ]
 
 

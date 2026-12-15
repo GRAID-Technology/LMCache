@@ -3,7 +3,7 @@
 then pick each run's copy path."""
 
 # Standard
-from typing import Sequence
+from typing import Mapping, Sequence
 
 # Third Party
 import torch
@@ -23,6 +23,7 @@ from lmcache.v1.multiprocess.object_group_transfer.staged import (
     native_plan_available,
     run_object_group_transfer_plan,
     run_staged_loop,
+    validate_prepared_buffers,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.ops_types import TransferCompletion
@@ -40,6 +41,7 @@ def transfer_kv_per_object_group(
     *,
     transfer_key: str,
     block_ids_host: Sequence[Sequence[int]] = (),
+    prepared_buffers: Mapping[int, torch.Tensor] | None = None,
 ) -> list[TransferCompletion]:
     """Transfer one object group's chunks, each by the engine its L1 object
     selects. Runs are issued in chunk order on the context's stream.
@@ -62,11 +64,16 @@ def transfer_kv_per_object_group(
         direction: H2D (retrieve) or D2H (store).
         transfer_key: Operation id for phase timing.
         block_ids_host: Block IDs as host lists; empty forces the kernel path.
+        prepared_buffers: Already ordered GPU workspaces by global chunk index;
+            matching NVMe reads are skipped and scatter consumes these directly.
+            The caller retains each workspace through scatter completion.
 
     Raises:
-        ValueError: If a None entry is found on retrieve.
+        ValueError: If a None entry is found on retrieve or prepared inputs have
+            invalid indices, direction, engine, byte size, contiguity, or device.
         NotImplementedError: If an object is owned by a peer.
     """
+    validate_prepared_buffers(cache_context, memory_objs, direction, prepared_buffers)
     receipts: list[TransferCompletion] = []
     for engine, start, end in split_into_runs(memory_objs):
         chunk_range = (start, end)
@@ -111,6 +118,7 @@ def transfer_kv_per_object_group(
                     direction,
                     engine=engine,
                     chunk_range=chunk_range,
+                    prepared_buffers=prepared_buffers,
                 )
             )
     return receipts

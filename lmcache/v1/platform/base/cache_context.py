@@ -13,7 +13,8 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 import array
 import threading
 
@@ -39,6 +40,21 @@ if TYPE_CHECKING:
     from lmcache.v1.platform.ops_types import PageBufferShapeDesc
 
 
+class TransferWorkspace(Protocol):
+    """Per-device registered staging used by foreground object transfers."""
+
+    def batch(
+        self,
+        objects: list[MemoryObj],
+        buffers: list[torch.Tensor],
+        consumer: Any,
+        reading: bool,
+        receipts: list[TransferCompletion],
+    ) -> AbstractContextManager[None]:
+        """Replace reserved views with leased views through the kernel scope."""
+        ...
+
+
 class BaseCacheContext(ABC):
     """Abstract base for GPU and CPU cache contexts.
 
@@ -56,6 +72,7 @@ class BaseCacheContext(ABC):
     #: ``torch.device.type`` string the subclass handles. Concrete
     #: subclasses MUST override this.
     device_type: ClassVar[str] = ""
+    gds_workspace: TransferWorkspace | None = None
 
     def __init__(
         self,
