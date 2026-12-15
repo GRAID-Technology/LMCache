@@ -12,7 +12,42 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.distributed.config import parse_args
 from lmcache.v1.platform.devices.cuda import gds_workspace as ws
+
+
+def test_shared_workspace_cli() -> None:
+    """A single GDS tier can request a per-device pool and LOOKUP prefetch."""
+    config = parse_args(
+        [
+            "--l1-size-gb",
+            "96",
+            "--eviction-policy",
+            "noop",
+            "--gds-l1-path",
+            "/data",
+            "--gds-l1-workspace-size-gb",
+            "4",
+            "--gds-l1-lookup-prefetch",
+        ]
+    )
+    assert config.gds_workspace_bytes == 4 << 30
+    assert config.gds_lookup_prefetch
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--gds-l1-lookup-prefetch"],
+        ["--gds-l1-workspace-size-gb", "4"],
+        ["--gds-l1-path", "/data", "--gds-l1-workspace-size-gb", "-1"],
+        ["--gds-l1-path", "/data", "--gds-l1-lookup-prefetch"],
+    ],
+)
+def test_invalid_workspace_options(args: list[str]) -> None:
+    """Reject incomplete budgets and configurations without a slab."""
+    with pytest.raises(ValueError):
+        parse_args(["--l1-size-gb", "96", "--eviction-policy", "noop", *args])
 
 
 class Fence:

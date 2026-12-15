@@ -2,7 +2,7 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 import threading
 import time
@@ -38,6 +38,7 @@ from lmcache.v1.multiprocess.kv_load_policy import (
     KVLoadPolicy,
     create_kv_load_policy,
 )
+from lmcache.v1.multiprocess.read_preparation import ReadPreparationSpec
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.session import Session
 
@@ -137,6 +138,10 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    # Storage results are consumed once even if workspace admission takes
+    # multiple polls. Serialize retries only within this request.
+    admission: tuple[ReadPreparationSpec, int, Event] | None = None
+    poll_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class LookupModule(DiscoverableModule):
@@ -218,6 +223,7 @@ class LookupModule(DiscoverableModule):
             key: Cache key with request_id embedded.
             tp_size: Legacy wire field; ignored (kept for payload arity).
         """
+        self._ctx.read_preparation.cancel_request(key.request_id)
         model_name, world_size = key.model_name, key.world_size
         self._ctx.event_bus.publish(
             Event(
@@ -478,7 +484,9 @@ class LookupModule(DiscoverableModule):
             )
             return 0
 
-        if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
+        if job.admission is None and not self._ctx.storage_manager.wait_prefetch_status(
+            job.handle, timeout
+        ):
             return None
         return self.query_prefetch_status(request_id)
 
@@ -520,6 +528,8 @@ class LookupModule(DiscoverableModule):
                 exactly the keys it locked (sliding-window groups translate
                 from the hit).
         """
+        self._discard_admission(key.request_id)
+        self._ctx.read_preparation.cancel_request(key.request_id)
         if key.start >= key.end and not extra_ranges:
             return
 
@@ -540,7 +550,10 @@ class LookupModule(DiscoverableModule):
             # so leave them to the controller and the read-lock TTL.
             with self._prefetch_job_lock:
                 job = self._prefetch_jobs.get(key.request_id)
-            if job is not None and self._consume_prefetch_result(job) is None:
+            if (
+                job is not None
+                and self._consume_prefetch_result(job, releasing=True) is None
+            ):
                 logger.warning(
                     "free_lookup_locks for request %s while its prefetch is "
                     "still running; leaving its locks to the prefetch controller",
@@ -548,6 +561,7 @@ class LookupModule(DiscoverableModule):
                 )
                 return
 
+        self._ctx.read_preparation.cancel_request(key.request_id)
         hit_chunks = session.prefetch_hit_chunks
         if hit_chunks < 0:
             # No lookup result exists (never looked up, or the session was
@@ -629,6 +643,8 @@ class LookupModule(DiscoverableModule):
                 metadata={"request_id": request_id},
             )
         )
+        self._discard_admission(request_id)
+        self._ctx.read_preparation.cancel_request(request_id)
         session = self._ctx.session_manager.remove(request_id)
         self._ctx.event_bus.publish(
             Event(
@@ -754,7 +770,9 @@ class LookupModule(DiscoverableModule):
             )
         )
 
-    def _consume_prefetch_result(self, job: _PrefetchJob) -> int | None:
+    def _consume_prefetch_result(
+        self, job: _PrefetchJob, *, releasing: bool = False
+    ) -> int | None:
         """Hand a finished prefetch result over to the request's session.
 
         Takes the result from the storage manager (each result is returned
@@ -770,6 +788,31 @@ class LookupModule(DiscoverableModule):
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
+        with job.poll_lock:
+            with self._prefetch_job_lock:
+                if self._prefetch_jobs.get(job.request_id) is not job:
+                    return 0
+            if job.admission is not None:
+                spec, tokens, event = job.admission
+                if spec.deadline is not None and time.monotonic() >= spec.deadline:
+                    with self._prefetch_job_lock:
+                        if self._prefetch_jobs.get(job.request_id) is job:
+                            self._prefetch_jobs.pop(job.request_id)
+                    return 0
+                return self._publish_hit(job, spec, tokens, event)
+            return self._resolve_storage(job, releasing)
+
+    def _discard_admission(self, request_id: str) -> None:
+        with self._prefetch_job_lock:
+            job = self._prefetch_jobs.get(request_id)
+        if job is None:
+            return
+        # Join a poll already submitting DMA before cancelling its generation.
+        with job.poll_lock, self._prefetch_job_lock:
+            if job.admission is not None and self._prefetch_jobs.get(request_id) is job:
+                self._prefetch_jobs.pop(request_id)
+
+    def _resolve_storage(self, job: _PrefetchJob, releasing: bool) -> int | None:
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
             return None
@@ -830,45 +873,73 @@ class LookupModule(DiscoverableModule):
                 read_deadline=read_deadline,
             )
 
+        spec = None
+        lookup_key = job.unfull_chunk_lookup_key
+        if lookup_key is not None and not releasing:
+            retained_keys = resolve_prefetched_obj_keys(
+                self._ctx, lookup_key, found_count, session.prefetch_locked_gids
+            )
+            spec = ReadPreparationSpec(
+                job.request_id,
+                job.handle.prefetch_request_id,
+                lookup_key.model_name,
+                lookup_key.world_size,
+                tuple(retained_keys),
+                l1_owners,
+                read_deadline,
+            )
+
         chunk_size = job.chunk_size
         covered_tokens = job.engine_covered_chunks * chunk_size
         hit_tokens = (l1_chunks + l2_chunks) * chunk_size
         # Prefix served by either cache: both ranges start at 0 and overlap in
         # the sub-chunk gap below the lookup start, so take the longer, not the sum.
         request_hit_tokens = max(job.engine_hit_tokens, covered_tokens + hit_tokens)
-        self._ctx.event_bus.publish(
-            Event(
-                event_type=EventType.MP_LOOKUP_PREFETCH_END,
-                session_id=job.request_id,
-                metadata={
-                    "found_count": found_count,
-                    "requested_tokens": job.requested_tokens,
-                    # Hit-rate counters cover only the looked-up range; the
-                    # engine-covered prefix gets its own field.
-                    "apc_covered_tokens": covered_tokens,
-                    "hit_tokens": hit_tokens,
-                    "l1_hit_tokens": l1_chunks * chunk_size,
-                    "l2_hit_tokens": l2_chunks * chunk_size,
-                    # Request-level view: the whole prompt as denominator and
-                    # what the engine plus LMCache served as numerator.
-                    "prompt_tokens": job.prompt_tokens,
-                    "engine_hit_tokens": job.engine_hit_tokens,
-                    "request_hit_tokens": request_hit_tokens,
-                    "l1_hit_keys": result.l1_hit_count,
-                    "l2_hit_keys": result.l2_hit_count,
-                    "early_exit_reason": job.early_exit_reason,
-                    "unfull_chunk_boundary": unfull_chunk_boundary,
-                    "unfull_chunk_probes": unfull_chunk_probes,
-                    "model_name": job.model_name,
-                    "cache_salt": job.cache_salt,
-                },
-            )
+        event = Event(
+            event_type=EventType.MP_LOOKUP_PREFETCH_END,
+            session_id=job.request_id,
+            metadata={
+                "found_count": found_count,
+                "requested_tokens": job.requested_tokens,
+                # Hit-rate counters cover only the looked-up range; the
+                # engine-covered prefix gets its own field.
+                "apc_covered_tokens": covered_tokens,
+                "hit_tokens": hit_tokens,
+                "l1_hit_tokens": l1_chunks * chunk_size,
+                "l2_hit_tokens": l2_chunks * chunk_size,
+                # Request-level view: the whole prompt as denominator and
+                # what the engine plus LMCache served as numerator.
+                "prompt_tokens": job.prompt_tokens,
+                "engine_hit_tokens": job.engine_hit_tokens,
+                "request_hit_tokens": request_hit_tokens,
+                "l1_hit_keys": result.l1_hit_count,
+                "l2_hit_keys": result.l2_hit_count,
+                "early_exit_reason": job.early_exit_reason,
+                "unfull_chunk_boundary": unfull_chunk_boundary,
+                "unfull_chunk_probes": unfull_chunk_probes,
+                "model_name": job.model_name,
+                "cache_salt": job.cache_salt,
+            },
         )
+        tokens = unfull_chunk_boundary or found_count * job.chunk_size
+        return self._publish_hit(job, spec, tokens, event)
 
+    def _publish_hit(
+        self,
+        job: _PrefetchJob,
+        spec: ReadPreparationSpec | None,
+        tokens: int,
+        event: Event,
+    ) -> int | None:
+        if spec is not None and self._ctx.read_preparation.submit(spec) is None:
+            job.admission = (spec, tokens, event)
+            return None
         with self._prefetch_job_lock:
-            self._prefetch_jobs.pop(job.request_id, None)
-
-        return unfull_chunk_boundary or found_count * job.chunk_size
+            if self._prefetch_jobs.get(job.request_id) is not job:
+                return 0
+            self._prefetch_jobs.pop(job.request_id)
+        self._ctx.event_bus.publish(event)
+        return tokens
 
     def _lock_unfull_chunk(
         self,

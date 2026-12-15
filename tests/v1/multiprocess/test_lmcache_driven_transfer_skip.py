@@ -189,6 +189,7 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
         [f"g{g}c{c}" for c in range(num_chunks)] for g in range(num_object_groups)
     ]
     ctx = MagicMock()
+    ctx.read_preparation.current_handle.return_value = None
     ctx.storage_manager.hierarchy_enabled = False
     ctx.get_read_owners.return_value = None
     ctx.chunk_size = 256
@@ -353,7 +354,10 @@ def test_retrieve_reads_and_transfers_only_in_window(monkeypatch):
 
     _handle, ok = module.retrieve(
         key=SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
@@ -374,6 +378,43 @@ def test_retrieve_reads_and_transfers_only_in_window(monkeypatch):
     assert [o is None for o in mem1] == [True, True, True, True, False]
 
 
+@pytest.mark.parametrize("skip_tokens", [0, 128])
+def test_retrieve_completion_reports_logical_tokens_and_bytes(
+    monkeypatch: pytest.MonkeyPatch, skip_tokens: int
+) -> None:
+    """Telemetry counts completed payload once across full and sliding groups."""
+    module, _, _ = _make_module(monkeypatch, 3, [-1, 1])
+    monkeypatch.setattr(mod, "Event", ObservedEvent)
+    entry = module.get_and_touch_context_entry(1)
+    assert entry is not None
+    entry.cache_context.device = torch.device("cpu")
+    _, ok = module.retrieve(
+        key=SimpleNamespace(
+            request_id="counted-retrieve",
+            worker_id=1,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
+        ),
+        instance_id=1,
+        gpu_block_ids=[[1, 2, 3], [0, 0, 9]],
+        event_ipc_handle=b"producer",
+        skip_first_n_tokens=skip_tokens,
+    )
+    assert ok
+    publish = cast(MagicMock, module.context.event_bus.publish_on_stream)
+    events = [
+        invocation.args[1]
+        for invocation in publish.call_args_list
+        if invocation.args[1].event_type is mod.EventType.MP_RETRIEVE_END
+    ]
+    (end,) = events
+    assert end.session_id == "counted-retrieve"
+    assert end.metadata["device"] == "cpu"
+    assert end.metadata["num_tokens"] == 768 - skip_tokens
+    assert end.metadata["retrieved_count"] == 4
+    assert end.metadata["total_bytes"] == 40
+
+
 def test_retrieve_full_attention_only_reads_everything(monkeypatch):
     # No sliding-window group: behavior is unchanged (read all, no None-pad).
     num_chunks = 3
@@ -382,7 +423,10 @@ def test_retrieve_full_attention_only_reads_everything(monkeypatch):
     )
     _handle, ok = module.retrieve(
         key=SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         instance_id=1,
         gpu_block_ids=[[1, 2, 3]],
@@ -412,7 +456,10 @@ def test_retrieve_never_reads_aux_groups(monkeypatch):
 
     _handle, ok = module.retrieve(
         key=SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
@@ -441,7 +488,10 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     )
     _, ok = module.retrieve(
         SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         1,
         [[1, 2], [0, 3]],
@@ -695,7 +745,10 @@ def test_hierarchy_partial_gpu_copy_holds_pins_until_terminal_callback(
     )
     _, ok = module.retrieve(
         SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         1,
         [[1, 2]],
@@ -735,7 +788,10 @@ def test_deferred_gds_result_controls_rpc_commit_and_end_event(
         assert entry is not None
         cache_context = entry.cache_context
         key = SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         )
         block_ids = [[1, 2]]
     storage = cast(MagicMock, fixture_module.context.storage_manager)
@@ -833,6 +889,10 @@ def test_deferred_gds_result_controls_rpc_commit_and_end_event(
     if bytes_done != 8:
         assert event.metadata["num_tokens"] == 0
         assert event.metadata["total_bytes"] == 0
+    elif method == "retrieve":
+        assert event.metadata["num_tokens"] == 256
+        assert event.metadata["total_bytes"] == (10 if hierarchy else 8)
+        assert event.metadata["retrieved_count"] == 1
     storage.release_io_pins.assert_called_once()
     module.close()
     dispatcher.stop.assert_called_once()
@@ -858,7 +918,10 @@ def test_callback_enqueue_failure_quarantines_context_before_more_pins(
         assert context_entry is not None
         cache_context = context_entry.cache_context
         key = SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         )
         block_ids = [[1, 2]]
     storage = cast(MagicMock, module.context.storage_manager)
@@ -939,7 +1002,10 @@ def test_ram_pinned_callback_keeps_dispatcher_alive_until_close_retry(
     )
     _, ok = module.retrieve(
         SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         1,
         [[1, 2]],
@@ -1096,7 +1162,10 @@ def test_context_lifecycle_is_borrowed_before_enqueue_and_through_terminal_clean
         target=lambda: results.append(
             module.retrieve(
                 SimpleNamespace(
-                    request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+                    request_id="req",
+                    worker_id=0,
+                    cache_salt="salt",
+                    has_unfull_chunk=_no_unfull,
                 ),
                 1,
                 [[1, 2]],
@@ -1153,3 +1222,151 @@ def test_context_lifecycle_is_borrowed_before_enqueue_and_through_terminal_clean
     module.unregister_kv_cache(1)
     assert module.tracked_instance_count() == 0
     module.close()
+
+
+def test_retrieve_scatter_uses_prepared_buffer_and_retires_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A claimed object remains owned through the GDS completion callback."""
+    fixture, _reads, ordinary_transfers = _make_module(monkeypatch, 2, [-1])
+    storage = fixture.context.storage_manager
+    storage.l1_managers.return_value = [SimpleNamespace(backend_type=L1BackendType.GDS)]
+    pins = [mod.L1IOPin(10, 1)]
+    storage.acquire_io_pins.return_value = pins
+    preparation = MagicMock()
+    fixture.context.read_preparation = preparation
+    handle = object()
+    preparation.current_handle.return_value = handle
+    lease = MagicMock()
+    prepared = torch.arange(10, dtype=torch.uint8)
+    lease.buffers = {"g0c0": prepared}
+    preparation.claim.return_value = lease
+    dispatch = MagicMock(return_value=[])
+    monkeypatch.setattr(mod, "transfer_kv_per_object_group", dispatch)
+    handlers = {}
+    dispatcher = MagicMock()
+    dispatcher.register.side_effect = lambda name, handler, **kw: handlers.update(
+        {name: handler}
+    )
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", lambda: dispatcher)
+    monkeypatch.setattr(mod, "Event", ObservedEvent)
+    module = LMCacheDrivenTransferModule(fixture.context)
+    entry = fixture.get_and_touch_context_entry(1)
+    assert entry is not None and entry.event_backend is not None
+    _register_test_context(
+        monkeypatch, module, entry.cache_context, entry.event_backend
+    )
+    callbacks = []
+    ready = threading.Event()
+
+    def enqueue(stream: object, kind: str, payload: object) -> None:
+        callbacks.append((kind, payload))
+        if kind == "finish_pinned_read":
+            ready.set()
+
+    monkeypatch.setattr(mod, "submit_callback_to_stream", enqueue)
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            module.retrieve(
+                key=SimpleNamespace(
+                    request_id="req",
+                    worker_id=0,
+                    cache_salt="salt",
+                    has_unfull_chunk=_no_unfull,
+                ),
+                instance_id=1,
+                gpu_block_ids=[[1, 2]],
+                event_ipc_handle=b"producer",
+            )
+        ),
+        daemon=True,
+    )
+    worker.start()
+    assert ready.wait(2)
+    preparation.claim.assert_called_once_with(handle, 0, 1, keys=["g0c0", "g0c1"])
+    dispatch.assert_called_once()
+    assert dispatch.call_args.kwargs["prepared_buffers"][0] is prepared
+    assert set(dispatch.call_args.kwargs["prepared_buffers"]) == {0}
+    assert not ordinary_transfers
+    lease.retire.assert_called_once_with()
+    lease.validate.assert_not_called()
+    storage.release_io_pins.assert_not_called()
+    for kind, payload in callbacks:
+        if kind == "finish_pinned_read":
+            handlers[kind](payload)
+    worker.join(2)
+    assert not worker.is_alive() and results[0][1]
+    lease.validate.assert_called_once_with()
+    storage.release_io_pins.assert_called_once_with(pins)
+    module.close()
+
+
+def test_failed_preparation_claim_returns_terminal_retrieve_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unavailable native preparation reports failure through normal completion."""
+    module, _reads, transfers = _make_module(monkeypatch, 2, [-1])
+    storage = module.context.storage_manager
+    storage.l1_managers.return_value = [SimpleNamespace(backend_type=L1BackendType.GDS)]
+    module.context.read_preparation.current_handle.return_value = object()
+    module.context.read_preparation.claim.side_effect = OSError(5, "prepared IO failed")
+    _event, succeeded = module.retrieve(
+        SimpleNamespace(
+            request_id="req",
+            worker_id=0,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
+        ),
+        1,
+        [[1, 2]],
+        b"producer",
+    )
+    assert not succeeded
+    assert not transfers
+
+
+def test_stale_preparation_cleanup_does_not_remove_replacement_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delayed stale cleanup must not pop a newly registered worker generation."""
+    module, _reads, _transfers = _make_module(monkeypatch, 2, [-1])
+    old = module.get_and_touch_context_entry(1)
+    assert old is not None and old.event_backend is not None
+    entered = threading.Event()
+    proceed = threading.Event()
+    calls = 0
+    call_lock = threading.Lock()
+
+    def unregister(instance_id: int) -> None:
+        nonlocal calls
+        with call_lock:
+            calls += 1
+            first = calls == 1
+        if first:
+            entered.set()
+            assert proceed.wait(3)
+
+    module.context.read_preparation.unregister_target.side_effect = unregister
+    reaped: list[list[int]] = []
+    thread = threading.Thread(
+        target=lambda: reaped.append(module.reap_stale_instances(0, 0)), daemon=True
+    )
+    thread.start()
+    assert entered.wait(3)
+    try:
+        module.unregister_kv_cache(1)
+        replacement_context = MagicMock()
+        replacement_context.kv_layer_groups_manager = (
+            old.cache_context.kv_layer_groups_manager
+        )
+        replacement = _register_test_context(
+            monkeypatch, module, replacement_context, old.event_backend
+        )
+    finally:
+        proceed.set()
+    thread.join(3)
+    assert not thread.is_alive()
+    assert module.get_and_touch_context_entry(1) is replacement
+    assert not replacement_context.close.called
+    assert reaped == [[]]

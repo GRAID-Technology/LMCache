@@ -24,6 +24,7 @@ from lmcache.v1.distributed.config import StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.gpu_connector.migration import create_migration_copy_provider
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
+from lmcache.v1.multiprocess.read_preparation import ReadPreparationService
 from lmcache.v1.multiprocess.session import SessionManager
 
 logger = init_logger(__name__)
@@ -401,6 +402,8 @@ class MPCacheServerContext:
         null_block_id: int = 0,
         session_ttl_seconds: float = SessionManager.DEFAULT_SESSION_TTL,
     ) -> None:
+        self.gds_workspace_bytes = storage_manager_config.gds_workspace_bytes
+        self.gds_lookup_prefetch = storage_manager_config.gds_lookup_prefetch
         self._configured_chunk_size = chunk_size
         self._chunk_size = chunk_size
         self._null_block_id = null_block_id
@@ -438,6 +441,10 @@ class MPCacheServerContext:
         self._session_manager = SessionManager(
             self._token_hasher, ttl=session_ttl_seconds
         )
+        self._read_preparation = ReadPreparationService(self._storage_manager)
+        self._session_manager.destroy_listeners.append(
+            lambda session: self._read_preparation.cancel_request(session.request_id)
+        )
         self._event_bus = get_event_bus()
         self._layout_desc_registry = LayoutDescRegistry()
 
@@ -446,6 +453,7 @@ class MPCacheServerContext:
         Tear down sessions and every storage manager, including its GDS context.
         """
         self._session_manager.close()
+        self._read_preparation.close()
         self._storage_manager.close()
 
     @property
@@ -560,6 +568,11 @@ class MPCacheServerContext:
     def full_sw_kv(self) -> bool:
         """Whether sliding-window groups cache full per-chunk KV (no window cutting)."""
         return self._full_sw_kv
+
+    @property
+    def read_preparation(self) -> ReadPreparationService:
+        """Optional MP preparation retaining GPU workspaces through scatter."""
+        return self._read_preparation
 
     @property
     def storage_manager(self) -> StorageManager:

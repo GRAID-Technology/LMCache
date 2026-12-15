@@ -49,6 +49,7 @@ class _PresenceStorage:
     """Emulate completed L1 prefetches with real fold-selected read locks."""
 
     def __init__(self, present: set[ObjectKey]) -> None:
+        self.hierarchy_enabled = False
         self.present = present
         self.locked: Counter[ObjectKey] = Counter()
         self.results: dict[int, list[Bitmap]] = {}
@@ -243,6 +244,7 @@ def _lookup(
     )
     storage = _PresenceStorage(present)
     ctx = SimpleNamespace(
+        read_preparation=MagicMock(),
         get_read_owners=lambda request_id: None,
         storage_manager=storage,
         token_hasher=hasher,

@@ -18,6 +18,11 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 
 Callers import the public names from the package itself.
 
+The optional [shared GDS workspace](gds-workspace.md) handles full GDS
+objects in the staged loop. Its batch scope assigns DMA buffers, submits
+missing reads before scatter and writes after gather. Already prepared views
+bypass read submission. Unfull objects use the foreground reservation.
+
 ## Transfer engines
 
 The engine is chosen per object, from its L1 type, so one storage-backed

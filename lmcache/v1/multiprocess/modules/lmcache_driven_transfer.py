@@ -56,6 +56,13 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     transfer_unfull_chunk,
     trim_and_stage_unfull_chunk_block_ids,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dispatch import (
+    transfer_kv_per_object_group,
+)
+from lmcache.v1.multiprocess.read_preparation import (
+    PreparedReadLease,
+    ReadPreparationTarget,
+)
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.rocm_host_event_wait import (
     HostEventWaiter,
@@ -263,6 +270,8 @@ class ContextEntry:
     """Handlers borrowing this registration, including native submission windows."""
     pending_callbacks: int = 0
     """Callbacks whose terminal cleanup still owns this registration."""
+    lifecycle_closing: bool = False
+    """Admission is closed while prepared workspaces drain for unregister."""
     io_quarantine_reason: str = ""
     """Fatal completion-enqueue failure; keep resources until process restart."""
 
@@ -500,6 +509,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 if not entry.io_quarantine_reason
                 and not entry.active_operations
                 and not entry.pending_callbacks
+                and not entry.lifecycle_closing
                 and now - entry.last_seen
                 > (
                     reap_timeout_s
@@ -507,8 +517,24 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     else registration_grace_s
                 )
             ]
-            for iid in stale_ids:
-                reaped.append((iid, self._cache_contexts.pop(iid)))
+            stale_entries = {iid: self._cache_contexts[iid] for iid in stale_ids}
+            for stale in stale_entries.values():
+                stale.lifecycle_closing = True
+        for iid, expected_entry in stale_entries.items():
+            try:
+                self._ctx.read_preparation.unregister_target(iid)
+            except (RuntimeError, OSError):
+                logger.exception(
+                    "Retaining GPU instance %d until prepared IO drains", iid
+                )
+                with self._lock:
+                    if self._cache_contexts.get(iid) is expected_entry:
+                        expected_entry.lifecycle_closing = False
+                continue
+            with self._lock:
+                if self._cache_contexts.get(iid) is expected_entry:
+                    reaped.append((iid, self._cache_contexts.pop(iid)))
+        stale_entries.clear()
         reaped_ids: list[int] = []
         entries: list[ContextEntry] = []
         for iid, e in reaped:
@@ -521,6 +547,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             reaped_ids.append(iid)
             entries.append(e)
         if reaped:
+            del expected_entry, stale
             del e  # a bound name would pin the final entry (see _release_entries)
             reaped.clear()
             self._release_entries(entries)
@@ -610,6 +637,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 raise RuntimeError(
                     "Pending GPU I/O completions must drain before close"
                 )
+        self._ctx.read_preparation.close()
         self._device_host_func_dispatcher.stop()
 
         with self._lock:
@@ -715,6 +743,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ),
         )
 
+        if isinstance(cache_context, ReadPreparationTarget):
+            self._ctx.read_preparation.register_target(
+                instance_id, model_name, world_size, cache_context
+            )
+
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
@@ -752,9 +785,24 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 raise RuntimeError(
                     "GPU context operations must drain before unregister"
                 )
+            if existing is not None:
+                existing.lifecycle_closing = True
+        try:
+            self._ctx.read_preparation.unregister_target(instance_id)
+        except (RuntimeError, OSError):
+            with self._lock:
+                if existing is not None:
+                    existing.lifecycle_closing = False
+            raise
+        with self._lock:
             popped = [
                 e
-                for e in (self._cache_contexts.pop(instance_id, None),)
+                for e in (
+                    self._cache_contexts.pop(instance_id)
+                    if existing is not None
+                    and self._cache_contexts.get(instance_id) is existing
+                    else None,
+                )
                 if e is not None
             ]
         if not popped:
@@ -763,8 +811,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
             return
 
-        # No scalar binding: `popped` must stay the only reference so
-        # _release_entries' reclaim actually unmaps the IPC segments.
+        # The prepared pools drained above; drop this handler's borrowed
+        # reference before _release_entries collects the imported IPC segments.
+        del existing
         self._release_entries(popped)
         logger.info("Unregistered KV cache for GPU ID %d", instance_id)
 
@@ -866,6 +915,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 return b"", False, []
             if self._context_is_quarantined(entry):
                 return b"", False, []
+            if key.worker_id is not None:
+                self._ctx.read_preparation.bind_rank(instance_id, key.worker_id)
             cache_context = entry.cache_context
             model_name = entry.model_name
             event_backend = entry.event_backend
@@ -1210,6 +1261,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             engine_type=engine_type,
             separate_object_groups=self._ctx.separate_object_groups,
             full_sw_kv=self._ctx.full_sw_kv,
+            gds_workspace_bytes=self._ctx.gds_workspace_bytes,
+            gds_lookup_prefetch=self._ctx.gds_lookup_prefetch,
         )
 
     @request_handler(
@@ -1225,7 +1278,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_ipc_handle: bytes,
         skip_first_n_tokens: int = 0,
     ) -> tuple[bytes, bool]:
-        """Retrieve the CPU KV cache and put into GPU blocks.
+        """Retrieve cached KV into engine GPU blocks.
 
         Args:
             key: The IPC key for the KV cache blocks.
@@ -1257,6 +1310,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ``skip_first_n_tokens`` counts from ``key.start``, so it reaches
             the unfull chunk only when the range has no full chunk (the
             engine's prefix cache already holds part of the unfull chunk).
+            Completion telemetry counts the logical restored tokens after
+            this skip, once across all retained object groups.
         """
         waiter = self._host_event_waiter
         if waiter is not None and not waiter.in_run():
@@ -1287,6 +1342,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 return b"", False
             if self._context_is_quarantined(entry):
                 return b"", False
+            if key.worker_id is not None:
+                self._ctx.read_preparation.bind_rank(instance_id, key.worker_id)
             cache_context = entry.cache_context
             model_name = entry.model_name
             event_backend = entry.event_backend
@@ -1431,33 +1488,25 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     if not pinned_operation and retained_keys
                     else []
                 )
+                prepared_lease: PreparedReadLease | None = None
                 receipts: list[TransferCompletion] = []
                 io_pins: list[L1IOPin] = []
                 outcome_future: Future[bool] | None = None
                 pinned_objects: dict[ObjectKey, MemoryObj] = {}
                 total_bytes = 0
                 retrieve_succeeded = True
+                num_tokens = 0
                 try:
-                    num_tokens = (
-                        num_chunks * self._ctx.chunk_size
-                        + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0)
-                        if len(prefetched_keys) == expected_retained
-                        else 0
+                    prepared_handle = self._ctx.read_preparation.current_handle(
+                        key.request_id
                     )
-                    end_event = Event(
-                        event_type=EventType.MP_RETRIEVE_END,
-                        session_id=key.request_id,
-                        metadata={
-                            "retrieved_count": len(prefetched_keys),
-                            "device": str(cache_context.device),
-                            "engine_id": instance_id,
-                            "model_name": model_name,
-                            "cache_salt": key.cache_salt,
-                            "total_bytes": total_bytes,
-                            "num_tokens": num_tokens,
-                            "transfer_key": transfer_key,
-                        },
-                    )
+                    if prepared_handle is not None and key.worker_id is not None:
+                        prepared_lease = self._ctx.read_preparation.claim(
+                            prepared_handle,
+                            key.worker_id,
+                            instance_id,
+                            keys=retained_keys,
+                        )
                     if pinned_operation and retained_keys:
                         found_keys, found_objects = (
                             self._ctx.storage_manager.unsafe_read(
@@ -1502,19 +1551,46 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         memory_objs: list[MemoryObj | None] = [
                             None
                         ] * skip + window_objs
-                        receipts.extend(
-                            cache_context.transfer_object_group(
-                                block_ids_per_group_gpu,
-                                memory_objs,
-                                object_group_id=obj_group_id,
-                                batch_size=cache_context.max_batch_size,
-                                skip_first_n_tokens=skip_first_n_tokens,
-                                direction=lmcache_native.TransferDirection.H2D,
-                                transfer_key=transfer_key,
-                                block_ids_host=gpu_block_ids,
-                            )
-                            or ()
+                        prepared_buffers = (
+                            {
+                                index: prepared_lease.buffers[obj_key]
+                                for index, obj_key in enumerate(
+                                    obj_keys_per_obj_group[obj_group_id]
+                                )
+                                if index >= skip and obj_key in prepared_lease.buffers
+                            }
+                            if prepared_lease is not None
+                            else {}
                         )
+                        if prepared_buffers:
+                            receipts.extend(
+                                transfer_kv_per_object_group(
+                                    cache_context,
+                                    block_ids_per_group_gpu,
+                                    memory_objs,
+                                    object_group_id=obj_group_id,
+                                    batch_size=cache_context.max_batch_size,
+                                    skip_first_n_tokens=skip_first_n_tokens,
+                                    direction=lmcache_native.TransferDirection.H2D,
+                                    transfer_key=transfer_key,
+                                    block_ids_host=gpu_block_ids,
+                                    prepared_buffers=prepared_buffers,
+                                )
+                            )
+                        else:
+                            receipts.extend(
+                                cache_context.transfer_object_group(
+                                    block_ids_per_group_gpu,
+                                    memory_objs,
+                                    object_group_id=obj_group_id,
+                                    batch_size=cache_context.max_batch_size,
+                                    skip_first_n_tokens=skip_first_n_tokens,
+                                    direction=lmcache_native.TransferDirection.H2D,
+                                    transfer_key=transfer_key,
+                                    block_ids_host=gpu_block_ids,
+                                )
+                                or ()
+                            )
                         prefetched_keys.extend(in_window_keys)
                     if retrieve_succeeded and unfull_retained_keys:
                         total_bytes += self._retrieve_unfull_chunk_objects(
@@ -1539,6 +1615,42 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     logger.exception("Cannot retrieve keys due to exception")
                     retrieve_succeeded = False
                 finally:
+                    if prepared_lease is not None:
+                        try:
+                            prepared_lease.retire()
+                            receipts.append(prepared_lease)
+                        except (RuntimeError, OSError, ValueError):
+                            logger.exception("Retaining uncertain prepared workspace")
+                            retrieve_succeeded = False
+                    # Count after all retained groups were submitted. Counting
+                    # before the loop reports zero and hides successful GDS IO.
+                    if (
+                        retrieve_succeeded
+                        and expected_retained
+                        and len(prefetched_keys) == expected_retained
+                    ):
+                        num_tokens = max(
+                            0,
+                            num_chunks * self._ctx.chunk_size
+                            + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0)
+                            - skip_first_n_tokens,
+                        )
+                    end_event = Event(
+                        event_type=EventType.MP_RETRIEVE_END,
+                        session_id=key.request_id,
+                        metadata={
+                            "retrieved_count": (
+                                len(prefetched_keys) if retrieve_succeeded else 0
+                            ),
+                            "device": str(cache_context.device),
+                            "engine_id": instance_id,
+                            "model_name": model_name,
+                            "cache_salt": key.cache_salt,
+                            "total_bytes": total_bytes if retrieve_succeeded else 0,
+                            "num_tokens": num_tokens,
+                            "transfer_key": transfer_key,
+                        },
+                    )
                     self._record_terminal_event(
                         entry, event_backend, event, cache_context.stream
                     )
@@ -1571,9 +1683,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if retrieve_succeeded:
                 ed = time.perf_counter()
                 logger.info(
-                    "Retrieved %d tokens in %.3f seconds",
+                    "Retrieved %d tokens on %s in %.3f seconds "
+                    "(worker_id=%s, request_id=%s)",
                     num_tokens,
+                    cache_context.device,
                     ed - st,
+                    key.worker_id,
+                    key.request_id,
                 )
 
             return (
@@ -1841,7 +1957,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             yield None
             return
         with self._lock:
-            borrowed = self._cache_contexts.get(instance_id) is entry
+            borrowed = (
+                self._cache_contexts.get(instance_id) is entry
+                and not entry.lifecycle_closing
+            )
             if borrowed:
                 entry.active_operations += 1
         if not borrowed:

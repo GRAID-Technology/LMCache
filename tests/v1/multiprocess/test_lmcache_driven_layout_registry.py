@@ -97,6 +97,8 @@ def test_unregister_one_shared_gpu_layout_keeps_registry_until_last_instance(
     )
     ctx = MagicMock()
     ctx.chunk_size = 16
+    ctx.gds_workspace_bytes = None
+    ctx.gds_lookup_prefetch = False
     ctx.hash_algorithm_name = "blake3"
     ctx.layout_desc_registry = LayoutDescRegistry()
 
@@ -108,6 +110,8 @@ def test_unregister_one_shared_gpu_layout_keeps_registry_until_last_instance(
         engine_type: object = None,
         separate_object_groups: bool = False,
         full_sw_kv: bool = False,
+        gds_workspace_bytes: int | None = None,
+        gds_lookup_prefetch: bool = False,
     ) -> _FakeGPUContext:
         """Return a fake cache context without touching CUDA or wrappers."""
         return _FakeGPUContext()

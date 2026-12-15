@@ -675,6 +675,17 @@ verify the installation.
    * - Argument
      - Default
      - Description
+   * - ``--gds-l1-workspace-size-gb``
+     - Not set
+     - Positive integer GiB per GPU for the shared CUDA workspace in
+       LMCache-driven MP transfers. Requires a GDS L1. Includes foreground
+       reservations across all clients on that GPU. Backend scratch and
+       page mapping overhead are additional.
+   * - ``--gds-l1-lookup-prefetch``
+     - Disabled
+     - Start retained full-object reads during LOOKUP. Requires the workspace
+       option. RETRIEVE uses the same buffers and reads any remaining objects.
+       Without this flag a configured shared workspace serves foreground IO only.
    * - ``--gds-l1-path``
      - Not set
      - NVMe directory for the GDS L1 slab, or the raw device path when
@@ -690,6 +701,19 @@ verify the installation.
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on
        ext4). Ignored by ``ugds``, whose IO bypasses the kernel entirely.
+
+For example, add ``--gds-l1-workspace-size-gb 4 --gds-l1-lookup-prefetch``
+to an LMCache-driven CUDA MP server with a GDS L1. All clients on one GPU
+share 4 GiB. Each additional GPU has its own budget. The shared path uses
+standard GDS operations.
+A request that fits but finds the shared space busy stays pending until
+a later status poll can reserve its destinations together. Larger requests
+prefetch a bounded prefix and stream the remaining objects through RETRIEVE.
+Increase ``--gds-l1-workspace-size-gb`` if the server warns about oversized
+requests and the GPU has enough free memory. Allow for foreground reservations.
+If a backend declines an optional registration due to mapping pressure,
+MP stops growing that pool and continues using registered space. Mandatory
+foreground registration failures still fail client startup.
 
 L1 Manager TTLs
 ----------------

@@ -834,6 +834,12 @@ class StorageManagerConfig:
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
 
+    gds_workspace_bytes: int | None = None
+    """Per-device MP staging budget, including guaranteed foreground buffers."""
+
+    gds_lookup_prefetch: bool = False
+    """Start eligible GDS reads during MP LOOKUP using the shared workspace."""
+
     def __post_init__(self) -> None:
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
@@ -850,6 +856,17 @@ class StorageManagerConfig:
             )
         if sum(c.gds_l1_config is not None for c in self.l1_manager_configs) > 1:
             raise ValueError("Only one GDS L1 slab is supported per process")
+        if self.gds_workspace_bytes is not None:
+            if self.gds_workspace_bytes <= 0 or not any(
+                c.gds_l1_config is not None for c in self.l1_manager_configs
+            ):
+                raise ValueError(
+                    "A shared workspace requires a GDS L1 and positive size"
+                )
+        elif self.gds_lookup_prefetch:
+            raise ValueError(
+                "--gds-l1-lookup-prefetch requires --gds-l1-workspace-size-gb"
+            )
         for c in self.l1_manager_configs:
             if c.eviction is None:
                 c.eviction = self.eviction_config
@@ -1134,6 +1151,17 @@ def add_storage_manager_args(
         choices=("auto", *available_backends()),
         help="GDS backend. auto selects the default for this environment.",
     )
+    gds_group.add_argument(
+        "--gds-l1-workspace-size-gb",
+        type=int,
+        default=None,
+        help="MP GDS workspace per GPU in GiB, including foreground reservations.",
+    )
+    gds_group.add_argument(
+        "--gds-l1-lookup-prefetch",
+        action="store_true",
+        help="Start eligible reads during LOOKUP using the shared GDS workspace.",
+    )
     # L1 Manager Config (TTL settings)
     ttl_group = parser.add_argument_group(
         "L1 Manager TTL", "TTL configuration for L1 manager locks"
@@ -1292,6 +1320,7 @@ def parse_args_to_config(
         if args.eviction_policy is not None
         else None
     )
+    workspace_gb = getattr(args, "gds_l1_workspace_size_gb", None)
     raw_configs = getattr(args, "l1_manager", [])
     if raw_configs:
         if (
@@ -1348,6 +1377,8 @@ def parse_args_to_config(
             prefetch_policy=args.l2_prefetch_policy,
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+            gds_workspace_bytes=None if workspace_gb is None else workspace_gb << 30,
+            gds_lookup_prefetch=getattr(args, "gds_l1_lookup_prefetch", False),
         )
     if getattr(args, "local_hierarchy", None):
         raise ValueError("--local-hierarchy requires --l1-manager tags")
@@ -1433,6 +1464,8 @@ def parse_args_to_config(
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+        gds_workspace_bytes=None if workspace_gb is None else workspace_gb << 30,
+        gds_lookup_prefetch=getattr(args, "gds_l1_lookup_prefetch", False),
     )
     return config
 
