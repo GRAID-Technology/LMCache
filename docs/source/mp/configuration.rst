@@ -613,7 +613,35 @@ example ``/dev/ugds_drv0``) rather than a directory. The first
 ``--l1-size-gb`` bytes of the device are the slab, so the device must be at
 least that large and must not hold anything else.
 
-**Phoenix** (``libphoenix.so``) is a fourth opt-in backend selected with
+**Graid** (``libgraid_gds.so``, slab ABI 2) is selected explicitly with
+``--gds-l1-backend graid`` on CUDA. Set ``--gds-l1-path`` to a directory
+on the Graid filesystem and keep ``--gds-l1-use-direct-io`` enabled. The
+native library supports RAID5/RAID6 with 4 KiB strips and producer-only write
+capability. It creates ``<path>/lmcache_gds_slab.bin`` with the logical
+capacity requested by ``--l1-size-gb``; physical allocation can be larger
+because of stripe alignment and backing-allocation margin. Install the matching
+native library, Graid driver, and core (ordinary-buffer IPC version 4) before
+starting the MP server. The native library owns GPU stream ordering, storage
+scheduling, slab layout, and producer writes.
+CPU and HIP runtimes and libraries without slab ABI 2 are rejected at setup.
+Set ``GRAID_GDS_WORKERS`` before MP startup to configure native submission
+workers (default 8). Worker count does not cap total AIO admission.
+
+When no shared MP budget is configured, Graid can begin reads during LOOKUP after retaining
+hit objects. RETRIEVE scatters from the same leased GPU allocation without an
+extra payload copy or repeated disk read. The optional prefetch pool consumes
+additional GPU memory. By default, its usable budget equals the registered
+target's staging capacity per GDS owner. To override it, set
+``GRAID_GDS_LOOKUP_WORKSPACE_MIB`` to a positive integer before starting the
+LMCache MP server. For example, ``1024`` allows 1 GiB per TP rank on a single
+Graid slab. The pool grows on demand and pin alignment and metadata use
+additional memory. A budget below the largest object or resource pressure
+leaves unprepared objects on the ordinary direct RETRIEVE path. For TP
+deployments, STORE or RETRIEVE first establishes each worker's rank. Unknown
+placements skip early preparation. Install the matching native library with the private
+``graid_l1_prefetch_*`` ABI before using this MP integration.
+
+**Phoenix** (``libphoenix.so``) is an opt-in backend selected with
 ``--gds-l1-backend phx``. Phoenix (phxfs) provides a kernel-mediated
 user-space NVMe-to-GPU DMA path with a very low software-stack overhead.
 Like cuFile and hipFile it uses a filesystem slab: ``--gds-l1-path`` names
@@ -690,12 +718,12 @@ verify the installation.
      - Not set
      - NVMe directory for the GDS L1 slab, or the raw device path when
        ``--gds-l1-backend ugds`` is used. Setting this enables the GDS L1
-       tier; with cuFile, hipFile, or phx one shared slab per process lives
+       tier; with cuFile, hipFile, phx, or graid one shared slab per process lives
        at ``<path>/lmcache_gds_slab.bin``.
    * - ``--gds-l1-backend``
      - ``auto``
      - GDS implementation: ``auto``, ``cufile``, ``hipfile``, ``mufile``,
-       ``ugds``, or ``phx``. ``auto`` selects cuFile on CUDA, hipFile on
+       ``ugds``, ``phx``, or ``graid``. ``auto`` selects cuFile on CUDA, hipFile on
        ROCm, and muFile on MUSA.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
@@ -705,7 +733,7 @@ verify the installation.
 For example, add ``--gds-l1-workspace-size-gb 4 --gds-l1-lookup-prefetch``
 to an LMCache-driven CUDA MP server with a GDS L1. All clients on one GPU
 share 4 GiB. Each additional GPU has its own budget. The shared path uses
-standard GDS operations.
+standard GDS operations and bypasses the separate Graid LOOKUP pool.
 A request that fits but finds the shared space busy stays pending until
 a later status poll can reserve its destinations together. Larger requests
 prefetch a bounded prefix and stream the remaining objects through RETRIEVE.
