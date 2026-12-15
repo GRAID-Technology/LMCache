@@ -1,0 +1,634 @@
+{
+  "date": "2026-12-12",
+  "host": "172.17.2.24",
+  "scope": "One controller H100, MPS unchanged (8 SM Graid /106 SM application), existing three-Phison RAID5 at /mnt/graid, GDS-only",
+  "graid_parent": "90361f57e80621d970dc33537570a11da76edd34",
+  "graid_branch": "v2.1.0-AE-lmcache-gds",
+  "source_branch": "henry/v2.1.0/fun",
+  "source_queue_tip": "c0f91f465b",
+  "source_scope": "First16queue commits only; semantic port retains existing AE fixes and GDS hooks; no history rewrite or full RAID-engine branch integration",
+  "port_production_sha256": {
+    "common/dmapool.h": "a18b76f4323f3d2888940b9751aa791049f7997adbe71173e397bb00df09fe59",
+    "graiddriver/linux/blk-compat.c": "53957a0ade3fc6c4a3c6c19c05473b1c942ef2f676fb02ae00abd17f76bf200a",
+    "graiddriver/linux/graid_abi.h": "0c14558c044e234fad51a32ed374ec49483278e089718cd405872e505dd52ad7",
+    "graiddriver/linux/graid_bridge.h": "46584c867ab2cc0a0984dbddd94058f2850e1a7fa7b7bc4f69f47cd4fa2fc1e5",
+    "graiddriver/linux/graid_shim.c": "7b4d615443a3070736e1247e3c0ed9165f9595d2b142d37f61fb749c75c21b37",
+    "graiddriver/linux/nvme.h": "377c2a33e2f3e74a91ce77aaf85622c57be0eb478875829c31a2490661dedd5f",
+    "graiddriver/linux/pci-nvme.c": "c45c59f6b29e8a2a4c1f1bb2cb28d8cf79f1ed6910297914e296322d495c30e4",
+    "graiddriver/linux/sraid.c": "989cc57ac6e4f345c4ec242bc2aca4e5ca96139b301504cd1a61813e6cf19896",
+    "graiddriver/linux/sraid_os.c": "7b03e61eddcf122d3af5cc0a3cc7be928e4e2f93ad3770cce2c1ec665cec1777",
+    "graiddriver/linux/sraid_os.h": "bf0efdb02ff448c32f4f1df3c1881777f38ab221e4779a04c38574cd696e6a08",
+    "graiddriver/linux/virtual-nvme.c": "971296878af352110cc3c377e83c9f32c471f269ff4c5a813a8488033bd35504"
+  },
+  "native_so_sha256": "f973928099c9eff1ca64950dd6611452d65ad0de89a1661b6ed391e141ed23b1",
+  "adapter_sha256": "5431a33625d949b273ecb62b575b49989218384696b9b54e69ee1f6703588614",
+  "runtime_version": "2.1.0-20261212-sraidq.g90361f57",
+  "runtime": {
+    "graid_core": {
+      "pid": 3402009,
+      "sha256": "a5323a5f45a50b944ce96b3970f33340f5f469b0ac8f771203d2460c18bac831"
+    },
+    "graid_server": {
+      "pid": 3402048,
+      "sha256": "25c9aa929d4c8386e9d16bdc1cc6d6200f9af9cb7c6d956f194bad5fc3056348"
+    }
+  },
+  "module_srcversion": {
+    "graid": "1F213B47FA82E14A6BB07D8",
+    "graid_nvidia": "F7BAE19E7DF84557B25B8E7"
+  },
+  "module_sha256": {
+    "graid": "2672da8abb1827d297053d1822d7ff300b1daf8ee792214a94f17cfb30af2ea1",
+    "graid_nvidia": "8ba29d6952447c42e3028de3033d498b89e3bc2ec524912091538b0934c850d4"
+  },
+  "kernel": "6.8.0-139-generic",
+  "nvidia": "620.70.06",
+  "build": "SIO/AE, native SPDK disabled; matching core/server kept DEBUG and CUDA SM90 flags from before; native SO Release unchanged; kernel compiled on target with GCC13.3",
+  "queue_config": {
+    "fast_queue_per_dgq_depth": 0,
+    "fast_queue_count": 0,
+    "dg_queues": 96,
+    "depth_per_dg_queue": 32,
+    "total_software_requests": 3072,
+    "software_budget": 4096,
+    "physical_fast_queues": {
+      "gpd0": {
+        "admin_qid": 0,
+        "fast_qids": [
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57
+        ],
+        "fast_queue_count": 24
+      },
+      "gpd1": {
+        "admin_qid": 0,
+        "fast_qids": [
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57
+        ],
+        "fast_queue_count": 24
+      },
+      "gpd2": {
+        "admin_qid": 0,
+        "fast_qids": [
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57
+        ],
+        "fast_queue_count": 24
+      }
+    },
+    "old_shared_software_pool": 32
+  },
+  "native_workers": 8,
+  "mp_gpu_workers": 8,
+  "mp_cpu_workers": 4,
+  "payload_bytes": 157286400,
+  "objects_per_request": 4,
+  "object_bytes": 39321600,
+  "requests_per_round": 64,
+  "rounds_per_configuration": 3,
+  "slab_bytes": 34359738368,
+  "latency": "Mean public RETRIEVE API including RPC, native IO and KV scatter; population, lookup, destination zeroing and checksums excluded",
+  "throughput": "Logical bytes divided by sum of synchronized wave durations",
+  "qd": "Mean/peak global VD inflight sampled at approximately2ms within timed waves",
+  "comparison": "Fresh before/after phases separated by one controlled driver/core switch; not interleaved; same SO, Python, dataset, workers and MPS; time-dependent conditions may contribute",
+  "results": [
+    {
+      "variant": "retrieve-sraid-before-20261212",
+      "concurrency": 1,
+      "requests": 192,
+      "mean_ms": 56.772869266448346,
+      "pooled_gib_s": 2.576017167040756,
+      "wave_seconds": 10.918017302,
+      "qd_mean": 42.4227309893704,
+      "qd_max": 113,
+      "qd_samples": 4892,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 56.70584238578158,
+          "gib_s": 2.5789503754663317,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 42.46387370977535,
+          "qd_max": 110,
+          "qd_samples": 1647,
+          "routing": {
+            "gpu": 4520,
+            "sraid": 3865,
+            "read_ios": 8385,
+            "read_ms": 156139,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 58.01526427785575,
+          "gib_s": 2.5205734806524744,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 44.558097531607466,
+          "qd_max": 112,
+          "qd_samples": 1661,
+          "routing": {
+            "gpu": 4746,
+            "sraid": 3639,
+            "read_ios": 8385,
+            "read_ms": 167604,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 55.59750113570772,
+          "gib_s": 2.6308952528342706,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 40.14078282828283,
+          "qd_max": 113,
+          "qd_samples": 1584,
+          "routing": {
+            "gpu": 4193,
+            "sraid": 4192,
+            "read_ios": 8385,
+            "read_ms": 144468,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 13459,
+        "sraid": 11696,
+        "read_ios": 25155,
+        "read_ms": 468211,
+        "missing": 0,
+        "gpu_percent": 53.504273504273506,
+        "mean_kernel_read_ms": 18.613039157225202
+      }
+    },
+    {
+      "variant": "retrieve-sraid-before-20261212",
+      "concurrency": 4,
+      "requests": 192,
+      "mean_ms": 137.03895515936892,
+      "pooled_gib_s": 4.037487974058547,
+      "wave_seconds": 6.965965021000001,
+      "qd_mean": 174.01740558292283,
+      "qd_max": 257,
+      "qd_samples": 3045,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 137.62427501751517,
+          "gib_s": 4.019552933669229,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 173.50932286555445,
+          "qd_max": 257,
+          "qd_samples": 1019,
+          "routing": {
+            "gpu": 7582,
+            "sraid": 803,
+            "read_ios": 8385,
+            "read_ms": 600090,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 137.41701442268095,
+          "gib_s": 4.013598006685315,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 175.61900097943192,
+          "qd_max": 257,
+          "qd_samples": 1021,
+          "routing": {
+            "gpu": 7660,
+            "sraid": 725,
+            "read_ios": 8385,
+            "read_ms": 606183,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 136.07557603791065,
+          "gib_s": 4.079977703085052,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 24576,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 172.90547263681592,
+          "qd_max": 257,
+          "qd_samples": 1005,
+          "routing": {
+            "gpu": 7537,
+            "sraid": 851,
+            "read_ios": 8385,
+            "read_ms": 595712,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 22779,
+        "sraid": 2379,
+        "read_ios": 25155,
+        "read_ms": 1801985,
+        "missing": 0,
+        "gpu_percent": 90.54376341521584,
+        "mean_kernel_read_ms": 71.63526137944743
+      }
+    },
+    {
+      "variant": "retrieve-sraid-after-20261212",
+      "concurrency": 1,
+      "requests": 192,
+      "mean_ms": 16.674473310558824,
+      "pooled_gib_s": 8.74178995409114,
+      "wave_seconds": 3.2173044820000003,
+      "qd_mean": 12.209398756046994,
+      "qd_max": 71,
+      "qd_samples": 1447,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 16.586535528404056,
+          "gib_s": 8.783057759454538,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 12.362105263157895,
+          "qd_max": 70,
+          "qd_samples": 475,
+          "routing": {
+            "gpu": 0,
+            "sraid": 8385,
+            "read_ios": 8385,
+            "read_ms": 17017,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 16.971993161860155,
+          "gib_s": 8.585735778731726,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 11.912955465587045,
+          "qd_max": 71,
+          "qd_samples": 494,
+          "routing": {
+            "gpu": 0,
+            "sraid": 8385,
+            "read_ios": 8385,
+            "read_ms": 16984,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 16.46489124141226,
+          "gib_s": 8.861216218552002,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 12.364016736401673,
+          "qd_max": 62,
+          "qd_samples": 478,
+          "routing": {
+            "gpu": 0,
+            "sraid": 8385,
+            "read_ios": 8385,
+            "read_ms": 16859,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 0,
+        "sraid": 25155,
+        "read_ios": 25155,
+        "read_ms": 50860,
+        "missing": 0,
+        "gpu_percent": 0.0,
+        "mean_kernel_read_ms": 2.0218644404690918
+      }
+    },
+    {
+      "variant": "retrieve-sraid-after-20261212",
+      "concurrency": 4,
+      "requests": 192,
+      "mean_ms": 57.621031074328734,
+      "pooled_gib_s": 9.228514564009215,
+      "wave_seconds": 3.047619398,
+      "qd_mean": 49.98295033358043,
+      "qd_max": 337,
+      "qd_samples": 1349,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 64.76617374755733,
+          "gib_s": 8.007680526418204,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 76.63320463320463,
+          "qd_max": 337,
+          "qd_samples": 518,
+          "routing": {
+            "gpu": 1191,
+            "sraid": 7194,
+            "read_ios": 8385,
+            "read_ms": 92175,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 52.14609388531244,
+          "gib_s": 10.119565783864065,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 28.939172749391727,
+          "qd_max": 189,
+          "qd_samples": 411,
+          "routing": {
+            "gpu": 36,
+            "sraid": 8349,
+            "read_ios": 8385,
+            "read_ms": 30552,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 55.95082559011644,
+          "gib_s": 9.863798077365734,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 37.707142857142856,
+          "qd_max": 225,
+          "qd_samples": 420,
+          "routing": {
+            "gpu": 223,
+            "sraid": 8162,
+            "read_ios": 8385,
+            "read_ms": 39633,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 1450,
+        "sraid": 23705,
+        "read_ios": 25155,
+        "read_ms": 162360,
+        "missing": 0,
+        "gpu_percent": 5.764261578215066,
+        "mean_kernel_read_ms": 6.454382826475849
+      }
+    }
+  ],
+  "dma_trace": {
+    "registrations": [
+      {
+        "fd": 72,
+        "gpu_base": 1099748605952,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x7d9890c00000",
+        "length": 157286400,
+        "gpu": "0x1000e200000",
+        "fd": 72,
+        "map_offset": 0
+      },
+      {
+        "fd": 75,
+        "gpu_base": 13421772800,
+        "cuda_length": 270532608,
+        "map_length": 268435456,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x7d9880c00000",
+        "length": 268435456,
+        "gpu": "0x320000000",
+        "fd": 75,
+        "map_offset": 0
+      },
+      {
+        "fd": 80,
+        "gpu_base": 138093399113728,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x7d9856a00000",
+        "length": 157286400,
+        "gpu": "0x7d9860000000",
+        "fd": 80,
+        "map_offset": 0
+      },
+      {
+        "fd": 85,
+        "gpu_base": 138092325371904,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x7d984d400000",
+        "length": 157286400,
+        "gpu": "0x7d9820000000",
+        "fd": 85,
+        "map_offset": 0
+      },
+      {
+        "fd": 90,
+        "gpu_base": 138091788500992,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x7d9843e00000",
+        "length": 157286400,
+        "gpu": "0x7d9800000000",
+        "fd": 90,
+        "map_offset": 0
+      }
+    ],
+    "mapped": 176,
+    "direct_gpu_matches": 176,
+    "completed": 176,
+    "matched_bytes": 1258291200,
+    "completed_bytes": 1258291200,
+    "read_iocbs_requested": 176,
+    "read_iocbs_accepted": 176,
+    "read_submit_errors": 0,
+    "read_submit_eagain": 0,
+    "pending_submissions": 0,
+    "file_offset_shift": 0,
+    "peak_by_caller_stream": {
+      "7d98a41eeed0": 10,
+      "7d98a4215900": 12,
+      "7d98a4204780": 8,
+      "7d98a4207c10": 7
+    },
+    "global_peak": 22,
+    "uncompleted": 0,
+    "errors": []
+  },
+  "correctness": "768timedfull-hit/checksumvalidatedretrieves plus8profiled; exact64x150MiB readperround; no lookup/zero reads; afterallwaveswrites0; preC4r3has24576incidentalwritebytes",
+  "kernel_events": [
+    {
+      "message": "SRaid setup cmd failed 9",
+      "status": "BLK_STS_RESOURCE",
+      "phase": "after/C4round1/timedRETRIEVE",
+      "utc": "2026-12-12T08:05:04.691512Z",
+      "wave": 4
+    },
+    {
+      "message": "SRaid setup cmd failed 9",
+      "status": "BLK_STS_RESOURCE",
+      "phase": "after/C4round1/timedRETRIEVE",
+      "utc": "2026-12-12T08:05:05.602508Z",
+      "wave": 5
+    },
+    {
+      "message": "SRaid setup cmd failed 9",
+      "status": "BLK_STS_RESOURCE",
+      "phase": "after/C4round1/timedRETRIEVE",
+      "utc": "2026-12-12T08:05:11.963509Z",
+      "wave": 12
+    },
+    {
+      "message": "SRaid setup cmd failed 9",
+      "status": "BLK_STS_RESOURCE",
+      "phase": "after/C4round1/timedRETRIEVE",
+      "utc": "2026-12-12T08:05:12.849513Z",
+      "wave": 13
+    }
+  ],
+  "kernel_event_interpretation": "Four resource-admission rejections from command setup before sraid_submit_rq; cleanup/fallback path, not observed host IO errors; exact one-to-one causal routing link not traced. Do not call kernel window clean.",
+  "validation": [
+    "Sanitized production-boundary queuepool/tag/CID/CPUhysteresis/pause/initunwind/diagnostic tests passed",
+    "Sanitized PCI NUMA/IRQ/busytime/resume tests passed",
+    "Four mirrored AE/SR variants, URE, sysfs, bridge dependency and relevant GDS dispatch/mapping/lease/recovery/lifetime tests passed",
+    "11nativeCTests passed; f973native/Pythonunchanged",
+    "Kernel/providerbuildpassedonexacttargetheaders; loadedhashesandcore/servermatched",
+    "Directsmokepassed: independentread/overlapdestinations/interveningconsumer/priorwrite/holezero/cleandrain"
+  ],
+  "review_fixes": [
+    "Keep AE add-ref continuation and require_all admission semantics",
+    "Guarantee at least one command per request when software depth exceeds physical SQ depth",
+    "Cap CID indices to flag-free14bit range and reserve globally free CID capacity against perCPU cache hoarding",
+    "Resume rings all online fast queues without allocation",
+    "PerCPU statistics RMW and shared busytime transitions exclude IRQ races",
+    "Pause waits for its target tag, not an entire bitmap with the wrong request callback",
+    "Diagnostic stats use totalnr_requests; GDS allocator receivescorrectDGqid"
+  ],
+  "final_state": "New test driver/core remain active, RAID5 optimal, original XFSUUIDmounted, queuesdrained; originalMPSPID3053913/8+106SMunchanged; A2/scada/kvcacheunchanged; noNVIDIAreload/reboot/arrayrecreation; no packagefiles replaced; binary bind mounts and explicittestmodules do not constitute DEBdeployment",
+  "deferred": [
+    "Two-H100/peer/degradedhardware qualification for this queueport",
+    "RAID6hardware and cross-nodeP2P",
+    "Power-loss/fatalDMArecovery and otherkernel/architecture qualification"
+  ],
+  "evidence_root": "/tmp/graid-sraid-port-20261212"
+}

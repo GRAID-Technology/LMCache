@@ -1,0 +1,1291 @@
+{
+  "date": "2026-12-13",
+  "host": "172.17.2.24",
+  "scope": "One controller H100, existing three-Phison healthy RAID5, H100 MPS on; no vLLM or inference TTFT measurement",
+  "native": "Final LOOKUP-prefetch sources and 8274904c native SO, GDS-only private 32 GiB slab, 8 MiB AIO children, 8 native workers",
+  "fs_native": "Same MP sources; fs_native L2 O_DIRECT, skip_l1 store/prefetch; 32 GiB transient RAM, noop eviction, lazy 4096 alignment, 32 general/256 read workers, 1536 MiB read budget, no startup recovery",
+  "common": "MP CPU/GPU workers 4/8; same public benchmark client, same shape and checksums, 1ms prefetch polling, separate ZMQ connection per client; configured 8-SM Graid/106-SM application MPS partitions",
+  "request_bytes": 157286400,
+  "object_bytes": 39321600,
+  "objects_per_request": 4,
+  "requests_per_round": 64,
+  "rounds_per_case": 3,
+  "timed_requests": 768,
+  "timing": "Arithmetic mean LOOKUP/prefetch through RETRIEVE completion, including RPC, IO and scatter. Population, destination zeroing, checksums and RAM-drain waits excluded.",
+  "throughput": "Total logical bytes / sum of synchronized end-to-end wave durations",
+  "qd": "Approximately 2ms samples during those same waves; sample mean and maximum",
+  "correctness": "All 768 timed requests passed full-hit and checksum assertions. Every case/round read exactly 9.375 GiB; destination zeroing caused no reads. FS recorded zero retained RAM objects/bytes after stores and before/after every wave.",
+  "results": [
+    {
+      "mode": "native",
+      "concurrency": 1,
+      "requests": 192,
+      "lookup_ms": 5.962080197302082,
+      "retrieve_ms": 14.143993564478782,
+      "restore_ms": 20.577638411458334,
+      "logical_gib_s": 7.118619351306731,
+      "wave_seconds": 3.9509065750000003,
+      "qd_mean": 12.278062678062678,
+      "qd_peak": 112,
+      "qd_samples": 1755,
+      "read_bytes": 30198988800,
+      "write_bytes": 0,
+      "read_ios": 25344,
+      "read_ms": 59445,
+      "gpu": 35,
+      "sraid": 25309,
+      "gpu_percent": 0.1380997474747475,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "wave_seconds": 1.284479413,
+          "logical_gib_s": 7.29867672857751,
+          "qd_mean": 10.325131810193321,
+          "qd_peak": 79,
+          "qd_samples": 569,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 8448,
+          "read_ms": 17058,
+          "gpu": 0,
+          "sraid": 8448,
+          "gpu_percent": 0.0,
+          "lookup_ms": 6.0092457260907395,
+          "retrieve_ms": 13.608675631985534,
+          "restore_ms": 20.069990828125
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "wave_seconds": 1.412928296,
+          "logical_gib_s": 6.635156240087077,
+          "qd_mean": 15.632329635499207,
+          "qd_peak": 112,
+          "qd_samples": 631,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 8448,
+          "read_ms": 25517,
+          "gpu": 35,
+          "sraid": 8413,
+          "gpu_percent": 0.41429924242424243,
+          "lookup_ms": 6.10059333666868,
+          "retrieve_ms": 15.493698248974397,
+          "restore_ms": 22.077004625
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "wave_seconds": 1.253498866,
+          "logical_gib_s": 7.479065401882861,
+          "qd_mean": 10.466666666666667,
+          "qd_peak": 77,
+          "qd_samples": 555,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 8448,
+          "read_ms": 16870,
+          "gpu": 0,
+          "sraid": 8448,
+          "gpu_percent": 0.0,
+          "lookup_ms": 5.776401529146824,
+          "retrieve_ms": 13.329606812476413,
+          "restore_ms": 19.58591978125
+        }
+      ]
+    },
+    {
+      "mode": "native",
+      "concurrency": 4,
+      "requests": 192,
+      "lookup_ms": 14.480817236593188,
+      "retrieve_ms": 38.46877841958,
+      "restore_ms": 53.7092620625,
+      "logical_gib_s": 9.911969502793026,
+      "wave_seconds": 2.837478464,
+      "qd_mean": 21.675179569034317,
+      "qd_peak": 186,
+      "qd_samples": 1253,
+      "read_bytes": 30198988800,
+      "write_bytes": 0,
+      "read_ios": 25160,
+      "read_ms": 73453,
+      "gpu": 164,
+      "sraid": 24996,
+      "gpu_percent": 0.6518282988871225,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "wave_seconds": 0.890612002,
+          "logical_gib_s": 10.52646941535378,
+          "qd_mean": 19.80203045685279,
+          "qd_peak": 96,
+          "qd_samples": 394,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 8386,
+          "read_ms": 21171,
+          "gpu": 0,
+          "sraid": 8386,
+          "gpu_percent": 0.0,
+          "lookup_ms": 14.147396141197532,
+          "retrieve_ms": 36.96747859248717,
+          "restore_ms": 51.920535484375
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "wave_seconds": 1.027695111,
+          "logical_gib_s": 9.122355355838604,
+          "qd_mean": 22.99111111111111,
+          "qd_peak": 186,
+          "qd_samples": 450,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 8385,
+          "read_ms": 28172,
+          "gpu": 60,
+          "sraid": 8325,
+          "gpu_percent": 0.7155635062611807,
+          "lookup_ms": 15.992076318070758,
+          "retrieve_ms": 40.256606587718125,
+          "restore_ms": 57.088541296875
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "wave_seconds": 0.919171351,
+          "logical_gib_s": 10.199404049963693,
+          "qd_mean": 22.031784841075794,
+          "qd_peak": 169,
+          "qd_samples": 409,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 8389,
+          "read_ms": 24110,
+          "gpu": 104,
+          "sraid": 8285,
+          "gpu_percent": 1.2397186792227917,
+          "lookup_ms": 13.302979250511271,
+          "retrieve_ms": 38.18225007853471,
+          "restore_ms": 52.11870940625
+        }
+      ]
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 1,
+      "requests": 192,
+      "lookup_ms": 16.89814530376073,
+      "retrieve_ms": 8.26426749699749,
+      "restore_ms": 25.563286671875,
+      "logical_gib_s": 5.730263752084886,
+      "wave_seconds": 4.908151041,
+      "qd_mean": 8.73986332574032,
+      "qd_peak": 60,
+      "qd_samples": 2195,
+      "read_bytes": 30198988800,
+      "write_bytes": 0,
+      "read_ios": 28216,
+      "read_ms": 56397,
+      "gpu": 0,
+      "sraid": 28216,
+      "gpu_percent": 0.0,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "wave_seconds": 1.65696094,
+          "logical_gib_s": 5.6579487021583015,
+          "qd_mean": 8.676510067114094,
+          "qd_peak": 58,
+          "qd_samples": 745,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 9386,
+          "read_ms": 18930,
+          "gpu": 0,
+          "sraid": 9386,
+          "gpu_percent": 0.0,
+          "lookup_ms": 17.21963905947632,
+          "retrieve_ms": 8.217437474741018,
+          "restore_ms": 25.8900146875,
+          "ram_empty_checks": 192
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "wave_seconds": 1.695774325,
+          "logical_gib_s": 5.528447896508871,
+          "qd_mean": 8.439473684210526,
+          "qd_peak": 60,
+          "qd_samples": 760,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 9424,
+          "read_ms": 18800,
+          "gpu": 0,
+          "sraid": 9424,
+          "gpu_percent": 0.0,
+          "lookup_ms": 17.57106756667781,
+          "retrieve_ms": 8.454448770862655,
+          "restore_ms": 26.496473828125,
+          "ram_empty_checks": 192
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "wave_seconds": 1.555415776,
+          "logical_gib_s": 6.0273273195860915,
+          "qd_mean": 9.139130434782608,
+          "qd_peak": 60,
+          "qd_samples": 690,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 9406,
+          "read_ms": 18667,
+          "gpu": 0,
+          "sraid": 9406,
+          "gpu_percent": 0.0,
+          "lookup_ms": 15.903729285128065,
+          "retrieve_ms": 8.120916245388798,
+          "restore_ms": 24.3033715,
+          "ram_empty_checks": 192
+        }
+      ]
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 4,
+      "requests": 192,
+      "lookup_ms": 56.034840461506974,
+      "retrieve_ms": 16.9451274293048,
+      "restore_ms": 73.476419859375,
+      "logical_gib_s": 7.064462897657128,
+      "wave_seconds": 3.981194382,
+      "qd_mean": 54.01805869074492,
+      "qd_peak": 368,
+      "qd_samples": 1772,
+      "read_bytes": 30198988800,
+      "write_bytes": 0,
+      "read_ios": 28045,
+      "read_ms": 234033,
+      "gpu": 3675,
+      "sraid": 24370,
+      "gpu_percent": 13.103940096273845,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "wave_seconds": 1.426923841,
+          "logical_gib_s": 6.57007734444322,
+          "qd_mean": 64.70031545741325,
+          "qd_peak": 341,
+          "qd_samples": 634,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 9306,
+          "read_ms": 98211,
+          "gpu": 1779,
+          "sraid": 7527,
+          "gpu_percent": 19.116698903932946,
+          "lookup_ms": 62.16225161369948,
+          "retrieve_ms": 16.51030537323095,
+          "restore_ms": 79.164119921875,
+          "ram_empty_checks": 96
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "wave_seconds": 1.191050945,
+          "logical_gib_s": 7.871199833521815,
+          "qd_mean": 36.479166666666664,
+          "qd_peak": 307,
+          "qd_samples": 528,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 9379,
+          "read_ms": 49058,
+          "gpu": 566,
+          "sraid": 8813,
+          "gpu_percent": 6.034758503038703,
+          "lookup_ms": 45.86116242899152,
+          "retrieve_ms": 16.924056764764828,
+          "restore_ms": 63.3004803125,
+          "ram_empty_checks": 96
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "wave_seconds": 1.363219596,
+          "logical_gib_s": 6.877101845886318,
+          "qd_mean": 58.09672131147541,
+          "qd_peak": 368,
+          "qd_samples": 610,
+          "read_bytes": 10066329600,
+          "write_bytes": 0,
+          "read_ios": 9360,
+          "read_ms": 86764,
+          "gpu": 1330,
+          "sraid": 8030,
+          "gpu_percent": 14.209401709401709,
+          "lookup_ms": 60.08110734182992,
+          "retrieve_ms": 17.401020149918622,
+          "restore_ms": 77.96465934375,
+          "ram_empty_checks": 96
+        }
+      ]
+    }
+  ],
+  "comparisons": [
+    {
+      "concurrency": 1,
+      "native_latency_change_percent": -19.503158276990774,
+      "native_throughput_change_percent": 24.228476371907128
+    },
+    {
+      "concurrency": 4,
+      "native_latency_change_percent": -26.90272312492491,
+      "native_throughput_change_percent": 40.30747484115531
+    }
+  ],
+  "artifacts": {
+    "native_so_sha256": "8274904c4ce2346aed59ee75349e2f2bf8124e00f0c861f38e37015cef4f31df",
+    "source_sha256": {
+      "lmcache/v1/gpu_connector/gds_backends/graid.py": "e68a874caea2ff055d418b610b693825c8031ee81c7009efb687bd05cd3eb914",
+      "lmcache/v1/gpu_connector/gds_backends/_graid_prefetch.py": "75b8ba317ccd25ce926a963b25e71e37c63521a1862657389abe272c1dd16860",
+      "lmcache/v1/multiprocess/read_preparation.py": "dede19c7912e39424b8ff554f86695d7f959b480cd62bb21fc1a5d2dd34ff78b",
+      "lmcache/v1/multiprocess/engine_context.py": "1ca6eeaafd36c2d859b7b2df88767ecf3e69452d41fcfba461e77ddd2a0fc167",
+      "lmcache/v1/multiprocess/modules/lookup.py": "cd20338bb1b50ea853a511276662730c1dcea7ad026e54ba88062e106001bc4d",
+      "lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py": "e96495ba414d9577f9a011cf63432fdaf6a419b8e4c5610afc6829a517257456",
+      "lmcache/v1/multiprocess/object_group_transfer/dispatch.py": "a1938b8899205014647b5144e3055616dbb44b8a564d1110babb42d4bb602f10",
+      "lmcache/v1/multiprocess/object_group_transfer/staged.py": "2fbe55eb9ab3f81d9e0afad350bd3364a832929a1678b8a86a88f3a27938ea28",
+      "lmcache/v1/platform/devices/cuda/read_preparation.py": "ba15d5cb94af9d2a993cf5242746bd2dd3c28f77c53a8a11b2d8fb154dae9789",
+      "lmcache/v1/platform/devices/cuda/cache_context.py": "0228cca77fa8b4fa96ced0562306f12198cda5768cb80d63521b36cd182a152a"
+    },
+    "shared_source": "/root/graid-lookup-prefetch-green-20261212/source"
+  },
+  "schedule": [
+    {
+      "mode": "native",
+      "concurrency": 1,
+      "round": 1,
+      "sequence_base": 24101100
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 1,
+      "round": 1,
+      "sequence_base": 24101200
+    },
+    {
+      "mode": "native",
+      "concurrency": 4,
+      "round": 1,
+      "sequence_base": 24104100
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 4,
+      "round": 1,
+      "sequence_base": 24104200
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 4,
+      "round": 2,
+      "sequence_base": 24204200
+    },
+    {
+      "mode": "native",
+      "concurrency": 4,
+      "round": 2,
+      "sequence_base": 24204100
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 1,
+      "round": 2,
+      "sequence_base": 24201200
+    },
+    {
+      "mode": "native",
+      "concurrency": 1,
+      "round": 2,
+      "sequence_base": 24201100
+    },
+    {
+      "mode": "native",
+      "concurrency": 1,
+      "round": 3,
+      "sequence_base": 24301100
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 1,
+      "round": 3,
+      "sequence_base": 24301200
+    },
+    {
+      "mode": "native",
+      "concurrency": 4,
+      "round": 3,
+      "sequence_base": 24304100
+    },
+    {
+      "mode": "fs-native",
+      "concurrency": 4,
+      "round": 3,
+      "sequence_base": 24304200
+    }
+  ],
+  "resource_message_count": 64,
+  "resource_messages_by_case": {
+    "fs-native/C4/round1": 6,
+    "fs-native/C4/round2": 13,
+    "fs-native/C4/round3": 45
+  },
+  "kernel_events": [
+    {
+      "message": "2026-12-13T07:05:30.494477+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 1,
+          "wave": 0
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:05:36.116580+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 1,
+          "wave": 6
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:05:36.117925+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 1,
+          "wave": 6
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:05:38.912567+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 1,
+          "wave": 9
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:05:39.855481+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 1,
+          "wave": 10
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:05:44.506568+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 1,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:29.187498+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 7
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:30.099474+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 8
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:30.100057+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 8
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:30.100318+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 8
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:30.100618+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 8
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:33.755475+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:33.756053+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:33.767519+08:00 graid-spritz kernel: workqueue: drm_fb_helper_damage_work hogged CPU for >10000us 128 times, consider switching to WQ_UNBOUND",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:35.584514+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 14
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:36.508502+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:36.510490+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:36.513487+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:36.513846+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:06:36.514102+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 2,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:04.263494+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 0
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:04.264039+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 0
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:06.132501+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 2
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:07.053526+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 3
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:07.054122+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 3
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:07.968493+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 4
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:07.968975+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 4
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:07.969209+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 4
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:07.969480+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 4
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:08.883546+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 5
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:09.790518+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 6
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:09.791101+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 6
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:09.791372+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 6
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:09.794483+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 6
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:10.716502+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 7
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:10.717114+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 7
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:11.639512+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 8
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:14.400528+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 11
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:14.401144+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 11
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:14.401422+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 11
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:14.401753+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 11
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:14.401994+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 11
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:14.402229+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 11
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:14.402465+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 11
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.307485+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.307854+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.307951+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.308040+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.308131+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.308220+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.308313+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.308398+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:15.309455+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 12
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:16.221502+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 13
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:16.222040+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 13
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:16.222274+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 13
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:17.139514+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 14
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.069494+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.069958+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.070199+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.070419+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.070689+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.070904+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.071118+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    },
+    {
+      "message": "2026-12-13T07:12:18.071331+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "matches": [
+        {
+          "mode": "fs-native",
+          "concurrency": 4,
+          "round": 3,
+          "wave": 15
+        }
+      ]
+    }
+  ],
+  "other_kernel_events": [
+    "2026-12-13T07:06:33.767519+08:00 graid-spritz kernel: workqueue: drm_fb_helper_damage_work hogged CPU for >10000us 128 times, consider switching to WQ_UNBOUND"
+  ],
+  "final_state": "Protected A2/scada, /mnt/kvcache, Graid core/server hashes, loaded modules, DG/PD state, MPS servers/partitions/clients and all Graid module parameters match the fresh baseline. All queues drained. No shared restarts or installed-software changes.",
+  "limits": [
+    "Healthy controller H100 only; not TP2/inference TTFT or STORE throughput",
+    "Three rounds, all retained; inspect C4 round ranges before claiming a stable advantage",
+    "Current native LOOKUP resource pressure can leave objects on ordinary direct RETRIEVE; preparation admission counts not separately instrumented",
+    "Release native SO with existing DEBUG/SM90 Graid core, not a production Release-core maximum",
+    "Cross-node P2P remains deferred"
+  ],
+  "evidence_root": "/tmp/compare-prefetch-fs-20261212/evidence",
+  "timezone": "Asia/Taipei",
+  "run_id": "compare-prefetch-fs-20261212",
+  "run_id_note": "The fixture identifier uses the UTC run date; the local measurement date was 2026-12-13.",
+  "experiment_start_local": "2026-12-13T07:02:36+08:00",
+  "experiment_end_local": "2026-12-13T07:14:39.309426+08:00",
+  "runtime": {
+    "graid_exe": {
+      "rc": 0,
+      "stdout": "a5323a5f45a50b944ce96b3970f33340f5f469b0ac8f771203d2460c18bac831  /proc/3402009/exe\n25c9aa929d4c8386e9d16bdc1cc6d6200f9af9cb7c6d956f194bad5fc3056348  /proc/3402048/exe\n",
+      "stderr": ""
+    },
+    "module_srcversion": {
+      "graid": "1F213B47FA82E14A6BB07D8",
+      "graid_nvidia": "F7BAE19E7DF84557B25B8E7"
+    },
+    "mps_partitions": {
+      "rc": 0,
+      "stdout": "SERVER,DEVICE,NAME,CHUNKS,SM COUNT,INCLUDE REMAINDER,SHAREABLE,MAX CHUNKS,CONTRACT TIMEOUT,STATUS,VISIBLE UUID\nvllm,GPU-f200c056-f132-b892-7875-fa7320a35390,graid,1,8,false,false,-,-,created,009800000001szWVIyZES2MJoAMUmjwW\nvllm,GPU-f200c056-f132-b892-7875-fa7320a35390,vllm,12,106,true,false,-,-,created,00989000007jWDWLxKWFpFZBR94c34l6\nvllm,GPU-7272b08f-a45f-5799-2410-9cc325006fdb,graid,1,8,false,false,-,-,created,009800000001szWVIyZES2MJoAMUmjwW\nvllm,GPU-7272b08f-a45f-5799-2410-9cc325006fdb,vllm,12,106,true,false,-,-,created,00989000007jWDWLxKWFpFZBR94c34l6\n",
+      "stderr": ""
+    }
+  },
+  "commands": {
+    "native": {
+      "server": [
+        "/root/lmcache-mp-parity.wuGfUU/venv/bin/python",
+        "/root/compare-prefetch-fs-20261212/native/server.py",
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "15625",
+        "--http-host",
+        "127.0.0.1",
+        "--http-port",
+        "18190",
+        "--chunk-size",
+        "3200",
+        "--max-gpu-workers",
+        "8",
+        "--max-workers",
+        "4",
+        "--supported-transfer-mode",
+        "lmcache_driven",
+        "--isolated-ipc",
+        "--l1-size-gb",
+        "32",
+        "--eviction-policy",
+        "LRU",
+        "--gds-l1-path",
+        "/mnt/graid/.compare-prefetch-fs-20261212/native/c1r1",
+        "--gds-l1-backend",
+        "graid"
+      ],
+      "client": [
+        "/root/lmcache-mp-parity.wuGfUU/venv/bin/python",
+        "/root/compare-prefetch-fs-20261212/native/retrieve-only-retain.py"
+      ]
+    },
+    "fs-native": {
+      "server": [
+        "/root/lmcache-mp-parity.wuGfUU/venv/bin/python",
+        "/root/compare-prefetch-fs-20261212/fs-native/server.py",
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "15625",
+        "--http-host",
+        "127.0.0.1",
+        "--http-port",
+        "18190",
+        "--chunk-size",
+        "3200",
+        "--max-gpu-workers",
+        "8",
+        "--max-workers",
+        "4",
+        "--supported-transfer-mode",
+        "lmcache_driven",
+        "--isolated-ipc",
+        "--l1-size-gb",
+        "32",
+        "--eviction-policy",
+        "noop",
+        "--l1-align-bytes",
+        "4096",
+        "--l1-use-lazy",
+        "--l2-store-policy",
+        "skip_l1",
+        "--l2-prefetch-policy",
+        "skip_l1",
+        "--l2-adapter",
+        "{\"type\": \"fs_native\", \"base_path\": \"/mnt/graid/.compare-prefetch-fs-20261212/fs-native/c1r1/cache\", \"num_workers\": 32, \"num_read_workers\": 256, \"read_max_bytes_in_flight\": 1610612736, \"use_odirect\": true, \"recover_on_startup\": false}"
+      ],
+      "client": [
+        "/root/lmcache-mp-parity.wuGfUU/venv/bin/python",
+        "/root/compare-prefetch-fs-20261212/fs-native/retrieve-only-retain.py"
+      ]
+    }
+  },
+  "client_configuration": {
+    "num_tokens": 12800,
+    "chunk_size": 3200,
+    "shape_spec": "(2,5,3200,4,128):uint8:12",
+    "num_blocks": 5,
+    "block_size": 3200,
+    "tp_size": 1,
+    "transfer_mode": "lmcache_driven",
+    "isolated_ipc": true,
+    "prefetch_poll_interval_seconds": 0.001,
+    "reserved_null_block": true
+  }
+}

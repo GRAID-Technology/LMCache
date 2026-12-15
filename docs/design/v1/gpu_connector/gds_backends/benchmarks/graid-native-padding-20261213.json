@@ -1,0 +1,324 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "host": "172.17.2.24",
+  "scope": "Native byte-range full-stripe padding and Qwen TP=2 EvalScope correctness/performance qualification",
+  "build": {
+    "graid_head": "914d8d0e14e3cbbe2de2a69d659ce957fb4efea3",
+    "native_so_sha256": "41d102538f5e544a6ff736ded9da69e0071fdde3aabf7f8fb53f5d7bf354f500",
+    "hardware_sha256": "cde9a9184dfc8b88164ff179fcdb30881534dae5f7a407c95f7b2131c6c56e86",
+    "common_gds_interface_modified": false,
+    "implementation": "native C++/CUDA only; thin Python unchanged",
+    "changed_source_sha256": {
+      "graid_l1.h": "f694f0ff25b9b7f7e0334bb133b91d951099c3c8f0d47cab96a000f16fe9f9b8",
+      "graid_l1_prefetch.h": "adbd7cfe4d34b30794c9d2de6c4b09985ecdfe870b139f32e3ba9930e00fb769",
+      "l1_submit.inc": "3d46d0ee559494ed7e11a92cb2ee48322ddbd4cc992ed6070ebc771e95ef8763",
+      "l1_aio.inc": "54e122b10cec1121f1298ed23376bd4bad0761076330dba82b6d60bc1eb653df",
+      "l1_prefetch_core.inc": "e1f6c612309b4fd2c30acd2a9a50ad49a53c9e8c259882e5699241a8b32787c0",
+      "l1_prefetch_memory.inc": "46bdf8862c3c60f839bcc591e708c1163becefaaa6fff62059c3aa8d35901052",
+      "l1_backend.inc": "93e4ee31efafd484ca406a26624af1c30625e095c5f4fe15882d9de8af3af9aa",
+      "parity.cu": "f6fff16d68be03e351ce64a90c4da9826feaed2ccce3f66722ef0058c28396ff",
+      "async/README.md": "f665dc22e03fdc0bab515ae2b3a2af02875797ed3c2f86712bdfba1695d23367",
+      "async/tests/test_l1_directread.cc": "3c4503333de950fd68e3b89ac1d4b88d23db30163c6fca2a2c3840e988ccb809",
+      "async/tests/test_l1_hardware.cc": "8db9e9d8b7984818b026c96ee75b5479ab129f4ac5f24e88d547157d5d811a03",
+      "tests/test_parity_kernel.cc": "093787775ee2fd642fef0a692258e24b8a54389349d0ac35a8cb4fefcedca73a"
+    },
+    "hardware": "RAID5 PD0-4 only; two H100s; MPS; RAID6 hardware/cross-node P2P deferred",
+    "lmcache_transfer_sha256": "d21d0ce0202b59b3cf44a9562de30e3b1bb59559331864f191d22d1f5ad31c8a",
+    "lmcache_head": "b832a063fc8be927c691d5e619a09ea60239a726",
+    "uncommitted_source": true
+  },
+  "configuration": {
+    "image": "vllm/vllm-openai@sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3",
+    "vllm_version": "0.31.0",
+    "torch_version": "2.13.0+cu130",
+    "cuda_version": "13.0",
+    "served_model": "spritz/qwen3.8-flash-next",
+    "tp": 2,
+    "mps": true,
+    "mtp_tokens": 3,
+    "max_model_len": 65536,
+    "max_num_batched_tokens": 8192,
+    "gpu_memory_utilization": 0.87,
+    "kv_blocks": 48,
+    "graph_capture_max": 16,
+    "native_workers": 8,
+    "mp_gpu_workers": 8,
+    "mp_cpu_workers": 4,
+    "gds_slab_bytes": 2199023255552,
+    "ram_tier": false,
+    "l2": false,
+    "raid": "RAID5 4+1",
+    "pd_ids": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "members": "three Phison PASCARI and two Solidigm",
+    "strip_bytes": 4096,
+    "data_stripe_bytes": 16384,
+    "journal": "Degrade Only",
+    "filesystem": "XFS",
+    "filesystem_uuid": "1e5e558f-da84-4952-9dd0-444c8a2eee90",
+    "evalscope_version": "1.15.1",
+    "concurrency": 4,
+    "requests_per_phase": 64,
+    "max_output_tokens": 128,
+    "warmup_requests": 4,
+    "temperature": 0,
+    "thinking": false,
+    "fixture_sha256": "78f7bf03bc80ca5cc7710b02b5d26ae51c32c1a3ee272bf2896aba844f133ee2"
+  },
+  "implementation": {
+    "common_gds_interface_changed": false,
+    "thin_python_adapter_changed_by_padding": false,
+    "logical_offsets_and_lengths_preserved": true,
+    "physical_writes": "Full data stripes; preserve initialized boundary neighbors, zero unwritten padding, compute producer P/PQ after GPU merge",
+    "aligned_reads": "Direct SSD DMA into registered caller workspace",
+    "unaligned_reads": "Leased page-aligned native GPU scratch, then exact-slice GPU copy; peer scratch remains controller-owned",
+    "lookup_pressure": "Before publication, optional growth returns EAGAIN on allocation/contiguous pin pressure; existing RETRIEVE workspace and leases retained",
+    "companion_fix": "MP retrieve telemetry counted after retained groups and skip; per-rank success counts now observable"
+  },
+  "hardware_tests": [
+    {
+      "mode": "byte",
+      "route": "normal",
+      "passed": true,
+      "ranks": 2,
+      "concurrent_operations": 8,
+      "write_enqueue_ms": 3.10951,
+      "parity_stripes_verified": 258
+    },
+    {
+      "mode": "qsa",
+      "route": "normal",
+      "passed": true,
+      "ranks": 2,
+      "concurrent_operations": 8,
+      "write_enqueue_ms": 2.74806,
+      "parity_stripes_verified": 258
+    },
+    {
+      "mode": "full",
+      "route": "normal",
+      "passed": true,
+      "ranks": 2,
+      "concurrent_operations": 8,
+      "write_enqueue_ms": 1.75763,
+      "parity_stripes_verified": 256
+    },
+    {
+      "mode": "partial",
+      "route": "normal",
+      "passed": true,
+      "ranks": 2,
+      "concurrent_operations": 8,
+      "write_enqueue_ms": 3.34005,
+      "parity_stripes_verified": 258
+    },
+    {
+      "mode": "async",
+      "route": "normal",
+      "passed": true,
+      "ranks": 2,
+      "concurrent_operations": 8,
+      "write_enqueue_ms": 2.32525,
+      "parity_stripes_verified": 256
+    },
+    {
+      "mode": "fragment",
+      "route": "normal",
+      "passed": true,
+      "ranks": 2,
+      "concurrent_operations": 8,
+      "write_enqueue_ms": 2.54634,
+      "parity_stripes_verified": 258
+    },
+    {
+      "mode": "group",
+      "route": "normal",
+      "passed": true,
+      "ranks": 2,
+      "concurrent_operations": 8,
+      "write_enqueue_ms": 1.17036,
+      "parity_stripes_verified": 256
+    }
+  ],
+  "parity_stripes_verified_total": 1800,
+  "local_validation": {
+    "native_ctest_passed": 15,
+    "focused_python_passed": 83,
+    "asan_ubsan": "Passed; leak detection disabled for intentional quarantine owners",
+    "docs": "Sphinx built; 15 existing duplicate-label warnings in unchanged RST files and 5 external inventory DNS warnings"
+  },
+  "evalscope": {
+    "cold": {
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 0
+      },
+      "restored_by_rank": {
+        "native_gds": 0
+      },
+      "restore_mean_ms": null,
+      "vd_read_bytes": 24698470400,
+      "vd_write_bytes": 37151989760,
+      "vd_mean_qd": 0.871315129178324,
+      "vd_sampled_peak_qd": 175,
+      "vd_window_s": 167.00387165,
+      "post_evalscope_drain_s": 2.400450998,
+      "requests": 64,
+      "failures": 0,
+      "mean_ttft_ms": 8300.37,
+      "output_tokens_per_second": 50.8168,
+      "mean_e2e_s": 9.8984,
+      "preemptions": 126,
+      "vd_read_mib_s_over_phase": 141.04042404695952,
+      "vd_write_mib_s_over_phase": 212.15614995893418
+    },
+    "replay": {
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 819200
+      },
+      "restored_by_rank": {
+        "cuda:0": {
+          "requests": 64,
+          "restored_tokens": 819200
+        },
+        "cuda:1": {
+          "requests": 64,
+          "restored_tokens": 819200
+        }
+      },
+      "restore_mean_ms": 1640.6328392028809,
+      "vd_read_bytes": 19170217984,
+      "vd_write_bytes": 28672,
+      "vd_mean_qd": 1.887852477916462,
+      "vd_sampled_peak_qd": 323,
+      "vd_window_s": 72.98928365,
+      "post_evalscope_drain_s": 2.1286637,
+      "requests": 64,
+      "failures": 0,
+      "mean_ttft_ms": 3394.72,
+      "output_tokens_per_second": 121.7836,
+      "mean_e2e_s": 4.1056,
+      "preemptions": 0,
+      "vd_read_mib_s_over_phase": 250.47710591210875,
+      "vd_write_mib_s_over_phase": 0.00037462691278242183
+    }
+  },
+  "definitions": {
+    "ttft": "Official EvalScope first streamed token timing, arithmetic mean across 64 successful API requests",
+    "restore_mean_ms": "LMCache LOOKUP start through the last TP-rank RETRIEVE log completion, including queue/admission scheduling; not disk service latency",
+    "output_tokens_per_second": "Aggregate 8192 output tokens divided by the EvalScope test duration",
+    "vd_mean_qd": "VD weighted I/O milliseconds divided by phase wall milliseconds, including post-EvalScope drain",
+    "vd_sampled_peak_qd": "Maximum VD inflight sampled every 20 ms; not native AIO admission count",
+    "vd_phase_throughput": "VD byte delta divided by phase wall time, including model work/queueing and drain; not storage saturation bandwidth"
+  },
+  "limits": [
+    "Single paired C4 inference run; no matched pre-padding or fs_native inference baseline",
+    "Memory-limited serving profile reduced from prior 256K/106-block profile to 64K/48 blocks; do not compare directly with earlier inference tables",
+    "Cold preemptions cause restore reads during cold generation; cold VD reads are not a pure STORE workload",
+    "Hardware checks verify byte readback and producer sidecar P using a CPU oracle, not raw member-media parity or crash recovery",
+    "Healthy RAID5 with Degrade Only journaling; RAID6 hardware, degraded hardware and Always On crash/power-loss recovery were not tested",
+    "Driver/core packages were not installed; runtime uses matching staged test binaries/overrides",
+    "Initial pilot with three failed requests due to LOOKUP pin pressure is excluded; only complete release run is reported"
+  ],
+  "final_state": {
+    "dg": {
+      "DgId": 0,
+      "ProductType": "SIO",
+      "Mode": "RAID5",
+      "Capacity": 7678910791680,
+      "Available": 0,
+      "Used": 7678910791680,
+      "StripSize": 4096,
+      "ChunkSize": 0,
+      "State": "OPTIMAL",
+      "Progress": "",
+      "Status": "",
+      "PdIds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "NumOfVds": 1,
+      "Attrs": {
+        "auto_failover": "DISABLE",
+        "cc_speed": "high",
+        "copyback_speed": "high",
+        "init_speed": "high",
+        "rebuild_speed": "high",
+        "resync_speed": "high",
+        "spdk_bdev": "disable",
+        "transform_speed": "high"
+      },
+      "Nqn": "nqn.2020-05.com.graidtech:GRAID-SR821499A1CBE854EF",
+      "Model": "GRAID-SR",
+      "Serial": "821499A1CBE854EF",
+      "Firmware": "2.1.0",
+      "PreferCtlr": 0,
+      "RunningCtlr": 0,
+      "FreeRanges": null,
+      "VWC": "Disabled",
+      "PdVWC": "Disabled",
+      "Journal": "Degrade Only",
+      "AssumedClean": false,
+      "PdStates": null,
+      "NeedExpand": false,
+      "Expanding": false
+    },
+    "graid_mount": "/dev/gdg0n1 1e5e558f-da84-4952-9dd0-444c8a2eee90 xfs",
+    "kvcache_uuid": "e49cf127-4621-41d7-84f5-5a17e0202bb9",
+    "containers": [
+      {
+        "name": "/scada_wholegraph",
+        "id": "75f9b98ec74f024ace6da5a5535bb4d48a1bd72375eb7220e27cbc177448f185",
+        "running": false,
+        "started_at": "2026-06-17T15:22:30.581060543Z"
+      },
+      {
+        "name": "/scada_wholegraph_convert",
+        "id": "6d847f942681f63161540238b645101984105bd762b19c1bd2f9c46fc421f6b5",
+        "running": false,
+        "started_at": "2026-06-17T09:55:59.861173861Z"
+      },
+      {
+        "name": "/vllm-server-bge-m3",
+        "id": "4ca1a12c5b432beb59e15b8fb5977302146f25a6e5a60c26140c99ac37be4ffe",
+        "running": true,
+        "started_at": "2026-12-13T11:19:59.443271837Z"
+      },
+      {
+        "name": "/vllm-qwen38-azure-graid",
+        "id": "c67a7bd464fbe3cad694be568185e582df20fdd59e0a9b4e0f95acae0dc8a16a",
+        "running": true,
+        "started_at": "2026-12-13T14:22:03.676538783Z"
+      },
+      {
+        "name": "/lmcache-qwen38-azure-graid",
+        "id": "602f763e7eab7b9f6cff90d39f35c07b37d95d959c2587856cc3fad0f19b11fc",
+        "running": true,
+        "started_at": "2026-12-13T14:21:56.90250034Z"
+      }
+    ],
+    "services": {
+      "graid.service": "active",
+      "graidcore@0.service": "active",
+      "graidcore@1.service": "active"
+    },
+    "vd_inflight": "0        0"
+  },
+  "evidence": {
+    "node": "/root/graid-stripe-padding-20261213",
+    "local": "/tmp/graid-stripe-padding-20261213",
+    "benchmark": "evalscope-release",
+    "launcher": "/root/vllm/run_qwen3.8-flash-next_azure_graid.sh"
+  },
+  "cross_node_p2p": "Deferred"
+}

@@ -1,0 +1,368 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "host": "172.17.2.24",
+  "scope": "Matched Qwen TP=2 EvalScope C4 cold/replay: native full-stripe padding versus disk-only fs_native",
+  "settings": {
+    "model": "/model",
+    "served_model_name": "spritz/qwen3.8-flash-next",
+    "quantization": "fp8",
+    "max_model_len": 65536,
+    "tp": 2,
+    "batch_tokens": 8192,
+    "max_num_seqs": 32,
+    "gpu_memory_utilization": 0.87,
+    "kv_blocks": 48,
+    "kv_cache_dtype": "fp8",
+    "mtp_tokens": 3,
+    "max_cudagraph_capture_size": 16
+  },
+  "mps": true,
+  "image": "vllm/vllm-openai@sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3",
+  "native_so_sha256": "41d102538f5e544a6ff736ded9da69e0071fdde3aabf7f8fb53f5d7bf354f500",
+  "prompt_file_sha256": "eb97f28194d366ef59d5e1464d612c5a15f7b9623ff45caef6b9a90af744fa5b",
+  "raid": "Existing RAID5 4+1, three Phison plus two Solidigm, 4 KiB strips, Degrade Only journal, XFS /mnt/graid",
+  "fs_native": {
+    "ram_staging_gib": 32,
+    "num_workers": 32,
+    "num_read_workers": 256,
+    "read_max_bytes_in_flight": 1610612736,
+    "use_odirect": true,
+    "store_policy": "skip_l1",
+    "prefetch_policy": "skip_l1",
+    "lazy_allocation": true,
+    "eviction_policy": "noop",
+    "recover_on_startup": false
+  },
+  "native_gds": {
+    "gds_slab_bytes": 2199023255552,
+    "native_workers": 8,
+    "mp_gpu_workers": 8,
+    "mp_cpu_workers": 4,
+    "ram_tier": false,
+    "l2": false
+  },
+  "method": "Same 64 exact JSON requests, cache salts, sampling and 128 output tokens, C4, 4 warmups/backend; clear vLLM local prefix cache before each phase; validate both ranks; include all successful requests",
+  "results": {
+    "native-gds": {
+      "cold": {
+        "evalscope": {
+          "Test Duration (s)": 161.2065,
+          "Concurrency": 4,
+          "Request Rate (req/s)": -1.0,
+          "Total Requests": 64,
+          "Success Requests": 64,
+          "Failed Requests": 0,
+          "Stream Requests": 64,
+          "Non-Stream Requests": 0,
+          "Req Throughput (req/s)": 0.397,
+          "Avg Latency (s)": 9.8984,
+          "Avg Input Tokens": 16568.2031,
+          "Output Throughput (tok/s)": 50.8168,
+          "Total Throughput (tok/s)": 6628.4981,
+          "Avg TTFT (ms)": 8300.37,
+          "Avg TPOT (ms)": 12.58,
+          "Avg ITL (ms)": 36.84,
+          "Avg Output Tokens": 128.0,
+          "Input Throughput (tok/s)": 0.0,
+          "Avg Decoded Tok/Iter": 2.9407,
+          "Spec. Accept Rate": 0.6599
+        },
+        "prefix_hits": {
+          "prefix_cache_hits_total": 0,
+          "external_prefix_cache_hits_total": 0
+        },
+        "restored_by_rank": {
+          "native_gds": 0
+        },
+        "restore_mean_ms": null,
+        "vd_read_bytes": 24698470400,
+        "vd_write_bytes": 37151989760,
+        "vd_mean_qd": 0.871315129178324,
+        "vd_sampled_peak_qd": 175,
+        "vd_window_s": 167.00387165,
+        "post_evalscope_drain_s": 2.400450998,
+        "ttft_p95_ms": 9465.3892,
+        "route_submissions": {
+          "gpu": 842,
+          "sraid": 60157
+        },
+        "preemptions": 126,
+        "vd_read_mib_s_over_phase": 141.04042404695952,
+        "vd_write_mib_s_over_phase": 212.15614995893418,
+        "mp_warning_error_lines": 0
+      },
+      "replay": {
+        "evalscope": {
+          "Test Duration (s)": 67.2668,
+          "Concurrency": 4,
+          "Request Rate (req/s)": -1.0,
+          "Total Requests": 64,
+          "Success Requests": 64,
+          "Failed Requests": 0,
+          "Stream Requests": 64,
+          "Non-Stream Requests": 0,
+          "Req Throughput (req/s)": 0.9514,
+          "Avg Latency (s)": 4.1056,
+          "Avg Input Tokens": 16568.2031,
+          "Output Throughput (tok/s)": 121.7836,
+          "Total Throughput (tok/s)": 15885.3458,
+          "Avg TTFT (ms)": 3394.72,
+          "Avg TPOT (ms)": 5.6,
+          "Avg ITL (ms)": 16.7,
+          "Avg Output Tokens": 128.0,
+          "Input Throughput (tok/s)": 0.0,
+          "Avg Decoded Tok/Iter": 2.9992,
+          "Spec. Accept Rate": 0.6666
+        },
+        "prefix_hits": {
+          "prefix_cache_hits_total": 0,
+          "external_prefix_cache_hits_total": 819200
+        },
+        "restored_by_rank": {
+          "cuda:0": {
+            "requests": 64,
+            "restored_tokens": 819200
+          },
+          "cuda:1": {
+            "requests": 64,
+            "restored_tokens": 819200
+          }
+        },
+        "restore_mean_ms": 1640.6328392028809,
+        "vd_read_bytes": 19170217984,
+        "vd_write_bytes": 28672,
+        "vd_mean_qd": 1.887852477916462,
+        "vd_sampled_peak_qd": 323,
+        "vd_window_s": 72.98928365,
+        "post_evalscope_drain_s": 2.1286637,
+        "ttft_p95_ms": 3645.8034,
+        "route_submissions": {
+          "gpu": 1848,
+          "sraid": 14514
+        },
+        "preemptions": 0,
+        "vd_read_mib_s_over_phase": 250.47710591210875,
+        "vd_write_mib_s_over_phase": 0.00037462691278242183,
+        "mp_warning_error_lines": 0
+      }
+    },
+    "fs-native": {
+      "cold": {
+        "evalscope": {
+          "Test Duration (s)": 137.6714,
+          "Concurrency": 4,
+          "Request Rate (req/s)": -1.0,
+          "Total Requests": 64,
+          "Success Requests": 64,
+          "Failed Requests": 0,
+          "Stream Requests": 64,
+          "Non-Stream Requests": 0,
+          "Req Throughput (req/s)": 0.4649,
+          "Avg Latency (s)": 8.4369,
+          "Avg Input Tokens": 16568.2031,
+          "Output Throughput (tok/s)": 59.504,
+          "Total Throughput (tok/s)": 7761.6465,
+          "Avg TTFT (ms)": 7198.83,
+          "Avg TPOT (ms)": 9.75,
+          "Avg ITL (ms)": 28.72,
+          "Avg Output Tokens": 128.0,
+          "Input Throughput (tok/s)": 0.0,
+          "Avg Decoded Tok/Iter": 2.9599,
+          "Spec. Accept Rate": 0.6622
+        },
+        "prefix_hits": {
+          "prefix_cache_hits_total": 0,
+          "external_prefix_cache_hits_total": 0
+        },
+        "restored_by_rank": {
+          "native_gds": 0
+        },
+        "restore_mean_ms": null,
+        "vd_read_bytes": 0,
+        "vd_write_bytes": 29650538496,
+        "vd_mean_qd": 0.21384844689493046,
+        "vd_sampled_peak_qd": 86,
+        "vd_window_s": 143.316448845,
+        "post_evalscope_drain_s": 2.139015424,
+        "ttft_p95_ms": 8035.6994,
+        "route_submissions": {
+          "gpu": 37,
+          "sraid": 29512
+        },
+        "preemptions": 63,
+        "vd_read_mib_s_over_phase": 0.0,
+        "vd_write_mib_s_over_phase": 197.30433777236675,
+        "mp_warning_error_lines": 3,
+        "ram_objects_after_drain": 0,
+        "ram_bytes_after_drain": 0
+      },
+      "replay": {
+        "evalscope": {
+          "Test Duration (s)": 66.0123,
+          "Concurrency": 4,
+          "Request Rate (req/s)": -1.0,
+          "Total Requests": 64,
+          "Success Requests": 64,
+          "Failed Requests": 0,
+          "Stream Requests": 64,
+          "Non-Stream Requests": 0,
+          "Req Throughput (req/s)": 0.9695,
+          "Avg Latency (s)": 4.0291,
+          "Avg Input Tokens": 16568.2031,
+          "Output Throughput (tok/s)": 124.098,
+          "Total Throughput (tok/s)": 16187.2291,
+          "Avg TTFT (ms)": 3339.98,
+          "Avg TPOT (ms)": 5.43,
+          "Avg ITL (ms)": 15.99,
+          "Avg Output Tokens": 128.0,
+          "Input Throughput (tok/s)": 0.0,
+          "Avg Decoded Tok/Iter": 2.964,
+          "Spec. Accept Rate": 0.6626
+        },
+        "prefix_hits": {
+          "prefix_cache_hits_total": 0,
+          "external_prefix_cache_hits_total": 819200
+        },
+        "restored_by_rank": {
+          "cuda:0": {
+            "requests": 64,
+            "restored_tokens": 819200
+          },
+          "cuda:1": {
+            "requests": 64,
+            "restored_tokens": 819200
+          }
+        },
+        "restore_mean_ms": 1852.631248474121,
+        "vd_read_bytes": 19169542144,
+        "vd_write_bytes": 741376,
+        "vd_mean_qd": 0.4160356569087287,
+        "vd_sampled_peak_qd": 352,
+        "vd_window_s": 71.529926596,
+        "post_evalscope_drain_s": 2.122447141,
+        "ttft_p95_ms": 3527.9694,
+        "route_submissions": {
+          "gpu": 501,
+          "sraid": 17603
+        },
+        "preemptions": 0,
+        "vd_read_mib_s_over_phase": 255.57834140182544,
+        "vd_write_mib_s_over_phase": 0.009884411793028985,
+        "mp_warning_error_lines": 0,
+        "ram_objects_after_drain": 0,
+        "ram_bytes_after_drain": 0
+      }
+    }
+  },
+  "fs_warning_classification": "The three cold-phase MP warnings are existing StorageManager API deprecation notices; no cold allocation or terminal IO errors, and zero replay warning/error lines",
+  "measurement_definitions": {
+    "ttft": "Official EvalScope first streamed token timing; arithmetic mean and reported p95",
+    "output_throughput": "EvalScope total output tokens divided by test wall time",
+    "restore_mean_ms": "LOOKUP start through last TP-rank RETRIEVE completion, includes admission/scheduler queueing",
+    "vd_mean_qd": "VD weighted IO ms divided by phase wall ms, includes post-EvalScope drain",
+    "vd_peak_qd": "VD inflight sampled every 20 ms",
+    "vd_throughput": "VD phase bytes divided by phase wall time; includes model work and queueing, not SSD saturation bandwidth"
+  },
+  "limits": [
+    "One sequential run per backend/phase; native baseline is the completed final release run earlier the same day, not alternating statistical trials",
+    "Memory-limited 64K/48-block serving profile; preemptions can generate reads during cold phases",
+    "fs_native uses transient host RAM for transfers, but skip_l1 policies and zero retained RAM objects/bytes before/after phases ensure disk-only replay",
+    "No attribution of any gap to individual components without profiling; compare whole serving stacks",
+    "Not comparable with previous three-drive/256K inference tables; RAID6 hardware and cross-node P2P deferred"
+  ],
+  "evidence": {
+    "native": "/tmp/graid-stripe-padding-20261213/evalscope-release",
+    "fs_native": "/tmp/graid-padding-fs-eval-20261213",
+    "node": "/root/graid-padding-fs-eval-20261213"
+  },
+  "final_state": {
+    "qwen_lmcache_stopped": true,
+    "launcher_restored_exactly": true,
+    "launcher_sha256": "327f3367bbc467f2357ee79d18431b26f2b99879847109820a3f771845c6e02f",
+    "configured_kv_blocks": 48,
+    "native_restore_verified": false,
+    "dg": {
+      "DgId": 0,
+      "ProductType": "SIO",
+      "Mode": "RAID5",
+      "Capacity": 7678910791680,
+      "Available": 0,
+      "Used": 7678910791680,
+      "StripSize": 4096,
+      "ChunkSize": 0,
+      "State": "OPTIMAL",
+      "Progress": "",
+      "Status": "",
+      "PdIds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "NumOfVds": 1,
+      "Attrs": {
+        "auto_failover": "DISABLE",
+        "cc_speed": "high",
+        "copyback_speed": "high",
+        "init_speed": "high",
+        "rebuild_speed": "high",
+        "resync_speed": "high",
+        "spdk_bdev": "disable",
+        "transform_speed": "high"
+      },
+      "Nqn": "nqn.2020-05.com.graidtech:GRAID-SR821499A1CBE854EF",
+      "Model": "GRAID-SR",
+      "Serial": "821499A1CBE854EF",
+      "Firmware": "2.1.0",
+      "PreferCtlr": 0,
+      "RunningCtlr": 0,
+      "FreeRanges": null,
+      "VWC": "Disabled",
+      "PdVWC": "Disabled",
+      "Journal": "Degrade Only",
+      "AssumedClean": false,
+      "PdStates": null,
+      "NeedExpand": false,
+      "Expanding": false
+    },
+    "protected": [
+      {
+        "name": "/vllm-server-bge-m3",
+        "id": "4ca1a12c5b432beb59e15b8fb5977302146f25a6e5a60c26140c99ac37be4ffe",
+        "state": true,
+        "started_at": "2026-12-13T11:19:59.443271837Z"
+      },
+      {
+        "name": "/scada_wholegraph",
+        "id": "75f9b98ec74f024ace6da5a5535bb4d48a1bd72375eb7220e27cbc177448f185",
+        "state": false,
+        "started_at": "2026-06-17T15:22:30.581060543Z"
+      },
+      {
+        "name": "/scada_wholegraph_convert",
+        "id": "6d847f942681f63161540238b645101984105bd762b19c1bd2f9c46fc421f6b5",
+        "state": false,
+        "started_at": "2026-06-17T09:55:59.861173861Z"
+      }
+    ],
+    "mps_clients": "PID,SERVER,DEVICE,MAWS NS,CMD\n210230,vllm,GPU-f200c056-f132-b892-7875-fa7320a35390,vllm/default (0),/root/graid-qwen-evalscope-20261213/graid_core-release\n",
+    "services": {
+      "graid.service": "active",
+      "graidcore@0.service": "active",
+      "graidcore@1.service": "active"
+    },
+    "vd_inflight": "0        0",
+    "fs_benchmark_containers_removed": true,
+    "blocker": "Native prefetch pool EIO reproduced after coordinated recovery; 40-block experiment cannot serve configured 64K context"
+  },
+  "post_benchmark_restart": {
+    "first_attempt": "Native API started, but the untimed cached probe deferred after graid_l1_prefetch_pool_open returned EIO",
+    "cause": "Exact failing CUDA call not traced. The controller had only 204 MiB free; the same failure reproduced after clean MPS recovery. A smaller KV allocation was tested for headroom; no native source change or speculative mapping release performed",
+    "recovery": "Coordinated Qwen/MP stop, normal XFS unmount, Graid server and both cores stopped together, normal module unload, verified zero H100 MPS clients, recreate H100-only namespace, reload same matching modules/core and remount same XFS UUID; this did not resolve EIO. A 40-block experiment failed the 64K context check (estimated maximum 57600). Reverted launcher byte-for-byte to original 48-block configuration and left test Qwen/MP stopped; Graid, MPS and A2 remain running",
+    "verified_after_recovery": false,
+    "evidence": "restore-failure-{lmcache,vllm,kernel,core}.log and recovery-*.log under node evidence directory",
+    "reboot_or_format": false
+  }
+}

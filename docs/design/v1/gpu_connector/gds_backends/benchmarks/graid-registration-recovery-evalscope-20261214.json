@@ -1,0 +1,241 @@
+{
+  "date": "2026-12-14",
+  "timezone": "Asia/Taipei",
+  "node": "172.17.2.24",
+  "model": "Qwen/Qwen3.8-27B",
+  "dtype": "bfloat16",
+  "tp": 2,
+  "mtp": false,
+  "mps": true,
+  "batch_tokens": 8192,
+  "gpu_utilization": 0.75,
+  "raid": "five-member RAID5 (4+1), 4 KiB strips",
+  "mount": "/mnt/graid",
+  "concurrency": 4,
+  "requests_per_backend": 64,
+  "input_tokens_mean": 16568.2031,
+  "output_tokens_each": 128,
+  "ignore_eos": true,
+  "local_prefix_cache_cleared": true,
+  "native_gds_slab_bytes": 2199023255552,
+  "native_ram_tier": false,
+  "fs_use_odirect": true,
+  "fs_store_policy": "skip_l1",
+  "fs_prefetch_policy": "skip_l1",
+  "fs_ram_resident_objects_before_after": 0,
+  "native_untimed_seed_output_tokens": 1,
+  "fs_recovered_existing_cache": true,
+  "readbanks_bytes": 268435456,
+  "readbanks_oom_retry": "unpublished worker-sized bank",
+  "core_sha256": "9f7d5e65f26c2d46c76a6777596550b7fe0d641b12ece7ef3a4fafeea3f75c6d",
+  "library_sha256": "e50a6783e4f21c62baef8f2bb2b422d81494cb7bc9aa66a33bb95dd683e40c72",
+  "loaded_driver_srcversion": "1F213B47FA82E14A6BB07D8",
+  "loaded_provider_srcversion": "F7BAE19E7DF84557B25B8E7",
+  "source": {
+    "lmcache": {
+      "head": "b832a063fc8be927c691d5e619a09ea60239a726",
+      "branch": "codex/graid-native-l1-async",
+      "dirty_status": " M docs/design/v1/gpu_connector/gds_backends/graid.md\n M lmcache/v1/gpu_connector/gds_backends/graid.py\n M lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py\n M lmcache/v1/platform/devices/cuda/cache_context.py\n M lmcache/v1/platform/devices/cuda/read_preparation.py\n M tests/v1/gpu_connector/gds_backends/test_graid.py\n M tests/v1/multiprocess/test_lmcache_driven_transfer_skip.py\n M tests/v1/platform/devices/cuda/test_read_preparation.py\n?? docs/design/v1/gpu_connector/gds_backends/benchmarks/graid-five-drive-store-20261213.json\n?? docs/design/v1/gpu_connector/gds_backends/benchmarks/graid-native-padding-20261213.json\n?? docs/design/v1/gpu_connector/gds_backends/benchmarks/graid-padding-fs-evalscope-20261213.json\n?? docs/design/v1/gpu_connector/gds_backends/benchmarks/graid-producer-batch-store-20261213.json\n?? docs/design/v1/gpu_connector/gds_backends/benchmarks/graid-workspace-allocation-20261213.json\n?? docs/design/v1/gpu_connector/gds_backends/benchmarks/graid-write-group-store-20261213.json\n?? lmcache/v1/gpu_connector/gds_backends/_graid_write_group.py\n?? lmcache/v1/platform/devices/cuda/write_group.py\n?? tests/v1/platform/devices/cuda/test_write_group.py\n",
+      "source_sha256": {
+        "lmcache/v1/platform/devices/cuda/read_preparation.py": "0fd7bd44ecbdc54c3bc2272d3bf4735e2c0b82bcd835975f7d4b6926e931b6aa",
+        "tests/v1/platform/devices/cuda/test_read_preparation.py": "00c3de98a1d99043a9b3adb6fb80de9079c43a1690719691bfd885c1665ba38b"
+      }
+    },
+    "graid": {
+      "head": "914d8d0e14e3cbbe2de2a69d659ce957fb4efea3",
+      "branch": "v2.1.0-AE-lmcache-gds",
+      "dirty_status": " M docs/lmcache-gds-design.md\n M graidcore/gds_bridge.cc\n M graidcore/gds_bridge.h\n M graidgds/CMakeLists.txt\n M graidgds/async/README.md\n M graidgds/async/async_aio.cc\n M graidgds/async/async_stream.cc\n M graidgds/async/async_stream.h\n M graidgds/async/tests/test_l1_admission.cc\n M graidgds/async/tests/test_l1_directread.cc\n M graidgds/async/tests/test_l1_hardware.cc\n M graidgds/async/tests/test_stream_pool.cc\n M graidgds/graid_gds.cc\n M graidgds/graid_gds.h\n M graidgds/graid_l1.h\n M graidgds/graid_l1_prefetch.h\n M graidgds/l1_aio.inc\n M graidgds/l1_backend.inc\n M graidgds/l1_operation.inc\n M graidgds/l1_prefetch_core.inc\n M graidgds/l1_prefetch_memory.inc\n M graidgds/l1_reap.inc\n M graidgds/l1_submit.inc\n M graidgds/parity.cu\n M graidgds/tests/fake_cuda.cc\n M graidgds/tests/test_graid_gds.cc\n M graidgds/tests/test_parity_kernel.cc\n?? common/graid_gds_prepare.h\n?? docs/benchmarks/graid-five-drive-store-20261213.json\n?? docs/benchmarks/graid-native-padding-20261213.json\n?? docs/benchmarks/graid-padding-fs-evalscope-20261213.json\n?? docs/benchmarks/graid-producer-batch-store-20261213.json\n?? docs/benchmarks/graid-workspace-allocation-20261213.json\n?? docs/benchmarks/graid-write-group-store-20261213.json\n?? graidcore/tests/stubs/\n?? graidcore/tests/test_gds_bridge.cc\n?? graidgds/async/tests/test_l1_prewarm.cc\n?? graidgds/async/tests/test_l1_write_batch.cc\n?? graidgds/async/tests/test_l1_write_group.cc\n?? graidgds/async/tests/test_write_submit.cc\n?? graidgds/l1_prewarm.inc\n?? graidgds/l1_write_batch.inc\n?? graidgds/l1_write_group.inc\n",
+      "source_sha256": {
+        "graidcore/gds_bridge.cc": "0f4462768e5dea6ecb6090b1c81abd0c08f46c210f18ac80d4a4b07118557cb7",
+        "graidcore/gds_bridge.h": "c220c81b68695f4148e2677e026c098273c4b48cb581907669c035f281606313",
+        "graidcore/tests/test_gds_bridge.cc": "88164b7ae6fa88ec386ad13ca69121fb9837e569eb607b1032dbc6d364a0b94b",
+        "graidgds/l1_backend.inc": "b65b6e1aab648d638845d00645fba147cc2aefe26a1f733a35f66156b25f1d47",
+        "graidgds/l1_prewarm.inc": "c31330719c9b0aa8a9a518893b8fcf9ff69fa5b17dd3052b79d1f1ae401933fb",
+        "graidgds/async/tests/test_l1_prewarm.cc": "b45ed68f028c93370f254f1e030c916c30828d6d971d760959bf61fc5412d734"
+      }
+    }
+  },
+  "validation": {
+    "native_ctest_suites_passed": 16,
+    "focused_python_tests_passed": 59,
+    "before_live_attach_status": [
+      0,
+      -104,
+      -104
+    ],
+    "final_live_attach_status": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      -11,
+      -11
+    ],
+    "normal_retirement_reuse_status": 0,
+    "new_regression": "incremental workspace registration reuses read banks; failed before implementation and passes after"
+  },
+  "results": {
+    "native": {
+      "evalscope": {
+        "Test Duration (s)": 57.219,
+        "Concurrency": 4,
+        "Request Rate (req/s)": -1.0,
+        "Total Requests": 64,
+        "Success Requests": 64,
+        "Failed Requests": 0,
+        "Stream Requests": 64,
+        "Non-Stream Requests": 0,
+        "Req Throughput (req/s)": 1.1185,
+        "Avg Latency (s)": 3.5531,
+        "Avg Input Tokens": 16568.2031,
+        "Output Throughput (tok/s)": 143.1692,
+        "Total Throughput (tok/s)": 18674.8576,
+        "Avg TTFT (ms)": 685.28,
+        "Avg TPOT (ms)": 22.58,
+        "Avg ITL (ms)": 22.93,
+        "Avg Output Tokens": 128.0,
+        "Input Throughput (tok/s)": 0.0,
+        "Avg Decoded Tok/Iter": 1.0179,
+        "Spec. Accept Rate": 0.0176
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 1053696
+      },
+      "restored_by_rank": {
+        "cuda:0": {
+          "requests": 64,
+          "restored_tokens": 1053696,
+          "tokens_per_request": [
+            16464
+          ]
+        },
+        "cuda:1": {
+          "requests": 64,
+          "restored_tokens": 1053696,
+          "tokens_per_request": [
+            16464
+          ]
+        }
+      },
+      "restore_mean_ms": 413.2203063964844,
+      "vd_read_bytes": 78920024064,
+      "vd_write_bytes": 32768,
+      "vd_mean_qd": 2.485400184575227,
+      "vd_sampled_peak_qd": 165,
+      "vd_window_s": 62.390757417,
+      "post_evalscope_drain_s": 1.761763833,
+      "route_submissions": {
+        "gpu": 340,
+        "sraid": 66571
+      },
+      "mp_warning_error_lines": 0
+    },
+    "fs-native": {
+      "evalscope": {
+        "Test Duration (s)": 48.4036,
+        "Concurrency": 4,
+        "Request Rate (req/s)": -1.0,
+        "Total Requests": 64,
+        "Success Requests": 64,
+        "Failed Requests": 0,
+        "Stream Requests": 64,
+        "Non-Stream Requests": 0,
+        "Req Throughput (req/s)": 1.3222,
+        "Avg Latency (s)": 3.0048,
+        "Avg Input Tokens": 16568.2031,
+        "Output Throughput (tok/s)": 169.2436,
+        "Total Throughput (tok/s)": 22075.9765,
+        "Avg TTFT (ms)": 360.97,
+        "Avg TPOT (ms)": 20.82,
+        "Avg ITL (ms)": 20.82,
+        "Avg Output Tokens": 128.0,
+        "Input Throughput (tok/s)": 0.0,
+        "Avg Decoded Tok/Iter": 1.016,
+        "Spec. Accept Rate": 0.0157
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 1053696
+      },
+      "restored_by_rank": {
+        "cuda:0": {
+          "requests": 64,
+          "restored_tokens": 1053696,
+          "tokens_per_request": [
+            16464
+          ]
+        },
+        "cuda:1": {
+          "requests": 64,
+          "restored_tokens": 1053696,
+          "tokens_per_request": [
+            16464
+          ]
+        }
+      },
+      "restore_mean_ms": 120.99687957763672,
+      "vd_read_bytes": 78920024064,
+      "vd_write_bytes": 0,
+      "vd_mean_qd": 21.13565172768034,
+      "vd_sampled_peak_qd": 1179,
+      "vd_window_s": 53.250640884,
+      "post_evalscope_drain_s": 1.744603143,
+      "route_submissions": {
+        "gpu": 17725,
+        "sraid": 57837
+      },
+      "mp_warning_error_lines": 0
+    }
+  },
+  "restore_latency_definition": "LOOKUP start through last TP-rank restore completion; includes orchestration and scatter, not isolated disk latency",
+  "limitations": [
+    "one matched pair, no confidence interval",
+    "cold phases not rerun for this fix",
+    "failed and instrumented runs excluded",
+    "cross-node P2P and RAID6 hardware deferred"
+  ],
+  "evidence": {
+    "local": "/tmp/gds-econnreset-20261214",
+    "node": "/root/gds-econnreset-20261214",
+    "dataset_sha256": "9f615185aa369788732ffaaae0407490b87508fd5840c596419c327baa1aef95"
+  },
+  "native_workers": 8,
+  "mp_gpu_workers": 8,
+  "mp_cpu_workers": 4,
+  "fs_workers": {
+    "write": 32,
+    "read": 256,
+    "read_max_bytes_in_flight": 1610612736
+  },
+  "gpu_blocks_by_backend": {
+    "native": 1363,
+    "fs-native": 1363
+  },
+  "core_build_note": "Byte-matched prior Release build (90361f57) with the current broker patch; loaded driver/provider preserved.",
+  "final_verification": {
+    "native_service_restored": true,
+    "raid5": "OPTIMAL",
+    "mps": "Qwen TP0/TP1, LMCache and Graid joined H100 namespace",
+    "protected_containers_unchanged": true,
+    "a2_health": 200,
+    "kvcache_mount_unchanged": true,
+    "restored_tokens_by_rank": {
+      "cuda:0": 15680,
+      "cuda:1": 15680
+    },
+    "local_prefix_hits": 0,
+    "vd_read_bytes": 1181745152,
+    "launcher_sha256": "d18b0ce7f99d381e52d9ef10316237bd03406cca9ac21139e399cfe66264cc72"
+  }
+}

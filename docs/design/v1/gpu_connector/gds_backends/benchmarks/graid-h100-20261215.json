@@ -1,0 +1,261 @@
+{
+  "date": "2026-12-15",
+  "synthetic_588_MiB": [
+    {
+      "case": "fs_0_c1",
+      "op": "LOOKUP+RETRIEVE",
+      "requests": 64,
+      "mean_ms": 42.585,
+      "GiBs": 13.484,
+      "avgVDQD": 59.498,
+      "vd_MiB": 37632.0,
+      "gpu": 6962,
+      "sraid": 30863,
+      "lookup_ms": 18.636,
+      "retrieve_ms": 23.697
+    },
+    {
+      "case": "fs_0_c4",
+      "op": "LOOKUP+RETRIEVE",
+      "requests": 64,
+      "mean_ms": 116.147,
+      "GiBs": 15.393,
+      "avgVDQD": 200.398,
+      "vd_MiB": 37632.0,
+      "gpu": 9137,
+      "sraid": 28545,
+      "lookup_ms": 58.671,
+      "retrieve_ms": 57.14
+    },
+    {
+      "case": "pin_48_c1",
+      "op": "LOOKUP+RETRIEVE",
+      "requests": 64,
+      "mean_ms": 40.102,
+      "GiBs": 14.319,
+      "avgVDQD": 161.116,
+      "vd_MiB": 37632.0,
+      "gpu": 0,
+      "sraid": 33217,
+      "lookup_ms": 13.377,
+      "retrieve_ms": 26.293
+    },
+    {
+      "case": "pin_48_c4",
+      "op": "LOOKUP+RETRIEVE",
+      "requests": 64,
+      "mean_ms": 144.673,
+      "GiBs": 15.687,
+      "avgVDQD": 638.038,
+      "vd_MiB": 37632.0,
+      "gpu": 2683,
+      "sraid": 30566,
+      "lookup_ms": 67.227,
+      "retrieve_ms": 77.062
+    }
+  ],
+  "qwen38_27b_evalscope": {
+    "native/cold": {
+      "evalscope": {
+        "Test Duration (s)": 216.9107,
+        "Concurrency": 4,
+        "Request Rate (req/s)": -1.0,
+        "Total Requests": 64,
+        "Success Requests": 64,
+        "Failed Requests": 0,
+        "Stream Requests": 64,
+        "Non-Stream Requests": 0,
+        "Req Throughput (req/s)": 0.2951,
+        "Avg Latency (s)": 13.5491,
+        "Avg Input Tokens": 16568.2031,
+        "Output Throughput (tok/s)": 37.7667,
+        "Total Throughput (tok/s)": 4926.2531,
+        "Avg TTFT (ms)": 6868.04,
+        "Avg TPOT (ms)": 52.61,
+        "Avg ITL (ms)": 52.6,
+        "Avg Output Tokens": 128.0,
+        "Input Throughput (tok/s)": 0.0
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 0
+      },
+      "restored_by_rank": {},
+      "restore_mean_ms": null,
+      "vd_read_bytes": 0,
+      "vd_write_bytes": 98650075136,
+      "vd_mean_qd": 0.3374482853705323,
+      "vd_sampled_peak_qd": 16,
+      "vd_window_s": 222.090326871,
+      "post_evalscope_drain_s": 1.766675627,
+      "route_submissions": {
+        "gpu": 0,
+        "sraid": 94109
+      },
+      "mp_warning_error_lines": 0,
+      "ttft_ms_by_start_order_16_request_groups": [
+        6999.97,
+        6926.09,
+        6779.68,
+        6766.41
+      ],
+      "p95_nearest_rank_ms": 8529.82
+    },
+    "native/replay": {
+      "evalscope": {
+        "Test Duration (s)": 77.8297,
+        "Concurrency": 4,
+        "Request Rate (req/s)": -1.0,
+        "Total Requests": 64,
+        "Success Requests": 64,
+        "Failed Requests": 0,
+        "Stream Requests": 64,
+        "Non-Stream Requests": 0,
+        "Req Throughput (req/s)": 0.8223,
+        "Avg Latency (s)": 4.8561,
+        "Avg Input Tokens": 16568.2031,
+        "Output Throughput (tok/s)": 105.2555,
+        "Total Throughput (tok/s)": 13729.4286,
+        "Avg TTFT (ms)": 407.06,
+        "Avg TPOT (ms)": 35.03,
+        "Avg ITL (ms)": 35.15,
+        "Avg Output Tokens": 128.0,
+        "Input Throughput (tok/s)": 0.0,
+        "Avg Decoded Tok/Iter": 1.0102,
+        "Spec. Accept Rate": 0.0101
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 1053696
+      },
+      "restored_by_rank": {
+        "cuda:0": {
+          "requests": 64,
+          "restored_tokens": 1053696,
+          "tokens_per_request": [
+            16464
+          ]
+        }
+      },
+      "restore_mean_ms": 128.4968719482422,
+      "vd_read_bytes": 78920024064,
+      "vd_write_bytes": 36864,
+      "vd_mean_qd": 29.043138640434734,
+      "vd_sampled_peak_qd": 1739,
+      "vd_window_s": 82.984763797,
+      "post_evalscope_drain_s": 1.760219017,
+      "route_submissions": {
+        "gpu": 2061,
+        "sraid": 63983
+      },
+      "mp_warning_error_lines": 0,
+      "ttft_ms_by_start_order_16_request_groups": [
+        442.8,
+        398.56,
+        397.96,
+        388.94
+      ],
+      "p95_nearest_rank_ms": 536.67
+    },
+    "fs/cold": {
+      "evalscope": {
+        "Test Duration (s)": 216.5538,
+        "Concurrency": 4,
+        "Request Rate (req/s)": -1.0,
+        "Total Requests": 64,
+        "Success Requests": 64,
+        "Failed Requests": 0,
+        "Stream Requests": 64,
+        "Non-Stream Requests": 0,
+        "Req Throughput (req/s)": 0.2955,
+        "Avg Latency (s)": 13.527,
+        "Avg Input Tokens": 16568.2031,
+        "Output Throughput (tok/s)": 37.8289,
+        "Total Throughput (tok/s)": 4934.3724,
+        "Avg TTFT (ms)": 6897.51,
+        "Avg TPOT (ms)": 52.2,
+        "Avg ITL (ms)": 52.2,
+        "Avg Output Tokens": 128.0,
+        "Input Throughput (tok/s)": 0.0
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 0
+      },
+      "restored_by_rank": {},
+      "restore_mean_ms": null,
+      "vd_read_bytes": 0,
+      "vd_write_bytes": 98653614080,
+      "vd_mean_qd": 2.7786731723404254,
+      "vd_sampled_peak_qd": 331,
+      "vd_window_s": 221.754759118,
+      "post_evalscope_drain_s": 1.742491325,
+      "route_submissions": {
+        "gpu": 6726,
+        "sraid": 87598
+      },
+      "mp_warning_error_lines": 0,
+      "ttft_ms_by_start_order_16_request_groups": [
+        7298.5,
+        6864.06,
+        6487.81,
+        6939.68
+      ],
+      "p95_nearest_rank_ms": 9022.85
+    },
+    "fs/replay": {
+      "evalscope": {
+        "Test Duration (s)": 77.9465,
+        "Concurrency": 4,
+        "Request Rate (req/s)": -1.0,
+        "Total Requests": 64,
+        "Success Requests": 64,
+        "Failed Requests": 0,
+        "Stream Requests": 64,
+        "Non-Stream Requests": 0,
+        "Req Throughput (req/s)": 0.8211,
+        "Avg Latency (s)": 4.8543,
+        "Avg Input Tokens": 16568.2031,
+        "Output Throughput (tok/s)": 105.0977,
+        "Total Throughput (tok/s)": 13708.8467,
+        "Avg TTFT (ms)": 463.39,
+        "Avg TPOT (ms)": 34.57,
+        "Avg ITL (ms)": 34.56,
+        "Avg Output Tokens": 128.0,
+        "Input Throughput (tok/s)": 0.0
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 1053696
+      },
+      "restored_by_rank": {
+        "cuda:0": {
+          "requests": 64,
+          "restored_tokens": 1053696,
+          "tokens_per_request": [
+            16464
+          ]
+        }
+      },
+      "restore_mean_ms": 100.10155487060547,
+      "vd_read_bytes": 78920024064,
+      "vd_write_bytes": 1482752,
+      "vd_mean_qd": 9.531511858726835,
+      "vd_sampled_peak_qd": 899,
+      "vd_window_s": 83.225097105,
+      "post_evalscope_drain_s": 1.756408085,
+      "route_submissions": {
+        "gpu": 23815,
+        "sraid": 50151
+      },
+      "mp_warning_error_lines": 0,
+      "ttft_ms_by_start_order_16_request_groups": [
+        463.4,
+        460.05,
+        465.58,
+        464.53
+      ],
+      "p95_nearest_rank_ms": 535.16
+    }
+  }
+}

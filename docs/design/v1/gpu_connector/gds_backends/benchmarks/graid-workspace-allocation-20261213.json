@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "verified_at_utc": "2026-12-13T16:09:51.643540+00:00",
+  "verified_at_client": "2026-12-14T00:09:51.643540+08:00",
+  "host": "172.17.2.24",
+  "scope": "Native C++ workspace allocation pressure fix and Qwen TP=2 restart verification",
+  "source": {
+    "graid_head": "914d8d0e14e3cbbe2de2a69d659ce957fb4efea3",
+    "lmcache_head": "b832a063fc8be927c691d5e619a09ea60239a726",
+    "uncommitted": true,
+    "preexisting_batching_padding_changes_preserved": true,
+    "previous_so_sha256": "41d102538f5e544a6ff736ded9da69e0071fdde3aabf7f8fb53f5d7bf354f500",
+    "fixed_so_sha256": "b85ccb989d8417df277300a18756f64e7201804fcc8916d615583fc7f964f18a"
+  },
+  "root_cause": {
+    "allocation_bytes": 239075328,
+    "allocation_mib": 228,
+    "cuda_status": 2,
+    "cuda_status_name": "CUDA_ERROR_OUT_OF_MEMORY",
+    "observed_controller_free_mib": 204,
+    "old_status": "-EIO obscured memory pressure; bulk reservation rejected despite room for one workspace"
+  },
+  "fix": {
+    "cuda_physical_allocation_oom_status": "-ENOMEM",
+    "other_cuda_errors": "-EIO",
+    "retry": "One smaller whole-workspace allocation after bulk ENOMEM, only while output owner is null and no IO/registration is published",
+    "successful_retry_bytes": 62914560,
+    "successful_retry_mib": 60,
+    "late_insufficient_memory": "Existing prepare EAGAIN path retains prior leases and uses registered RETRIEVE workspace",
+    "initial_single_workspace_cannot_fit": "Pool open still reports the real allocation failure; no unsafe success",
+    "common_gds_interface_changed": false,
+    "python_adapter_changed": false,
+    "driver_or_core_changed": false,
+    "aio_admission_cap_added": false,
+    "dma_lease_safety_preserved": true
+  },
+  "validation": {
+    "red": "Both errno propagation and bulk-rejection regressions failed before implementation",
+    "green_native_suites": 15,
+    "python_adapter_tests": 35,
+    "asan_ubsan": "Passed",
+    "asan_leak_detection": "Disabled for tests that intentionally retain quarantined DMA owners",
+    "single_cold_and_replay": {
+      "requests_passed": 2,
+      "restored_by_rank": {
+        "cuda:0": {
+          "requests": 1,
+          "restored_tokens": 12800
+        },
+        "cuda:1": {
+          "requests": 1,
+          "restored_tokens": 12800
+        }
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 12800
+      }
+    },
+    "concurrency_four": {
+      "requests_passed": 8,
+      "restored_by_rank": {
+        "cuda:0": {
+          "requests": 4,
+          "restored_tokens": 51200
+        },
+        "cuda:1": {
+          "requests": 4,
+          "restored_tokens": 51200
+        }
+      },
+      "prefix_hits": {
+        "prefix_cache_hits_total": 0,
+        "external_prefix_cache_hits_total": 51200
+      }
+    },
+    "restored_tokens_total_per_rank": 64000,
+    "all_response_output_tokens": 128,
+    "measurement": "Functional first-use/C4 validation; not an EvalScope performance rerun",
+    "documentation": "Sphinx built successfully; 15 existing duplicate-label warnings and 5 external inventory DNS warnings"
+  },
+  "configuration": {
+    "tp": 2,
+    "max_model_len": 65536,
+    "max_num_batched_tokens": 8192,
+    "gpu_memory_utilization": 0.87,
+    "kv_blocks": 48,
+    "mtp_tokens": 3,
+    "max_cudagraph_capture_size": 16,
+    "gds_slab_bytes": 2199023255552,
+    "ram_tier": false,
+    "l2": false,
+    "mps": true,
+    "native_workers": 8,
+    "mp_gpu_workers": 8,
+    "mp_cpu_workers": 4,
+    "served_model": "spritz/qwen3.8-flash-next"
+  },
+  "final_state": {
+    "dg": {
+      "DgId": 0,
+      "ProductType": "SIO",
+      "Mode": "RAID5",
+      "Capacity": 7678910791680,
+      "Available": 0,
+      "Used": 7678910791680,
+      "StripSize": 4096,
+      "ChunkSize": 0,
+      "State": "OPTIMAL",
+      "Progress": "",
+      "Status": "",
+      "PdIds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "NumOfVds": 1,
+      "Attrs": {
+        "auto_failover": "DISABLE",
+        "cc_speed": "high",
+        "copyback_speed": "high",
+        "init_speed": "high",
+        "rebuild_speed": "high",
+        "resync_speed": "high",
+        "spdk_bdev": "disable",
+        "transform_speed": "high"
+      },
+      "Nqn": "nqn.2020-05.com.graidtech:GRAID-SR821499A1CBE854EF",
+      "Model": "GRAID-SR",
+      "Serial": "821499A1CBE854EF",
+      "Firmware": "2.1.0",
+      "PreferCtlr": 0,
+      "RunningCtlr": 0,
+      "FreeRanges": null,
+      "VWC": "Disabled",
+      "PdVWC": "Disabled",
+      "Journal": "Degrade Only",
+      "AssumedClean": false,
+      "PdStates": null,
+      "NeedExpand": false,
+      "Expanding": false
+    },
+    "graid_mount": "1e5e558f-da84-4952-9dd0-444c8a2eee90 xfs",
+    "kvcache_uuid": "e49cf127-4621-41d7-84f5-5a17e0202bb9",
+    "containers": [
+      {
+        "name": "/vllm-server-bge-m3",
+        "id": "4ca1a12c5b432beb59e15b8fb5977302146f25a6e5a60c26140c99ac37be4ffe",
+        "state": true,
+        "started_at": "2026-12-13T11:19:59.443271837Z"
+      },
+      {
+        "name": "/scada_wholegraph",
+        "id": "75f9b98ec74f024ace6da5a5535bb4d48a1bd72375eb7220e27cbc177448f185",
+        "state": false,
+        "started_at": "2026-06-17T15:22:30.581060543Z"
+      },
+      {
+        "name": "/scada_wholegraph_convert",
+        "id": "6d847f942681f63161540238b645101984105bd762b19c1bd2f9c46fc421f6b5",
+        "state": false,
+        "started_at": "2026-06-17T09:55:59.861173861Z"
+      },
+      {
+        "name": "/vllm-qwen38-azure-graid",
+        "id": "41f736a66ff0ce32d2703d3a907c0fe68a180caa351cb6833e1292aaef814101",
+        "state": true,
+        "started_at": "2026-12-13T15:59:20.203960225Z"
+      },
+      {
+        "name": "/lmcache-qwen38-azure-graid",
+        "id": "878383f64603c673a305f6e33d6ea9c08cd57ffd05c17b6a66df195d4b4cfbf5",
+        "state": true,
+        "started_at": "2026-12-13T15:59:13.369257869Z"
+      }
+    ],
+    "protected_unchanged": true,
+    "launcher_unchanged": true,
+    "mps_clients": "PID,SERVER,DEVICE,MAWS NS,CMD\n210230,vllm,\"GPU-7272b08f-a45f-5799-2410-9cc325006fdb,GPU-f200c056-f132-b892-7875-fa7320a35390\",vllm/default (0),/root/graid-qwen-evalscope-20261213/graid_core-release\n243241,vllm,\"GPU-7272b08f-a45f-5799-2410-9cc325006fdb,GPU-f200c056-f132-b892-7875-fa7320a35390\",vllm/default (0),python3\n246399,vllm,GPU-f200c056-f132-b892-7875-fa7320a35390,vllm/default (0),VLLM::Worker_TP0\n246833,vllm,GPU-7272b08f-a45f-5799-2410-9cc325006fdb,vllm/default (0),VLLM::Worker_TP1\n",
+    "vd_inflight": "0        0",
+    "pending_io_completions": 0,
+    "driver_srcversion": "1F213B47FA82E14A6BB07D8",
+    "provider_srcversion": "F7BAE19E7DF84557B25B8E7"
+  },
+  "limits": [
+    "Existing healthy five-member RAID5 only; RAID6 hardware and cross-node P2P deferred",
+    "No claim of new inference performance; previous EvalScope table remains tied to the older SO",
+    "Initial setup can still fail if even one workspace cannot fit; memory is not fabricated by the retry",
+    "No driver/core/package replacement or MPS restart during this fix; only test containers restarted"
+  ],
+  "evidence": {
+    "node": "/root/graid-workspace-fix-20261213",
+    "local": "/tmp/graid-workspace-fix-20261213",
+    "launcher": "/root/vllm/run_qwen3.8-flash-next_azure_graid.sh"
+  }
+}

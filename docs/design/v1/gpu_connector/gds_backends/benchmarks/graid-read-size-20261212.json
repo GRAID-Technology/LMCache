@@ -1,0 +1,956 @@
+{
+  "graid_commit": "39994240bdb166323e1f695d051d4d2632b6caea",
+  "lmcache_commit": "dd71a700630d7befc11639af3b35abe8d2aba0a2",
+  "difference": "Only l1_aio.inc add_reads layout-map maximum changes from 8 MiB to 1 MiB. Logical job size, CUDA gates, validity metadata, concurrency, workers and interface unchanged.",
+  "scope": "One controller H100, MPS 106 SM application /8 SM Graid, healthy three-Phison RAID5 at /mnt/graid, GDS-only; no vLLM in timed path",
+  "cross_node_p2p": "deferred",
+  "native_so_sha256": {
+    "8": "f973928099c9eff1ca64950dd6611452d65ad0de89a1661b6ed391e141ed23b1",
+    "1": "9e46a5d361f9a701fb45f9e8de15bd85978899ad5fa7ebe29678148a59fb91e4"
+  },
+  "native_unit_suites": {
+    "1m": "11/11 passed",
+    "8m": "11/11 passed"
+  },
+  "repository_default_read_size_mib": 8,
+  "native_build": "Isolated CMake Release, same compiler/flags/PTX, C++17, common L1 GDS interface and Python unchanged; 8 MiB SO byte-identical to prior f973 build",
+  "date": "2026-12-12",
+  "timezone": "Asia/Taipei",
+  "host": "172.17.2.24",
+  "native_workers": 8,
+  "mp_gpu_workers": 8,
+  "mp_cpu_workers": 4,
+  "payload_bytes_per_request": 157286400,
+  "objects_per_request": 4,
+  "object_bytes": 39321600,
+  "requests_per_round": 64,
+  "rounds_per_case": 3,
+  "timed_request_count": 768,
+  "latency": "Arithmetic mean public LMCache RETRIEVE API including RPC/native IO/KV scatter; population, lookup, destination zeroing and checksum verification excluded",
+  "throughput": "Logical payload divided by sum of synchronized wave wall durations",
+  "queue_depth": "Mean/maximum global VD inflight sampled approximately every 2 ms inside timed waves, distinct from native AIO occupancy",
+  "routing": "Exact per-wave fast_io_stat before/after GPU/SRAID counters, global request counts rather than bytes",
+  "vd_queue_limits": {
+    "nr_requests": "128",
+    "max_sectors_kb": "1280",
+    "max_hw_sectors_kb": "2048"
+  },
+  "loaded_module_srcversion": {
+    "graid": "1F213B47FA82E14A6BB07D8",
+    "graid_nvidia": "F7BAE19E7DF84557B25B8E7"
+  },
+  "live_core_server": {
+    "rc": 0,
+    "stdout": "a5323a5f45a50b944ce96b3970f33340f5f469b0ac8f771203d2460c18bac831  /proc/3402009/exe\n25c9aa929d4c8386e9d16bdc1cc6d6200f9af9cb7c6d956f194bad5fc3056348  /proc/3402048/exe\n",
+    "stderr": ""
+  },
+  "queue_parameters": {
+    "sraid_gds_raid0_1_10": "Y",
+    "gpu_io_notify": "Y",
+    "sraid_max_sects": "4096",
+    "sraid_gpu_exit_pct": "80",
+    "fast_queue_irq_cpus": "",
+    "fast_queue_per_dgq_depth": "0",
+    "fast_queue_two_sqe_pq": "N",
+    "sraid_diagnostics": "N",
+    "sraid_gds_producer_parity": "Y",
+    "fast_queue": "Y",
+    "fast_queue_count": "0",
+    "sraid_gds_cpu_tail": "N",
+    "sraid_gpu_sraid_floor": "0",
+    "sraid_gpu_cpu_ewma_weight": "8",
+    "sraid_gpu_enter_pct": "90",
+    "sraid_gpu_cpu_window_ns": "500000000"
+  },
+  "schedule": [
+    {
+      "size_mib": 8,
+      "concurrency": 1,
+      "round": 1,
+      "sequence_base": 11108100
+    },
+    {
+      "size_mib": 1,
+      "concurrency": 1,
+      "round": 1,
+      "sequence_base": 11101100
+    },
+    {
+      "size_mib": 8,
+      "concurrency": 4,
+      "round": 1,
+      "sequence_base": 11108400
+    },
+    {
+      "size_mib": 1,
+      "concurrency": 4,
+      "round": 1,
+      "sequence_base": 11101400
+    },
+    {
+      "size_mib": 1,
+      "concurrency": 4,
+      "round": 2,
+      "sequence_base": 11201400
+    },
+    {
+      "size_mib": 8,
+      "concurrency": 4,
+      "round": 2,
+      "sequence_base": 11208400
+    },
+    {
+      "size_mib": 1,
+      "concurrency": 1,
+      "round": 2,
+      "sequence_base": 11201100
+    },
+    {
+      "size_mib": 8,
+      "concurrency": 1,
+      "round": 2,
+      "sequence_base": 11208100
+    },
+    {
+      "size_mib": 8,
+      "concurrency": 1,
+      "round": 3,
+      "sequence_base": 11308100
+    },
+    {
+      "size_mib": 1,
+      "concurrency": 1,
+      "round": 3,
+      "sequence_base": 11301100
+    },
+    {
+      "size_mib": 8,
+      "concurrency": 4,
+      "round": 3,
+      "sequence_base": 11308400
+    },
+    {
+      "size_mib": 1,
+      "concurrency": 4,
+      "round": 3,
+      "sequence_base": 11301400
+    }
+  ],
+  "results": [
+    {
+      "aio_max_mib": 8,
+      "concurrency": 1,
+      "requests": 192,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "mean_ms": 19.945311458286596,
+          "gib_s": 7.306605851223334,
+          "wave_seconds": 1.283085497,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 8.340277777777779,
+          "qd_peak": 68,
+          "qd_samples": 576,
+          "gpu": 0,
+          "sraid": 8385,
+          "gpu_percent": 0.0
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "mean_ms": 17.44183187111048,
+          "gib_s": 8.367662871488106,
+          "wave_seconds": 1.120384526,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 12.248,
+          "qd_peak": 71,
+          "qd_samples": 500,
+          "gpu": 0,
+          "sraid": 8385,
+          "gpu_percent": 0.0
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "mean_ms": 16.83496662917605,
+          "gib_s": 8.652862988929158,
+          "wave_seconds": 1.083456425,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 11.879417879417879,
+          "qd_peak": 74,
+          "qd_samples": 481,
+          "gpu": 0,
+          "sraid": 8385,
+          "gpu_percent": 0.0
+        }
+      ],
+      "mean_ms": 18.07403665285771,
+      "logical_gib_s": 8.065842632307797,
+      "wave_seconds": 3.486926448,
+      "qd_mean": 10.688503532434169,
+      "qd_peak": 74,
+      "qd_samples": 1557,
+      "routing": {
+        "gpu": 0,
+        "sraid": 25155,
+        "gpu_percent": 0.0
+      }
+    },
+    {
+      "aio_max_mib": 8,
+      "concurrency": 4,
+      "requests": 192,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "mean_ms": 51.09276096300164,
+          "gib_s": 11.178576866384823,
+          "wave_seconds": 0.838657739,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 24576,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 15.699731903485254,
+          "qd_peak": 114,
+          "qd_samples": 373,
+          "gpu": 0,
+          "sraid": 8390,
+          "gpu_percent": 0.0
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "mean_ms": 62.253776677607675,
+          "gib_s": 8.097289268269199,
+          "wave_seconds": 1.157794873,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 44.64453125,
+          "qd_peak": 249,
+          "qd_samples": 512,
+          "gpu": 412,
+          "sraid": 7973,
+          "gpu_percent": 4.913536076326774
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "mean_ms": 55.972354150071624,
+          "gib_s": 9.237599219439716,
+          "wave_seconds": 1.014874079,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 34.41814159292036,
+          "qd_peak": 219,
+          "qd_samples": 452,
+          "gpu": 200,
+          "sraid": 8185,
+          "gpu_percent": 2.385211687537269
+        }
+      ],
+      "mean_ms": 56.43963059689364,
+      "logical_gib_s": 9.33973722746776,
+      "wave_seconds": 3.011326691,
+      "qd_mean": 33.11219147344802,
+      "qd_peak": 249,
+      "qd_samples": 1337,
+      "routing": {
+        "gpu": 612,
+        "sraid": 24548,
+        "gpu_percent": 2.4324324324324325
+      }
+    },
+    {
+      "aio_max_mib": 1,
+      "concurrency": 1,
+      "requests": 192,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "mean_ms": 21.957709908747347,
+          "gib_s": 6.642761506678103,
+          "wave_seconds": 1.411310641,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 16.177496038034864,
+          "qd_peak": 131,
+          "qd_samples": 631,
+          "gpu": 135,
+          "sraid": 9593,
+          "gpu_percent": 1.3877467105263157
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "mean_ms": 16.99812819424551,
+          "gib_s": 8.583940090855444,
+          "wave_seconds": 1.092155805,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 14.219959266802444,
+          "qd_peak": 105,
+          "qd_samples": 491,
+          "gpu": 0,
+          "sraid": 9728,
+          "gpu_percent": 0.0
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "mean_ms": 18.66982627871039,
+          "gib_s": 7.796430121676677,
+          "wave_seconds": 1.202473421,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 16.81564245810056,
+          "qd_peak": 130,
+          "qd_samples": 537,
+          "gpu": 21,
+          "sraid": 9707,
+          "gpu_percent": 0.2158717105263158
+        }
+      ],
+      "mean_ms": 19.208554793901083,
+      "logical_gib_s": 7.589167932929118,
+      "wave_seconds": 3.705939867,
+      "qd_mean": 15.804701627486438,
+      "qd_peak": 131,
+      "qd_samples": 1659,
+      "routing": {
+        "gpu": 156,
+        "sraid": 29028,
+        "gpu_percent": 0.5345394736842105
+      }
+    },
+    {
+      "aio_max_mib": 1,
+      "concurrency": 4,
+      "requests": 192,
+      "rounds": [
+        {
+          "round": 1,
+          "requests": 64,
+          "mean_ms": 68.0127388004621,
+          "gib_s": 8.063437834102903,
+          "wave_seconds": 1.162655457,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 113.59803921568627,
+          "qd_peak": 406,
+          "qd_samples": 510,
+          "gpu": 2095,
+          "sraid": 7633,
+          "gpu_percent": 21.53577302631579
+        },
+        {
+          "round": 2,
+          "requests": 64,
+          "mean_ms": 67.49746658169897,
+          "gib_s": 8.13517753229151,
+          "wave_seconds": 1.152402632,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 93.53424657534246,
+          "qd_peak": 409,
+          "qd_samples": 511,
+          "gpu": 1668,
+          "sraid": 8060,
+          "gpu_percent": 17.14638157894737
+        },
+        {
+          "round": 3,
+          "requests": 64,
+          "mean_ms": 74.8367322703416,
+          "gib_s": 7.481102179301083,
+          "wave_seconds": 1.253157593,
+          "wave_read_bytes": 10066329600,
+          "incidental_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 141.9120879120879,
+          "qd_peak": 462,
+          "qd_samples": 546,
+          "gpu": 2908,
+          "sraid": 6820,
+          "gpu_percent": 29.893092105263158
+        }
+      ],
+      "mean_ms": 70.11564588416756,
+      "logical_gib_s": 7.882090800137905,
+      "wave_seconds": 3.568215682,
+      "qd_mean": 116.92086790044671,
+      "qd_peak": 462,
+      "qd_samples": 1567,
+      "routing": {
+        "gpu": 6671,
+        "sraid": 22513,
+        "gpu_percent": 22.85841557017544
+      }
+    }
+  ],
+  "comparisons": [
+    {
+      "concurrency": 1,
+      "one_mib_latency_change_percent": 6.277060088090458,
+      "one_mib_throughput_change_percent": -5.909794191487883
+    },
+    {
+      "concurrency": 4,
+      "one_mib_latency_change_percent": 24.231227495005303,
+      "one_mib_throughput_change_percent": -15.606931885010422
+    }
+  ],
+  "diagnostics": {
+    "8": {
+      "registrations": [
+        {
+          "fd": 72,
+          "gpu_base": 1099748605952,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x71d2cde00000",
+          "length": 157286400,
+          "gpu": "0x1000e200000",
+          "fd": 72,
+          "map_offset": 0
+        },
+        {
+          "fd": 75,
+          "gpu_base": 13421772800,
+          "cuda_length": 270532608,
+          "map_length": 268435456,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x71d2bde00000",
+          "length": 268435456,
+          "gpu": "0x320000000",
+          "fd": 75,
+          "map_offset": 0
+        },
+        {
+          "fd": 80,
+          "gpu_base": 125148904554496,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x71d2b4800000",
+          "length": 157286400,
+          "gpu": "0x71d280000000",
+          "fd": 80,
+          "map_offset": 0
+        },
+        {
+          "fd": 85,
+          "gpu_base": 125148367683584,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x71d2ab200000",
+          "length": 157286400,
+          "gpu": "0x71d260000000",
+          "fd": 85,
+          "map_offset": 0
+        },
+        {
+          "fd": 90,
+          "gpu_base": 125147830812672,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x71d2a1c00000",
+          "length": 157286400,
+          "gpu": "0x71d240000000",
+          "fd": 90,
+          "map_offset": 0
+        },
+        {
+          "fd": 93,
+          "gpu_base": 125148082470912,
+          "cuda_length": 270532608,
+          "map_length": 268435456,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x71d210000000",
+          "length": 268435456,
+          "gpu": "0x71d24f000000",
+          "fd": 93,
+          "map_offset": 0
+        }
+      ],
+      "mapped": 176,
+      "direct_gpu_matches": 176,
+      "completed": 176,
+      "matched_bytes": 1258291200,
+      "completed_bytes": 1258291200,
+      "read_iocbs_requested": 176,
+      "read_iocbs_accepted": 176,
+      "read_submit_errors": 0,
+      "read_submit_eagain": 0,
+      "pending_submissions": 0,
+      "file_offset_shift": 4096,
+      "peak_by_caller_stream": {
+        "71d2e02047e0": 10,
+        "71d2e01eef30": 6,
+        "71d2e0207c70": 10,
+        "71d2e0215960": 8
+      },
+      "global_peak": 22,
+      "uncompleted": 0,
+      "errors": [],
+      "aio_size_bytes_histogram": {
+        "524288": 8,
+        "2621440": 8,
+        "3145728": 8,
+        "5242880": 8,
+        "5767168": 8,
+        "6291456": 8,
+        "7864320": 8,
+        "8388608": 120
+      },
+      "native_read_calls": 104
+    },
+    "1": {
+      "registrations": [
+        {
+          "fd": 72,
+          "gpu_base": 1099748605952,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x73c1ecc00000",
+          "length": 157286400,
+          "gpu": "0x1000e200000",
+          "fd": 72,
+          "map_offset": 0
+        },
+        {
+          "fd": 75,
+          "gpu_base": 13421772800,
+          "cuda_length": 270532608,
+          "map_length": 268435456,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x73c1dcc00000",
+          "length": 268435456,
+          "gpu": "0x320000000",
+          "fd": 75,
+          "map_offset": 0
+        },
+        {
+          "fd": 80,
+          "gpu_base": 127275450236928,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x73c1d3600000",
+          "length": 157286400,
+          "gpu": "0x73c1a0000000",
+          "fd": 80,
+          "map_offset": 0
+        },
+        {
+          "fd": 85,
+          "gpu_base": 127274913366016,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x73c1ca000000",
+          "length": 157286400,
+          "gpu": "0x73c180000000",
+          "fd": 85,
+          "map_offset": 0
+        },
+        {
+          "fd": 90,
+          "gpu_base": 127274376495104,
+          "cuda_length": 157286400,
+          "map_length": 157286400,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x73c1c0a00000",
+          "length": 157286400,
+          "gpu": "0x73c160000000",
+          "fd": 90,
+          "map_offset": 0
+        },
+        {
+          "fd": 93,
+          "gpu_base": 127274628153344,
+          "cuda_length": 270532608,
+          "map_length": 268435456,
+          "map_offset": 0
+        },
+        {
+          "kind": "alias",
+          "host": "0x73c12c000000",
+          "length": 268435456,
+          "gpu": "0x73c16f000000",
+          "fd": 93,
+          "map_offset": 0
+        }
+      ],
+      "mapped": 1216,
+      "direct_gpu_matches": 1216,
+      "completed": 1216,
+      "matched_bytes": 1258291200,
+      "completed_bytes": 1258291200,
+      "read_iocbs_requested": 1216,
+      "read_iocbs_accepted": 1216,
+      "read_submit_errors": 0,
+      "read_submit_eagain": 0,
+      "pending_submissions": 0,
+      "file_offset_shift": 0,
+      "peak_by_caller_stream": {
+        "73c2002047e0": 82,
+        "73c200207c70": 42,
+        "73c2001eef30": 46,
+        "73c200215960": 89
+      },
+      "global_peak": 202,
+      "uncompleted": 0,
+      "errors": [],
+      "aio_size_bytes_histogram": {
+        "524288": 32,
+        "1048576": 1184
+      },
+      "native_read_calls": 104
+    }
+  },
+  "kernel_events": [
+    {
+      "message": "2026-12-12T18:33:17.615517+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071597615516928,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 2,
+          "wave_zero_based": 13,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:33:17.618455+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071597618455040,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 2,
+          "wave_zero_based": 13,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:33:19.434473+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071599434472960,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 2,
+          "wave_zero_based": 15,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:34:01.341484+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071641341484032,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 8,
+          "concurrency": 4,
+          "round": 2,
+          "wave_zero_based": 11,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:34:03.128474+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071643128474112,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 8,
+          "concurrency": 4,
+          "round": 2,
+          "wave_zero_based": 13,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:34:04.957466+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071644957465856,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 8,
+          "concurrency": 4,
+          "round": 2,
+          "wave_zero_based": 15,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:23.211495+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071903211494912,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 2,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:24.111525+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071904111525120,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 3,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:25.021530+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071905021529856,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 4,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:25.021971+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071905021970944,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 4,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:25.925465+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071905925465088,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 5,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:25.925910+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071905925910016,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 5,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:26.828474+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071906828474112,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 6,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:27.741470+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071907741470208,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 7,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:28.661502+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071908661501952,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 8,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:34.193506+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071914193506048,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 14,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:34.194174+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071914194173952,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 14,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:34.203499+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071914203499008,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 14,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:35.133491+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071915133490944,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 15,
+          "phase": "timed_retrieve"
+        }
+      ]
+    },
+    {
+      "message": "2026-12-12T18:38:35.135464+08:00 graid-spritz kernel: gd gdg0: SRaid setup cmd failed 9",
+      "timestamp_ns": 1797071915135463936,
+      "timed_wave_matches": [
+        {
+          "aio_max_mib": 1,
+          "concurrency": 4,
+          "round": 3,
+          "wave_zero_based": 15,
+          "phase": "timed_retrieve"
+        }
+      ]
+    }
+  ],
+  "resource_messages_by_case": {
+    "1m/C4/round2": 3,
+    "8m/C4/round2": 3,
+    "1m/C4/round3": 14
+  },
+  "kernel_event_interpretation": "20 SRaid setup cmd failed 9 messages during timed C4 reads: resource admission rejected before submission with fallback available. All reads completed and passed checksums. Counters do not prove a one-to-one message/fallback correspondence. No additional kernel events occurred during diagnostics.",
+  "incidental_writes": "8 MiB C4 round1 wave2 (zero-based) has 24576 global VD write bytes; all other timed waves have zero writes. Round retained. All read bytes match exactly; lookup/zeroing cause no reads.",
+  "harness_pause": "Initial schedule paused on the incidental-write zero assertion after three successful cases. Retained those cases and resumed remaining cases without retries or discarded results. Corrected post-processing extent phase to physical-minus-file offset and reused successful diagnostic IO.",
+  "final_state": "Protected container/A2 process identities, original MPS daemon/server/SM partitions, core/server hashes, Graid modules/parameters and graid/kvcache mount UUIDs unchanged. Graid active, RAID5 optimal, zero VD/SRAID/GPU inflight. No service restarts, array changes, default SO/config changes or GPU reset.",
+  "recommendation": "Keep the 8 MiB default for this workload. 1 MiB increases native IOCB count, VD requests and GPU routing while reducing throughput; the run does not isolate CPU overhead from fallback latency.",
+  "limits": [
+    "One healthy controller H100; peer/degraded/RAID6 hardware not exercised",
+    "Three rounds per case; C1 ranges overlap",
+    "Graid core remains prior DEBUG/SM90 build; native SO Release",
+    "Diagnostics separate from timed runs; observed peak AIO is not an admission cap",
+    "Global counters include recorded incidental writes",
+    "Cross-node P2P remains deferred"
+  ],
+  "evidence_root": "/tmp/graid-read-size-20261212/evidence"
+}

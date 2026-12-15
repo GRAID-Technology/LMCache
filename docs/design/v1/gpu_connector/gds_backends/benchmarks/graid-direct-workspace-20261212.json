@@ -1,0 +1,462 @@
+{
+  "date": "2026-12-12",
+  "host": "172.17.2.24",
+  "scope": "One controller H100; MPS unchanged; three-Phison RAID5 at /mnt/graid; GDS-only private 32 GiB slabs; common GDS interfaces/Python unchanged",
+  "lmcache_parent": "9c902f538",
+  "graid_parent": "90361f57e80621d970dc33537570a11da76edd34",
+  "baseline_so_sha256": "ac03f57aa4ebd549218cd667d806a16721780bf3e232ebc2b3a0db1aa6422f21",
+  "candidate_so_sha256": "f973928099c9eff1ca64950dd6611452d65ad0de89a1661b6ed391e141ed23b1",
+  "python_adapter_sha256": "5431a33625d949b273ecb62b575b49989218384696b9b54e69ee1f6703588614",
+  "native_workers": 8,
+  "mp_gpu_workers": 8,
+  "mp_cpu_workers": 4,
+  "request_bytes": 157286400,
+  "objects_per_request": 4,
+  "object_bytes": 39321600,
+  "requests_per_round": 64,
+  "rounds_per_configuration": 3,
+  "comparison": "Interleaved serialized baseline and direct-overlap candidate; all three rounds included; earlier copyback numbers are historical, not a matched speedup measurement",
+  "latency": "Mean public LMCache RETRIEVE RPC including native IO and KV scatter; population, lookup, destination zeroing and checksum excluded",
+  "throughput": "Logical payload bytes divided by sum of synchronized wave durations",
+  "qd": "Mean/max approximately 2 ms VD occupancy samples inside RETRIEVE wave timestamps; global device accounting",
+  "results": [
+    {
+      "variant": "retrieve-direct-baseline-20261212",
+      "concurrency": 1,
+      "requests": 192,
+      "mean_ms": 40.6942444839539,
+      "pooled_gib_s": 3.5919980880429563,
+      "wave_seconds": 7.829903945,
+      "qd_mean": 2.0602684947157957,
+      "qd_max": 14,
+      "qd_samples": 3501,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 40.006625136811635,
+          "gib_s": 3.6525222972519003,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 1.9530434782608697,
+          "qd_max": 14,
+          "qd_samples": 1150,
+          "routing": {
+            "gpu": 0,
+            "sraid": 8385,
+            "read_ios": 8385,
+            "read_ms": 7470,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 39.85568817188323,
+          "gib_s": 3.6689234443713814,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 2.1507449605609117,
+          "qd_max": 14,
+          "qd_samples": 1141,
+          "routing": {
+            "gpu": 0,
+            "sraid": 8385,
+            "read_ios": 8385,
+            "read_ms": 7963,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 42.22042014316685,
+          "gib_s": 3.46204249146327,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 2.0768595041322313,
+          "qd_max": 14,
+          "qd_samples": 1210,
+          "routing": {
+            "gpu": 0,
+            "sraid": 8385,
+            "read_ios": 8385,
+            "read_ms": 7900,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 0,
+        "sraid": 25155,
+        "read_ios": 25155,
+        "read_ms": 23333,
+        "missing": 0,
+        "gpu_percent": 0.0,
+        "mean_kernel_read_ms": 0.9275690717551183
+      }
+    },
+    {
+      "variant": "retrieve-direct-baseline-20261212",
+      "concurrency": 4,
+      "requests": 192,
+      "mean_ms": 85.03233974412676,
+      "pooled_gib_s": 5.928642567162899,
+      "wave_seconds": 4.74391898,
+      "qd_mean": 6.579170593779454,
+      "qd_max": 43,
+      "qd_samples": 2122,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 75.57557295149309,
+          "gib_s": 6.864496657004406,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 6.243862520458265,
+          "qd_max": 43,
+          "qd_samples": 611,
+          "routing": {
+            "gpu": 84,
+            "sraid": 8301,
+            "read_ios": 8385,
+            "read_ms": 11411,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 73.81153243477456,
+          "gib_s": 7.0173513409542005,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 6.18561872909699,
+          "qd_max": 40,
+          "qd_samples": 598,
+          "routing": {
+            "gpu": 104,
+            "sraid": 8281,
+            "read_ios": 8385,
+            "read_ms": 11302,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 105.70991384611261,
+          "gib_s": 4.590588162167308,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 7.061336254107339,
+          "qd_max": 41,
+          "qd_samples": 913,
+          "routing": {
+            "gpu": 56,
+            "sraid": 8329,
+            "read_ios": 8385,
+            "read_ms": 17150,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 244,
+        "sraid": 24911,
+        "read_ios": 25155,
+        "read_ms": 39863,
+        "missing": 0,
+        "gpu_percent": 0.969986086265156,
+        "mean_kernel_read_ms": 1.584694891671636
+      }
+    },
+    {
+      "variant": "retrieve-direct-workspace-20261212",
+      "concurrency": 1,
+      "requests": 192,
+      "mean_ms": 58.97288699331208,
+      "pooled_gib_s": 2.479936195467943,
+      "wave_seconds": 11.341017584,
+      "qd_mean": 53.49402078023917,
+      "qd_max": 132,
+      "qd_samples": 5101,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 57.32543212525343,
+          "gib_s": 2.551696944608149,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 45.127544910179644,
+          "qd_max": 115,
+          "qd_samples": 1670,
+          "routing": {
+            "gpu": 4771,
+            "sraid": 3614,
+            "read_ios": 8385,
+            "read_ms": 166701,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 62.83439452909079,
+          "gib_s": 2.327179323698171,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 71.85413200221852,
+          "qd_max": 132,
+          "qd_samples": 1803,
+          "routing": {
+            "gpu": 7371,
+            "sraid": 1014,
+            "read_ios": 8385,
+            "read_ms": 290842,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 56.758834325592034,
+          "gib_s": 2.5766041940941773,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 61440,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 41.742628992628994,
+          "qd_max": 115,
+          "qd_samples": 1628,
+          "routing": {
+            "gpu": 4417,
+            "sraid": 3977,
+            "read_ios": 8385,
+            "read_ms": 153614,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 16559,
+        "sraid": 8605,
+        "read_ios": 25155,
+        "read_ms": 611157,
+        "missing": 0,
+        "gpu_percent": 65.80432363694166,
+        "mean_kernel_read_ms": 24.295646988670246
+      }
+    },
+    {
+      "variant": "retrieve-direct-workspace-20261212",
+      "concurrency": 4,
+      "requests": 192,
+      "mean_ms": 135.07285882466627,
+      "pooled_gib_s": 4.12538481237497,
+      "wave_seconds": 6.817545824,
+      "qd_mean": 175.40503355704698,
+      "qd_max": 258,
+      "qd_samples": 2980,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 135.56742257969745,
+          "gib_s": 4.1313867737759145,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 176.3040404040404,
+          "qd_max": 257,
+          "qd_samples": 990,
+          "routing": {
+            "gpu": 7517,
+            "sraid": 868,
+            "read_ios": 8385,
+            "read_ms": 596643,
+            "missing": 0
+          }
+        },
+        {
+          "round": 2,
+          "mean_ms": 136.3624383302522,
+          "gib_s": 4.0777542083826175,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 176.0970297029703,
+          "qd_max": 257,
+          "qd_samples": 1010,
+          "routing": {
+            "gpu": 7623,
+            "sraid": 762,
+            "read_ios": 8385,
+            "read_ms": 602108,
+            "missing": 0
+          }
+        },
+        {
+          "round": 3,
+          "mean_ms": 133.2887155640492,
+          "gib_s": 4.168014537732388,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 173.78367346938776,
+          "qd_max": 258,
+          "qd_samples": 980,
+          "routing": {
+            "gpu": 7327,
+            "sraid": 1058,
+            "read_ios": 8385,
+            "read_ms": 578741,
+            "missing": 0
+          }
+        }
+      ],
+      "routing": {
+        "gpu": 22467,
+        "sraid": 2688,
+        "read_ios": 25155,
+        "read_ms": 1777492,
+        "missing": 0,
+        "gpu_percent": 89.31425163983303,
+        "mean_kernel_read_ms": 70.66157821506658
+      }
+    }
+  ],
+  "trace": {
+    "registrations": [
+      {
+        "fd": 72,
+        "gpu_base": 1099748605952,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x759dbf200000",
+        "length": 157286400,
+        "gpu": "0x1000e200000",
+        "fd": 72,
+        "map_offset": 0
+      },
+      {
+        "fd": 75,
+        "gpu_base": 13421772800,
+        "cuda_length": 270532608,
+        "map_length": 268435456,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x759daf200000",
+        "length": 268435456,
+        "gpu": "0x320000000",
+        "fd": 75,
+        "map_offset": 0
+      },
+      {
+        "fd": 80,
+        "gpu_base": 129319317798912,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x759da5c00000",
+        "length": 157286400,
+        "gpu": "0x759d80000000",
+        "fd": 80,
+        "map_offset": 0
+      },
+      {
+        "fd": 85,
+        "gpu_base": 129318780928000,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x759d56a00000",
+        "length": 157286400,
+        "gpu": "0x759d60000000",
+        "fd": 85,
+        "map_offset": 0
+      },
+      {
+        "fd": 90,
+        "gpu_base": 129317707186176,
+        "cuda_length": 157286400,
+        "map_length": 157286400,
+        "map_offset": 0
+      },
+      {
+        "kind": "alias",
+        "host": "0x759d4d400000",
+        "length": 157286400,
+        "gpu": "0x759d20000000",
+        "fd": 90,
+        "map_offset": 0
+      }
+    ],
+    "mapped": 176,
+    "direct_gpu_matches": 176,
+    "completed": 176,
+    "matched_bytes": 1258291200,
+    "completed_bytes": 1258291200,
+    "read_iocbs_requested": 176,
+    "read_iocbs_accepted": 176,
+    "read_submit_errors": 0,
+    "read_submit_eagain": 0,
+    "pending_submissions": 0,
+    "file_offset_shift": 0,
+    "peak_by_caller_stream": {
+      "759dd02047e0": 20,
+      "759dd01eef30": 18,
+      "759dd0207c70": 17,
+      "759dd0215960": 19
+    },
+    "global_peak": 73,
+    "uncompleted": 0,
+    "errors": []
+  },
+  "trace_native_calls": 104,
+  "correctness": "All 768 timed retrieves and 8 separate profiled retrieves passed full-hit and checksum checks; direct smoke covered disjoint reads, intervening A consumer, overlapping destinations, same-/earlier-cross-stream writes and unwritten zeroes; clean drain",
+  "validation": {
+    "native_suites": 11,
+    "python_passed": 151,
+    "python_skipped": 7,
+    "asan_ubsan": "focused directread passed; detect_leaks=0",
+    "tsan": "focused directread passed with non-PIE executable; initial PIE TSAN startup failed on host mapping layout",
+    "docs": "Sphinx HTML build succeeded with same 20 existing warnings; not warning-free"
+  },
+  "limits": [
+    "Caller must reserve DMA-ready destinations before submission; arbitrary prior GPU work touching those ranges is outside independent-read contract",
+    "GPU route counters count requests, not bytes; C1 candidate round3 had 61,440 unattributed write bytes and 9 extra route-counter requests",
+    "Baseline C4 round means varied from 73.812 to 105.710 ms; all included. Candidate C4 133.289 to 136.362 ms",
+    "New peer/degraded paths have CPU boundary coverage; no two-H100 or degraded/RAID6 hardware qualification in this run",
+    "Higher GPU routing and kernel read time are consistent with SRAID overflow costs; no controlled attribution of GPU queue vs remaining GPU/CPU overhead",
+    "No installed serving SO replacement, service/MPS restart, array change, A2/scada action or cross-node P2P test"
+  ],
+  "evidence_root": "/tmp/retrieve-direct-workspace-results-20261212",
+  "node_evidence": [
+    "/root/retrieve-direct-baseline-20261212",
+    "/root/retrieve-direct-workspace-20261212"
+  ]
+}

@@ -1,0 +1,410 @@
+{
+  "date": "2026-12-11",
+  "host": "172.17.2.24",
+  "scope": "One controller H100; MPS; existing three-Phison RAID5 at /mnt/graid; private 32 GiB GDS-only slab per round; common GDS interface and Python unchanged",
+  "parent_lmcache_commit": "9c902f538",
+  "parent_graid_commit": "90361f57e80621d970dc33537570a11da76edd34",
+  "baseline_so_sha256": "ac03f57aa4ebd549218cd667d806a16721780bf3e232ebc2b3a0db1aa6422f21",
+  "candidate_so_sha256": "1022c05a2ca368719d3228dd77f389c28e8420242049647c3f05a8fa6ecba555",
+  "python_adapter_sha256": "5431a33625d949b273ecb62b575b49989218384696b9b54e69ee1f6703588614",
+  "payload_bytes_per_request": 157286400,
+  "objects_per_request": 4,
+  "object_bytes": 39321600,
+  "rounds_per_configuration": 3,
+  "requests_per_round": 64,
+  "native_workers": 8,
+  "mp_gpu_workers": 8,
+  "mp_cpu_workers": 4,
+  "comparison": "Post-recovery baseline and candidate rounds interleaved; earlier baseline and failed candidate excluded",
+  "latency": "Mean public LMCache RETRIEVE API including RPC, native IO and KV scatter; setup, population, lookup, zeroing and checksums excluded",
+  "throughput": "Logical payload divided by sum of synchronized wave durations",
+  "qd": "Mean/max of approximately 2 ms VD occupancy samples with timestamps inside RETRIEVE waves",
+  "results": [
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 1,
+      "requests": 192,
+      "mean_ms": 41.62283522509824,
+      "pooled_gib_s": 3.5109939568390014,
+      "wave_seconds": 8.010552096000001,
+      "qd_mean": 1.8403648802736603,
+      "qd_max": 14,
+      "qd_samples": 3508,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 41.89971923642588,
+          "gib_s": 3.4875790117163246,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 1.9700499168053245,
+          "qd_max": 14,
+          "qd_samples": 1202
+        },
+        {
+          "round": 2,
+          "mean_ms": 42.06738280754507,
+          "gib_s": 3.4752180635576213,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 1.9950372208436724,
+          "qd_max": 14,
+          "qd_samples": 1209
+        },
+        {
+          "round": 3,
+          "mean_ms": 40.901403631323774,
+          "gib_s": 3.5717435488650056,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 1.527803099361896,
+          "qd_max": 14,
+          "qd_samples": 1097
+        }
+      ]
+    },
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 4,
+      "requests": 192,
+      "mean_ms": 79.0826913177322,
+      "pooled_gib_s": 6.586380791677365,
+      "wave_seconds": 4.270175213,
+      "qd_mean": 6.722425509670674,
+      "qd_max": 53,
+      "qd_samples": 1913,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 77.31073240302067,
+          "gib_s": 6.782538046659834,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 6.9188311688311686,
+          "qd_max": 42,
+          "qd_samples": 616
+        },
+        {
+          "round": 2,
+          "mean_ms": 78.73342474977107,
+          "gib_s": 6.536511724232906,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 6.846986089644513,
+          "qd_max": 53,
+          "qd_samples": 647
+        },
+        {
+          "round": 3,
+          "mean_ms": 81.20391680040484,
+          "gib_s": 6.449069694146194,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 24576,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 6.412307692307692,
+          "qd_max": 42,
+          "qd_samples": 650
+        }
+      ]
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 1,
+      "requests": 192,
+      "mean_ms": 60.20022077427711,
+      "pooled_gib_s": 2.429795610250698,
+      "wave_seconds": 11.575047663,
+      "qd_mean": 36.796150144369584,
+      "qd_max": 119,
+      "qd_samples": 5195,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 60.19471536092169,
+          "gib_s": 2.4308087694839347,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 40.50429799426934,
+          "qd_max": 119,
+          "qd_samples": 1745
+        },
+        {
+          "round": 2,
+          "mean_ms": 59.90378381284245,
+          "gib_s": 2.4419872731765886,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 35.44314868804665,
+          "qd_max": 107,
+          "qd_samples": 1715
+        },
+        {
+          "round": 3,
+          "mean_ms": 60.5021631490672,
+          "gib_s": 2.416722792464943,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 34.40403458213257,
+          "qd_max": 113,
+          "qd_samples": 1735
+        }
+      ]
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 4,
+      "requests": 192,
+      "mean_ms": 137.26783466821266,
+      "pooled_gib_s": 4.045374672517859,
+      "wave_seconds": 6.952384457999999,
+      "qd_mean": 164.24483775811208,
+      "qd_max": 256,
+      "qd_samples": 3051,
+      "rounds": [
+        {
+          "round": 1,
+          "mean_ms": 136.84080024995637,
+          "gib_s": 4.021987172096074,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 164.7384916748286,
+          "qd_max": 256,
+          "qd_samples": 1021
+        },
+        {
+          "round": 2,
+          "mean_ms": 139.8775900952387,
+          "gib_s": 3.9684055285900675,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 165.54370797310278,
+          "qd_max": 256,
+          "qd_samples": 1041
+        },
+        {
+          "round": 3,
+          "mean_ms": 135.08511365944287,
+          "gib_s": 4.149997756168147,
+          "wave_read_bytes": 10066329600,
+          "wave_write_bytes": 0,
+          "lookup_read_bytes": 0,
+          "zero_read_bytes": 0,
+          "qd_mean": 162.3680485338726,
+          "qd_max": 256,
+          "qd_samples": 989
+        }
+      ]
+    }
+  ],
+  "routing": [
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 1,
+      "gpu": 0,
+      "sraid": 25155,
+      "gpu_request_pct": 0.0,
+      "read_ios": 25155,
+      "read_ms": 23259,
+      "block_mean_read_ms": 0.9246273106738223
+    },
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 4,
+      "gpu": 471,
+      "sraid": 24690,
+      "gpu_request_pct": 1.8719446762847263,
+      "read_ios": 25155,
+      "read_ms": 36160,
+      "block_mean_read_ms": 1.4374875770224607
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 1,
+      "gpu": 12549,
+      "sraid": 12606,
+      "gpu_request_pct": 49.88670244484198,
+      "read_ios": 25155,
+      "read_ms": 431874,
+      "block_mean_read_ms": 17.168515205724507
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 4,
+      "gpu": 21121,
+      "sraid": 4034,
+      "gpu_request_pct": 83.96342675412443,
+      "read_ios": 25155,
+      "read_ms": 1672377,
+      "block_mean_read_ms": 66.48288610614192
+    }
+  ],
+  "routing_rounds": [
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 1,
+      "round": 1,
+      "gpu": 0,
+      "sraid": 8385,
+      "read_ios": 8385,
+      "read_ms": 7834
+    },
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 1,
+      "round": 2,
+      "gpu": 0,
+      "sraid": 8385,
+      "read_ios": 8385,
+      "read_ms": 7951
+    },
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 1,
+      "round": 3,
+      "gpu": 0,
+      "sraid": 8385,
+      "read_ios": 8385,
+      "read_ms": 7474
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 1,
+      "round": 1,
+      "gpu": 4533,
+      "sraid": 3852,
+      "read_ios": 8385,
+      "read_ms": 157794
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 1,
+      "round": 2,
+      "gpu": 4031,
+      "sraid": 4354,
+      "read_ios": 8385,
+      "read_ms": 138490
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 1,
+      "round": 3,
+      "gpu": 3985,
+      "sraid": 4400,
+      "read_ios": 8385,
+      "read_ms": 135590
+    },
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 4,
+      "round": 1,
+      "gpu": 155,
+      "sraid": 8230,
+      "read_ios": 8385,
+      "read_ms": 11816
+    },
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 4,
+      "round": 2,
+      "gpu": 159,
+      "sraid": 8226,
+      "read_ios": 8385,
+      "read_ms": 12192
+    },
+    {
+      "variant": "retrieve-read-ahead-recovery-baseline-20261211",
+      "concurrency": 4,
+      "round": 3,
+      "gpu": 157,
+      "sraid": 8234,
+      "read_ios": 8385,
+      "read_ms": 12152
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 4,
+      "round": 1,
+      "gpu": 7069,
+      "sraid": 1316,
+      "read_ios": 8385,
+      "read_ms": 564796
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 4,
+      "round": 2,
+      "gpu": 7211,
+      "sraid": 1174,
+      "read_ios": 8385,
+      "read_ms": 575690
+    },
+    {
+      "variant": "retrieve-read-ahead-fixed-20261211",
+      "concurrency": 4,
+      "round": 3,
+      "gpu": 6841,
+      "sraid": 1544,
+      "read_ios": 8385,
+      "read_ms": 531891
+    }
+  ],
+  "routing_limits": "Global fast counters bracket wave samples; counts are requests,not bytes; baselineC4r3 includes24KiB incidental writes. Block means are read_ms/read_ios including queueing; no fixed-route causal isolation.",
+  "trace": {
+    "read_aio_mapped": 176,
+    "ambiguous": [],
+    "peak_by_caller_stream": {
+      "7cc3cc207c60": 11,
+      "7cc3cc2047d0": 13,
+      "7cc3cc1eef20": 14,
+      "7cc3cc215950": 12
+    },
+    "global_peak": 43,
+    "uncompleted": 0,
+    "kernel_read_submissions": 176,
+    "kernel_read_completions": 176,
+    "read_iocbs_requested": 176,
+    "read_iocbs_accepted": 176,
+    "read_submit_errors": 0,
+    "read_submit_eagain": 0,
+    "read_bytes": 1258291200,
+    "profile_requests": 8,
+    "concurrency": 4,
+    "qualifier": "Separate diagnostic profile; excluded from timings"
+  },
+  "tests": {
+    "native_ctest_suites_passed": 11,
+    "python_tests_passed": 151,
+    "python_hardware_optin_skipped": 7,
+    "sanitizers": "Focused TSAN and ASAN/UBSAN passed; leak detection not claimed",
+    "same_stream_gpu_correctness": "Disjoint/overlapping destinations, intermediate GPU consumers, same-/cross-stream write ordering and unwritten zeroes passed",
+    "timed_retrieves_checked": 768,
+    "two_gpu_and_degraded_hardware": "Not rerun",
+    "docs_build": "Sphinx completed with 20 existing warnings including external inventory fetch and duplicate labels"
+  },
+  "safety": "Owned GPU read-ahead windows; CPU validity metadata; caller input validation+write epoch refresh; copyback/finalGPUevent before reuse; uncertainDMA retains leases",
+  "regression": "Correct overlap but higher latency/lower throughput at both tested concurrency levels; extra GPUcopy plus much greater GPUqueuefallback; productionSO not replaced",
+  "recovery": "Initial GPU-work-readiness variant stalled at C4 and is excluded from results. User-approved Graid stop and H100 MPS namespace restart recovered it; XFS read-only check passed and the same UUID was remounted.",
+  "final_state": "RAID5 optimal; no benchmark GPU processes; MPS and Graid running; A2/scada/kvcache states unchanged; cross-node P2P deferred",
+  "unattributed_writes_bytes": 24576
+}

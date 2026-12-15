@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-11",
+  "scope": "Healthy RAID5, controller-local single-H100 LMCache MP STORE; no vLLM",
+  "workload": {
+    "host": "172.17.2.24",
+    "gpus": 1,
+    "mps_enabled": true,
+    "storage": "Three-Phison RAID5 on /mnt/graid",
+    "native_workers": 8,
+    "mp_gpu_workers": 8,
+    "mp_cpu_workers": 4,
+    "slab_bytes": 34359738368,
+    "payload_bytes_per_store": 157286400,
+    "objects_per_store": 4,
+    "object_bytes": 39321600,
+    "requests_per_round": 64,
+    "rounds_per_configuration": 3,
+    "concurrency": [
+      1,
+      4
+    ],
+    "timing": "Barrier-released STORE waves; fill and reference checksum before each wave; full warm lookup, retrieve and checksum after each wave",
+    "latency": "Arithmetic mean API latency over 192 STOREs per row",
+    "throughput": "Total logical payload divided by summed STORE-wave duration; excludes setup/prewarm and validation",
+    "queue_depth": "Approximately 2 ms VD samples; include only intervals entirely inside STORE waves"
+  },
+  "artifacts": {
+    "baseline_so_sha256": "5bb4f99bee3d2803241e12fcb7d2df014a9da8a56f90b456ca2b9d9d56f85e1b",
+    "pooled_so_sha256": "ac03f57aa4ebd549218cd667d806a16721780bf3e232ebc2b3a0db1aa6422f21",
+    "unchanged_python_adapter_sha256": "5431a33625d949b273ecb62b575b49989218384696b9b54e69ee1f6703588614"
+  },
+  "results": [
+    {
+      "variant": "baseline",
+      "root": "/root/store-only-pooling-baseline-20261211",
+      "concurrency": 1,
+      "stores": 192,
+      "mean_api_ms": 34.08392504115909,
+      "pooled_wave_gib_s": 4.282907303835877,
+      "wave_seconds": 6.566801008,
+      "vd_reads": 0,
+      "vd_writes": 30198988800,
+      "qd_mean": 1.6343042071197411,
+      "qd_max": 14,
+      "qd_samples": 2781,
+      "rounds": [
+        {
+          "label": "c1r1",
+          "mean_ms": 34.57479923235951,
+          "wave_gib_s": 4.223436683491433,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 1.6036131774707758,
+          "qd_max": 13,
+          "qd_samples": 941
+        },
+        {
+          "label": "c1r2",
+          "mean_ms": 32.798578408801404,
+          "wave_gib_s": 4.4467852068800795,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 1.5813692480359147,
+          "qd_max": 11,
+          "qd_samples": 891
+        },
+        {
+          "label": "c1r3",
+          "mean_ms": 34.87839748231636,
+          "wave_gib_s": 4.187548360460581,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 1.714436248682824,
+          "qd_max": 14,
+          "qd_samples": 949
+        }
+      ]
+    },
+    {
+      "variant": "baseline",
+      "root": "/root/store-only-pooling-baseline-20261211",
+      "concurrency": 4,
+      "stores": 192,
+      "mean_api_ms": 96.58176648129786,
+      "pooled_wave_gib_s": 5.774092456771745,
+      "wave_seconds": 4.870895333,
+      "vd_reads": 0,
+      "vd_writes": 30199054336,
+      "qd_mean": 2.5225563909774436,
+      "qd_max": 30,
+      "qd_samples": 2128,
+      "rounds": [
+        {
+          "label": "c4r1",
+          "mean_ms": 96.15466026934882,
+          "wave_gib_s": 5.759642400114684,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066378752,
+          "qd_mean": 2.5014005602240896,
+          "qd_max": 23,
+          "qd_samples": 714
+        },
+        {
+          "label": "c4r2",
+          "mean_ms": 97.37939860679035,
+          "wave_gib_s": 5.714203224265653,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 2.239221140472879,
+          "qd_max": 17,
+          "qd_samples": 719
+        },
+        {
+          "label": "c4r3",
+          "mean_ms": 96.21124056775443,
+          "wave_gib_s": 5.850082768749438,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066345984,
+          "qd_mean": 2.837410071942446,
+          "qd_max": 30,
+          "qd_samples": 695
+        }
+      ]
+    },
+    {
+      "variant": "pooled",
+      "root": "/root/store-only-pooling-replacement-20261211",
+      "concurrency": 1,
+      "stores": 192,
+      "mean_api_ms": 34.434408233816306,
+      "pooled_wave_gib_s": 4.241038515184215,
+      "wave_seconds": 6.631630413,
+      "vd_reads": 0,
+      "vd_writes": 30199050240,
+      "qd_mean": 1.4378127233738385,
+      "qd_max": 15,
+      "qd_samples": 2798,
+      "rounds": [
+        {
+          "label": "c1r1",
+          "mean_ms": 34.330187994783046,
+          "wave_gib_s": 4.254033762162776,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066391040,
+          "qd_mean": 1.4383116883116882,
+          "qd_max": 15,
+          "qd_samples": 924
+        },
+        {
+          "label": "c1r2",
+          "mean_ms": 34.88444117556355,
+          "wave_gib_s": 4.186918581569362,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 1.4145299145299146,
+          "qd_max": 11,
+          "qd_samples": 936
+        },
+        {
+          "label": "c1r3",
+          "mean_ms": 34.08859553110233,
+          "wave_gib_s": 4.283319816927393,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 1.4605543710021323,
+          "qd_max": 14,
+          "qd_samples": 938
+        }
+      ]
+    },
+    {
+      "variant": "pooled",
+      "root": "/root/store-only-pooling-replacement-20261211",
+      "concurrency": 4,
+      "stores": 192,
+      "mean_api_ms": 87.51665889455278,
+      "pooled_wave_gib_s": 6.401321394060413,
+      "wave_seconds": 4.393624108,
+      "vd_reads": 0,
+      "vd_writes": 30199029760,
+      "qd_mean": 3.413381742738589,
+      "qd_max": 28,
+      "qd_samples": 1928,
+      "rounds": [
+        {
+          "label": "c4r1",
+          "mean_ms": 89.0899925143458,
+          "wave_gib_s": 6.31562638958517,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 3.31924882629108,
+          "qd_max": 28,
+          "qd_samples": 639
+        },
+        {
+          "label": "c4r2",
+          "mean_ms": 84.05374083849892,
+          "wave_gib_s": 6.692103789794269,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066329600,
+          "qd_mean": 3.8208,
+          "qd_max": 26,
+          "qd_samples": 625
+        },
+        {
+          "label": "c4r3",
+          "mean_ms": 89.4062433308136,
+          "wave_gib_s": 6.215582142081821,
+          "vd_read_bytes": 0,
+          "vd_write_bytes": 10066370560,
+          "qd_mean": 3.1204819277108435,
+          "qd_max": 22,
+          "qd_samples": 664
+        }
+      ]
+    }
+  ],
+  "separate_profile": {
+    "stores": 8,
+    "concurrency": 4,
+    "excluded_from_timings": true,
+    "baseline": {
+      "native_entries": 200,
+      "native_write_entries": 96,
+      "peak_native_entries": 4,
+      "peak_write_aios": 22,
+      "nested_cuda_stream_creates": 1392,
+      "nested_cuda_event_creates": 4176
+    },
+    "pooled": {
+      "native_entries": 200,
+      "native_write_entries": 96,
+      "peak_native_entries": 4,
+      "peak_write_aios": 31,
+      "nested_cuda_stream_creates": 0,
+      "nested_cuda_event_creates": 0,
+      "nested_cuda_stream_destroys": 0,
+      "nested_cuda_event_destroys": 0,
+      "setup_other_cuda_stream_creates": 681,
+      "setup_other_cuda_event_creates": 2720
+    },
+    "unmatched_events": 0,
+    "all_readbacks_passed": true,
+    "source_directories": [
+      "/root/store-only-pooling-baseline-20261211/c4profile",
+      "/root/store-only-pooling-replacement-20261211/c4profile"
+    ]
+  },
+  "validation": {
+    "matched_store_readbacks_passed": 768,
+    "partial_rmw_iterations_passed": 16,
+    "partial_rmw": "16 KiB A write, 4 KiB B overwrite at +4 KiB, 16 KiB read verifies both A neighbors and B",
+    "native_ctest_suites_passed": 10,
+    "python_tests_passed": 151,
+    "python_hardware_tests_skipped": 7,
+    "focused_sanitizers_passed": [
+      "ThreadSanitizer",
+      "AddressSanitizer",
+      "UndefinedBehaviorSanitizer"
+    ],
+    "leak_check": "Unavailable under ptrace; no leak-check pass claimed",
+    "post_run": "No test processes; original MPS/Graid and protected A2/scada containers and mount UUIDs unchanged"
+  },
+  "limits": [
+    "Sequential runs, not an inference TTFT benchmark or a universal performance guarantee",
+    "Setup/prewarm and profiled runs excluded from STORE timings",
+    "Initial 95553be0 partial-pooling artifact excluded because receipt ownership prevented actual reuse",
+    "Cross-node P2P testing deferred; installed serving deployment not replaced"
+  ]
+}
