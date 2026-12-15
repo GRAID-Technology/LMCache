@@ -38,3 +38,6 @@ configured. General lookup and transfer code contain no backend-name checks
 or filesystem offsets. Unsupported
 providers retain normal LOOKUP and RETRIEVE behavior. The EventBus remains optional
 telemetry and is never an ownership signal.
+
+See [the Graid preparation contract](../gpu_connector/gds_backends/graid-lookup-prefetch.md)
+for signatures, resource budgets, sequence diagram and validation evidence.
