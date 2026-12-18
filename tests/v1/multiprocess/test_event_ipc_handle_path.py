@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
+import errno
 import inspect
 
 # Third Party
@@ -189,14 +190,28 @@ def test_worker_exports_events_through_platform_backend(
     assert all(call[-1] == device for call in backend.calls[3:])
 
 
+@pytest.mark.parametrize("result", [None, 4096, 2048, -errno.EIO])
 def test_server_store_and_retrieve_delegate_event_ordering(
     monkeypatch: pytest.MonkeyPatch,
+    result: int | None,
 ) -> None:
-    """Server imports, waits, records, and exports through the event backend."""
+    """Validate GDS I/O after stream completion and before publishing success."""
     # First Party
+    from lmcache.v1.gpu_connector.gds_backends.base import Submission
+    from lmcache.v1.gpu_connector.gds_context import GDSCompletion
     from lmcache.v1.multiprocess.modules import lmcache_driven_transfer
+    from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
 
-    backend = _FakeEventBackend()
+    submissions: list[Submission] = []
+
+    class CompletionEventBackend(_FakeEventBackend):
+        def synchronize_event(self, event: object, device: object) -> None:
+            super().synchronize_event(event, device)
+            for submission in submissions:
+                submission.result.value = cast(int, result)
+            submissions.clear()
+
+    backend = CompletionEventBackend()
 
     def unexpected_backend_lookup(_device: object) -> _FakeEventBackend:
         raise AssertionError("server should reuse the registered event backend")
@@ -233,6 +248,38 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     )
 
     storage_manager = _FakeStorageManager()
+    obj_key = object()
+    obj = MagicMock()
+    keys = [obj_key] if result is not None else []
+    if keys:
+        monkeypatch.setattr(
+            storage_manager, "reserve_write", lambda *args: {obj_key: obj}
+        )
+        monkeypatch.setattr(
+            storage_manager, "unsafe_read", lambda *args, **kwargs: (keys, [obj])
+        )
+        obj.get_size.return_value = 4096
+        obj.get_l1_manager.return_value = 1
+
+    def submit(*args: object) -> GDSCompletion:
+        submission = Submission(4096, 0, 0)
+        submissions.append(submission)
+        return GDSCompletion(((submission, 4096),))
+
+    monkeypatch.setattr(
+        nvme_dma,
+        "get_l1_gds_context",
+        lambda owner: SimpleNamespace(transfer_async=submit),
+    )
+
+    def copy(ids: object, objects: list[object], **kwargs: Any) -> None:
+        if objects:
+            nvme_dma.NvmeDmaEngine().stage(
+                cast(Any, objects),
+                [torch.empty(4096, dtype=torch.uint8)],
+                kwargs["direction"],
+            )
+
     callbacks: list[tuple[str, object]] = []
     monkeypatch.setattr(
         lmcache_driven_transfer,
@@ -256,7 +303,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
             publish_on_stream=lambda stream, event: None,
             has_subscribers=lambda event_type: False,
         ),
-        resolve_obj_keys=lambda key, group_ids: [[]],
+        resolve_obj_keys=lambda key, group_ids: [keys],
     )
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(
         cast(Any, server_context)
@@ -277,7 +324,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
             ),
         ),
         calculate_num_blocks=lambda chunk_size, group_idx: 1,
-        transfer_object_group=lambda *args, **kwargs: None,
+        transfer_object_group=copy,
     )
     entry = lmcache_driven_transfer.ContextEntry(
         cache_context=cast(Any, cache_context),
@@ -294,16 +341,18 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         request_id="request",
         cache_salt="",
         worker_id=0,
+        end=1,
         has_unfull_chunk=lambda chunk_size: False,
     )
 
-    assert module.store(key, 1, [[]], b"store-producer") == (
+    block_ids = [[1] if keys else []]
+    assert module.store(key, 1, block_ids, b"store-producer") == (
         b"completion-handle",
-        True,
+        result is None or result == 4096,
     )
-    assert module.retrieve(key, 1, [[]], b"retrieve-producer") == (
+    assert module.retrieve(key, 1, block_ids, b"retrieve-producer") == (
         b"completion-handle",
-        False,
+        result == 4096,
     )
 
     imported_handles = [call[1] for call in backend.calls if call[0] == "import"]
@@ -314,19 +363,33 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     # Each import is held and its release is queued on the transfer stream
     # right behind the wait; the callback payload decodes as registered.
     assert held == [("remote", handle) for handle in imported_handles]
-    assert callbacks == [
+    release_callbacks = [
+        (kind, payload)
+        for kind, payload in callbacks
+        if kind == "release_imported_event"
+    ]
+    assert release_callbacks == [
         ("release_imported_event", (1, 0)),
         ("release_imported_event", (1, 1)),
     ]
-    for kind, payload in callbacks:
+    if keys:
+        assert [kind for kind, _ in callbacks] == [
+            "release_imported_event",
+            "finish_write" if result == 4096 else "abort_write",
+            "release_imported_event",
+            "finish_read_by_owner",
+        ]
+    for kind, payload in release_callbacks:
         decoder = msgspec.msgpack.Decoder(type=_NoopDispatcher.payload_types[kind])
         module._release_imported_event(decoder.decode(msgspec.msgpack.encode(payload)))
     assert released == [0, 1]
     assert sum(call[0] == "record" for call in backend.calls) == 2
     assert sum(call[0] == "export" for call in backend.calls) == 2
-    for index, call in enumerate(backend.calls):
-        if call[0] == "export":
-            assert backend.calls[index - 1][0] == "record"
+    assert [
+        call[0]
+        for call in backend.calls
+        if call[0] in ("record", "synchronize", "export")
+    ] == (["record", "synchronize", "export"] if keys else ["record", "export"]) * 2
 
 
 def test_handle_path_has_no_musa_specific_imports_or_branches() -> None:

@@ -28,6 +28,7 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
 )
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
+from lmcache.v1.gpu_connector.gds_context import GDSCompletion
 from lmcache.v1.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -49,6 +50,9 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     split_unfull_chunk_block_ids,
     transfer_unfull_chunk,
     trim_and_stage_unfull_chunk_block_ids,
+)
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
+    collect_gds_completions,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.rocm_host_event_wait import (
@@ -185,6 +189,37 @@ def _fold_shard_replication_desc(
             for g, r in zip(object_groups, replicas, strict=True)
         ),
     )
+
+
+def _gds_transfer_succeeded(
+    completions: list[GDSCompletion],
+    event_backend: EventIPCBackend,
+    event: object,
+    device: torch.device,
+) -> bool:
+    """Check queued storage results once the request's event completes.
+
+    Args:
+        completions: Receipts accumulated for this request.
+        event_backend: Backend owning the recorded completion event.
+        event: Event recorded on the stream issuing the transfers.
+        device: Device on which the event was recorded.
+
+    Returns:
+        Whether every GDS segment completed in full.
+    """
+    if not completions:
+        return True
+
+    try:
+        # Wait once per request so the native backend can overlap submissions.
+        event_backend.synchronize_event(event, device)
+        for receipt in completions:
+            receipt.validate()
+    except (OSError, RuntimeError):
+        logger.exception("GDS transfer completion failed")
+        return False
+    return True
 
 
 @dataclass
@@ -781,6 +816,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with (
             torch_dev.device(cache_context.device),
             torch_dev.stream(cache_context.stream),
+            collect_gds_completions() as gds_completions,
         ):
             event = event_backend.create_event(cache_context.device)
 
@@ -941,6 +977,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 logger.exception("Cannot store keys due to exception")
             finally:
                 event_backend.record_event(event, cache_context.stream)
+                if store_succeeded:
+                    store_succeeded = _gds_transfer_succeeded(
+                        gds_completions, event_backend, event, cache_context.device
+                    )
                 # Fail closed: commit the reserved objects only when every chunk
                 # copied successfully; otherwise the whole store is skipped.
                 stored_count = len(all_dict) if store_succeeded else 0
@@ -1178,6 +1218,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with (
             torch_dev.device(cache_context.device),
             torch_dev.stream(cache_context.stream),
+            collect_gds_completions() as gds_completions,
         ):
             event = event_backend.create_event(cache_context.device)
 
@@ -1309,16 +1350,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 retrieve_succeeded = False
             finally:
                 event_backend.record_event(event, cache_context.stream)
+                if retrieve_succeeded:
+                    retrieve_succeeded = _gds_transfer_succeeded(
+                        gds_completions, event_backend, event, cache_context.device
+                    )
                 if retained_keys:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
                         "finish_read_by_owner",
                         read_completion,
                     )
+                retrieved_count = len(prefetched_keys) if retrieve_succeeded else 0
                 num_tokens = (
                     num_chunks * self._ctx.chunk_size
                     + (key.end % self._ctx.chunk_size if unfull_obj_keys else 0)
-                    if len(prefetched_keys) == expected_retained
+                    if retrieve_succeeded and retrieved_count == expected_retained
                     else 0
                 )
                 self._ctx.event_bus.publish_on_stream(
@@ -1327,12 +1373,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         event_type=EventType.MP_RETRIEVE_END,
                         session_id=key.request_id,
                         metadata={
-                            "retrieved_count": len(prefetched_keys),
+                            "retrieved_count": retrieved_count,
                             "device": str(cache_context.device),
                             "engine_id": instance_id,
                             "model_name": model_name,
                             "cache_salt": key.cache_salt,
-                            "total_bytes": total_bytes,
+                            "total_bytes": total_bytes if retrieve_succeeded else 0,
                             "num_tokens": num_tokens,
                             "transfer_key": transfer_key,
                         },
