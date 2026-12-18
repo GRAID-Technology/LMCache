@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Sequence
+from contextvars import ContextVar
 
 # First Party
 from lmcache.v1.distributed.config import L1ManagerConfig, ShadowL1ManagerConfig
@@ -11,6 +12,12 @@ from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l1_manager.gds import GdsL1Manager
 from lmcache.v1.distributed.l1_manager.shadow import ShadowL1Manager
+
+# A slab alone cannot distinguish dedicated staging from a tensor shared
+# with host transfers. Scope this setup fact to synchronous construction.
+dedicated_gds_staging: ContextVar[bool] = ContextVar(
+    "dedicated_gds_staging", default=False
+)
 
 
 def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
@@ -59,6 +66,9 @@ def create_l1_managers(configs: Sequence[L1ManagerConfig]) -> list[L1ManagerInte
         managers, so device aliases resolve the way the allocator sees them.
     """
     created: list[L1ManagerInterface] = []
+    token = dedicated_gds_staging.set(
+        len(configs) == 1 and configs[0].gds_l1_config is not None
+    )
     try:
         for config in configs:
             memory = config.memory_config
@@ -76,4 +86,6 @@ def create_l1_managers(configs: Sequence[L1ManagerConfig]) -> list[L1ManagerInte
         for manager in reversed(created):
             manager.close()
         raise
+    finally:
+        dedicated_gds_staging.reset(token)
     return created

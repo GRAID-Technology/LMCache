@@ -766,3 +766,28 @@ def test_stripe_alignment_across_staging_and_registration(
     finally:
         ctx.close()
     assert gds_context.get_gds_object_alignment() == 1
+
+
+def test_deregister_retries_partial_cleanup(
+    monkeypatch: pytest.MonkeyPatch, backend: Mock
+) -> None:
+    """Retry buffer and stream teardown without unregistering any region twice."""
+    _use_fake_stream(monkeypatch, 7)
+    monkeypatch.setattr(gds_context.platform_stream, "synchronize_stream", Mock())
+    monkeypatch.setattr(gds_context.platform_stream, "synchronize_device", Mock())
+    ctx = GDSContext(backend)
+    ctx.initialize(GdsL1Config("/test", 32 << 20))
+    buf = torch.empty(17 << 20, dtype=torch.uint8)
+    ctx.register_gpu_buffer(buf)
+    backend.deregister_buffer.side_effect = [None, OSError("region busy"), None]
+    backend.deregister_stream.side_effect = [OSError("stream busy"), None]
+    with pytest.raises(OSError, match="region busy"):
+        ctx.deregister_gpu_buffer(buf)
+    with pytest.raises(OSError, match="stream busy"):
+        ctx.deregister_gpu_buffer(buf)
+    ctx.deregister_gpu_buffer(buf)
+    ctx.close()
+    assert [
+        call.args[0].numel() for call in backend.deregister_buffer.call_args_list
+    ] == [16 << 20, 1 << 20, 1 << 20]
+    assert backend.deregister_stream.call_count == 2

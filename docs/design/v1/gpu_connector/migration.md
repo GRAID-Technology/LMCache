@@ -65,3 +65,19 @@ MP startup creates the provider only for enabled demotion and passes it into
 StorageManager. An ExitStack closes an unadopted provider if manager startup
 fails. After adoption, StorageManager shuts down the worker and provider before
 closing L1 managers.
+
+## Opt-in Graid readback
+
+On a 5+1 Graid RAID5 XFS volume with 4 KiB strips, select the controller GPU
+and set `GRAID_DEMOTION_TEST_DIR` to a writable directory on that volume.
+With CUDA, the LMCache extensions and the matching Graid library installed,
+run the test from the repository root.
+
+```bash
+GRAID_DEMOTION_TEST_DIR=/mnt/graid python -m pytest -q \
+  tests/v1/distributed/test_ram_gds_demotion_hardware.py::test_graid_demotion_across_stripe_boundary
+```
+
+The test creates a private 64 MiB slab, forces a 24 MiB RAM object through
+demotion, checks that RAM residency ends and verifies the restored bytes.
+It removes the directory on success and leaves it for inspection on failure.

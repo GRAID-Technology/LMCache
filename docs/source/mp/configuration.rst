@@ -628,6 +628,16 @@ to load. Follow the
 to build ``libphoenix.so``, load the ``phoenixfs`` kernel module, and
 verify the installation.
 
+**Graid** (experimental) uses the standard CUDA staging buffer. Select
+``--gds-l1-backend graid --gds-l1-use-direct-io`` and set ``--gds-l1-path``
+to a private directory on an XFS Graid RAID5 or RAID6 volume with 4 KiB
+strips. Enable producer parity in Graid and install a matching
+``libgraid_gds.so`` with ``graid_l1_write_segment_async``. An older library
+fails setup. LMCache reserves whole data stripes per object, so padding
+counts against slab and GPU staging capacity. Registration boundaries fall
+on complete stripes. The producer GPU zero-pads only the object tail and
+computes parity without reading old data from storage.
+
 
 
 .. note::
@@ -684,7 +694,7 @@ verify the installation.
    * - ``--gds-l1-backend``
      - ``auto``
      - GDS implementation: ``auto``, ``cufile``, ``hipfile``, ``mufile``,
-       ``ugds``, or ``phx``. ``auto`` selects cuFile on CUDA, hipFile on
+       ``ugds``, ``phx``, or ``graid``. ``auto`` selects cuFile on CUDA, hipFile on
        ROCm, and muFile on MUSA.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``

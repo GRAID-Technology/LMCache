@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in single-node CUDA/uGDS RAM pressure demotion integration tests."""
+"""Opt-in single-node CUDA/GDS RAM pressure demotion integration tests."""
 
 # Standard
 from typing import cast
 import ctypes
 import os
+import shutil
+import tempfile
 import time
 
 # Third Party
@@ -33,6 +35,7 @@ from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.gpu_connector import gpu_ops
 from lmcache.v1.gpu_connector.gds_context import (
     deregister_gds_gpu_buffer,
+    get_gds_object_alignment,
     register_gds_gpu_buffer,
 )
 from lmcache.v1.gpu_connector.migration import GDSMigrationCopyProvider
@@ -51,7 +54,8 @@ def _ugds_available() -> bool:
     return True
 
 
-pytestmark = pytest.mark.skipif(
+_GRAID_DIR = os.environ.get("GRAID_DEMOTION_TEST_DIR", "")
+_requires_ugds = pytest.mark.skipif(
     not _RUN_ENABLED
     or not _DEVICE
     or not os.path.exists(_DEVICE)
@@ -74,11 +78,15 @@ def _key(index: int) -> ObjectKey:
     return ObjectKey(ObjectKey.IntHash2Bytes(index), "ram-gds-demotion-hw", 0)
 
 
-def _storage_manager(ram_bytes: int) -> StorageManager:
-    """Create a real CUDA/uGDS hierarchy with a bounded RAM pressure pool.
+def _storage_manager(
+    ram_bytes: int, *, backend: str = "ugds", location: str = _DEVICE
+) -> StorageManager:
+    """Create a real CUDA/GDS hierarchy with a bounded RAM pressure pool.
 
     Args:
         ram_bytes: Physical RAM pool size.
+        backend: GDS backend under test.
+        location: Raw uGDS device or private Graid slab directory.
     Returns:
         An active StorageManager whose demotion worker starts automatically.
     """
@@ -95,9 +103,9 @@ def _storage_manager(ram_bytes: int) -> StorageManager:
     gds = L1ManagerConfig(
         L1MemoryManagerConfig(0, use_lazy=False),
         gds_l1_config=GdsL1Config(
-            file_location=_DEVICE,
+            file_location=location,
             size_in_bytes=_GDS_SLAB_BYTES,
-            backend="ugds",
+            backend=backend,
         ),
         tag="gds",
         eviction=eviction,
@@ -167,7 +175,28 @@ def _store_pattern(
     storage.finish_write([key], l1_owners_of(objects))
 
 
+@pytest.mark.skipif(
+    not _GRAID_DIR or torch_device_type != "cuda" or not torch_dev.is_available(),
+    reason="requires GRAID_DEMOTION_TEST_DIR on Graid XFS and CUDA",
+)
+def test_graid_demotion_across_stripe_boundary() -> None:
+    """Exercise real Graid segmented writes and native readback on a 5+1 VD."""
+    directory = tempfile.mkdtemp(prefix="lmcache-demotion-", dir=_GRAID_DIR)
+    # Leave the private slab intact if teardown cannot prove DMA completion.
+    _verify_readback(
+        _storage_manager(_RAM_BYTES, backend="graid", location=directory),
+        expected_alignment=20480,
+    )
+    shutil.rmtree(directory)
+
+
+@_requires_ugds
 def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches() -> None:
+    """Verify the existing uGDS path with page-aligned objects."""
+    _verify_readback(_storage_manager(_RAM_BYTES))
+
+
+def _verify_readback(storage: StorageManager, expected_alignment: int = 1) -> None:
     """RAM pressure moves an aligned object across the 16 MiB staging boundary."""
     object_size = 24 << 20
     layout = MemoryLayoutDesc(
@@ -176,8 +205,8 @@ def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches() -> None:
     )
     key = _key(1)
     value = 0x5A
-    storage = _storage_manager(_RAM_BYTES)
     try:
+        assert get_gds_object_alignment() == expected_alignment
         ram = storage.get_l1_manager_by_tags(
             MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
         )
@@ -208,8 +237,10 @@ def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches() -> None:
         if result.read_deadline is None:
             raise AssertionError("The hierarchy prefetch result has no read deadline")
 
-        buffer = torch.empty(object_size, dtype=torch.uint8, device="cuda")
-        register_gds_gpu_buffer(buffer)
+        capacity = object_size + (-object_size % expected_alignment)
+        staging = torch.empty(capacity, dtype=torch.uint8, device="cuda")
+        buffer = staging[:object_size]
+        register_gds_gpu_buffer(staging)
         try:
             with storage.read_prefetched_results(
                 [key],
@@ -229,7 +260,7 @@ def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches() -> None:
                 l1_owners=result.l1_owners,
                 read_deadline=result.read_deadline,
             )
-            deregister_gds_gpu_buffer(buffer)
+            deregister_gds_gpu_buffer(staging)
         final_status = cast(dict[str, object], storage.report_status()["demotion"])
         print(
             f"Observed {object_size}-byte background RAM-to-GDS migration in "
@@ -240,6 +271,7 @@ def test_pressure_demotes_24mib_ram_object_and_gds_readback_matches() -> None:
         storage.close()
 
 
+@_requires_ugds
 def test_unaligned_demotion_failure_keeps_ram_and_hides_gds_destination() -> None:
     """The real provider rejects an unsupported logical size without publishing."""
     layout = MemoryLayoutDesc(
