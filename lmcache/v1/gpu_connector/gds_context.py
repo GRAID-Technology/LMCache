@@ -17,6 +17,7 @@ from typing import Optional
 import bisect
 import enum
 import functools
+import math
 import threading
 
 # Third Party
@@ -101,6 +102,13 @@ def close_l1_gds_context(owner: int) -> None:
         if entry is not None:
             entry.close()
             del _owner_contexts[owner]
+
+
+def get_gds_object_alignment() -> int:
+    """Return the common staging offset alignment in bytes, or one without GDS."""
+    with _owner_contexts_lock:
+        contexts = [get_gds_context(), *_owner_contexts.values()]
+        return math.lcm(*(ctx.object_alignment for ctx in contexts if ctx.initialized))
 
 
 def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
@@ -188,6 +196,8 @@ class GDSContext:
     def __init__(self, backend: Optional[GDSBackend] = None) -> None:
         # ``initialized`` defaults to False via the class attribute; it is
         # flipped to True by ``initialize``.
+        self.object_alignment = 1
+        self._region_size = _MAX_GDS_REGION
         self._slab_size = 0
         self._slab_path = ""
         self._backend = backend
@@ -230,7 +240,21 @@ class GDSContext:
             self._slab_handle = self._backend.open_slab(
                 config.file_location, self._slab_size, config.use_direct_io
             )
+            alignment = self.backend.get_object_alignment()
+            if alignment <= 0:
+                raise ValueError("GDS object alignment must be positive")
+            quantum = math.lcm(_GDS_ALIGNMENT, alignment)
+            if quantum > _MAX_GDS_REGION:
+                raise ValueError("Object alignment exceeds GDS region size")
+            self.object_alignment = alignment
+            self._region_size = _MAX_GDS_REGION // quantum * quantum
         except Exception:
+            if self._slab_handle is not None:
+                try:
+                    self._slab_handle.close()
+                except Exception as cleanup_error:
+                    logger.warning("GDS slab cleanup failed: %s", cleanup_error)
+                self._slab_handle = None
             try:
                 self._backend.close_driver()
             except Exception as cleanup_error:
@@ -277,8 +301,8 @@ class GDSContext:
                     self.backend.register_stream(raw_stream)
                     self._registered_streams.add(raw_stream)
                     stream_registered = True
-                for start in range(0, nbytes, _MAX_GDS_REGION):
-                    region = buf[start : min(start + _MAX_GDS_REGION, nbytes)]
+                for start in range(0, nbytes, self._region_size):
+                    region = buf[start : start + self._region_size]
                     self._register_region_locked(region)
                     registered_regions.append(region)
             except BaseException:
@@ -314,10 +338,8 @@ class GDSContext:
         buf = buffer.view(torch.uint8)
         nbytes = buf.numel()
         with self._registry_lock:
-            for start in range(0, nbytes, _MAX_GDS_REGION):
-                self._deregister_region_locked(
-                    buf[start : min(start + _MAX_GDS_REGION, nbytes)]
-                )
+            for start in range(0, nbytes, self._region_size):
+                self._deregister_region_locked(buf[start : start + self._region_size])
             if raw_stream in self._registered_streams:
                 try:
                     self.backend.deregister_stream(raw_stream)

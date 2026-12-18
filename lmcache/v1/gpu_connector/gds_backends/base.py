@@ -60,6 +60,15 @@ class GDSBackend(ABC):
         """Raise ValueError for an unsupported runtime; the default accepts all."""
         return None
 
+    def get_object_alignment(self) -> int:
+        """Return the required object placement quantum in bytes after open_slab.
+
+        Slab reservations, staging offsets and registration boundaries use
+        multiples of this positive value. One preserves the original layout.
+        The final transfer of an object may have a shorter logical length.
+        """
+        return 1
+
     @abstractmethod
     def open_slab(self, location: str, size: int, direct_io: bool) -> "GDSHandle":
         """Prepare size bytes at location for IO; release resources on failure."""

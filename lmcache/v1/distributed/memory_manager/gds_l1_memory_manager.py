@@ -3,6 +3,7 @@
 
 # Standard
 from typing import Optional
+import math
 
 # First Party
 from lmcache.logging import init_logger
@@ -51,6 +52,19 @@ class GDSL1MemoryManager:
         """
         self._address_manager = AddressManager(config.size_in_bytes, config.align_bytes)
 
+        self._alignment = config.align_bytes
+
+    def set_slab_alignment(self, alignment: int) -> None:
+        """Combine backend and configured byte alignment before the first allocation.
+
+        Raises ValueError for invalid alignment and RuntimeError for a busy slab.
+        """
+        if alignment <= 0:
+            raise ValueError("Invalid slab alignment")
+        if self._address_manager.total_allocated_size:
+            raise RuntimeError("Cannot realign a live slab")
+        self._alignment = math.lcm(self._alignment, alignment)
+
     def allocate(
         self, layout_desc: MemoryLayoutDesc, count: int
     ) -> tuple[L1Error, list[MemoryObj]]:
@@ -69,12 +83,17 @@ class GDSL1MemoryManager:
             ``(L1Error.OUT_OF_MEMORY, [])``.
         """
         chunk_bytes = get_size_bytes(layout_desc.shapes, layout_desc.dtypes)
+        # RAID stripe widths can be non-powers of two. Round before the
+        # address manager applies its power-of-two alignment mask.
+        reserved = (
+            (chunk_bytes + self._alignment - 1) // self._alignment * self._alignment
+        )
         shape = layout_desc.shapes[0]
         dtype = layout_desc.dtypes[0]
         objects: list[MemoryObj] = []
         for _ in range(count):
             try:
-                address, allocated = self._address_manager.allocate(chunk_bytes)
+                address, allocated = self._address_manager.allocate(reserved)
             except RuntimeError:
                 for obj in objects:
                     self._address_manager.free(

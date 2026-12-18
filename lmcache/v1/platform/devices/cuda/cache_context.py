@@ -35,6 +35,7 @@ from lmcache.v1.common.utils import (
 )
 from lmcache.v1.gpu_connector.gds_context import (
     deregister_gds_gpu_buffer,
+    get_gds_object_alignment,
     register_gds_gpu_buffer,
 )
 from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
@@ -114,8 +115,18 @@ class _TempGPUBuffer:
         self._lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
         self._max_batch_size = max_batch_size
 
+        alignment = get_gds_object_alignment()
+
+        def aligned_size(size: int) -> int:
+            return (size + alignment - 1) // alignment * alignment
+
+        # Keep padding outside the views used by gather, scatter and token accounting.
+        batch_stride = sum(
+            aligned_size(self._get_size_for_object_group(idx))
+            for idx in range(self._kv_groups_manager.num_object_groups)
+        )
         self._temp_buffer = torch.empty(
-            self._get_size_for_single_batch() * max_batch_size,
+            batch_stride * max_batch_size,
             dtype=torch.uint8,
             device=device,
         )
@@ -156,6 +167,7 @@ class _TempGPUBuffer:
                     object_group_start_offset,
                     object_group_size,
                 )
+                offset = aligned_size(offset)
 
         # Shape/dtype cache for kernel groups
         self._shape_cache_kernel_group: dict[int, tuple[torch.Size, torch.dtype]] = {}

@@ -219,7 +219,10 @@ class TestSingleton:
 
 @pytest.fixture
 def backend() -> Mock:
-    return Mock(spec=GDSBackend)
+    mock = Mock(spec=GDSBackend)
+    mock.name = "test"
+    mock.get_object_alignment.return_value = 1
+    return mock
 
 
 class TestRegisterGpuBuffer:
@@ -693,3 +696,73 @@ def test_completion_rejects_error_or_short_region(actual: int) -> None:
         receipt.validate()
     second.result.value = 4096
     receipt.validate()
+
+
+@pytest.mark.parametrize("alignment", [0, -1, (16 << 20) + 1])
+def test_invalid_object_alignment_closes_slab(backend: Mock, alignment: int) -> None:
+    ctx = GDSContext(backend)
+    backend.get_object_alignment.return_value = alignment
+    with pytest.raises(ValueError, match="alignment"):
+        ctx.initialize(GdsL1Config("/test", 4096))
+    backend.open_slab.return_value.close.assert_called_once()
+    backend.close_driver.assert_called_once()
+    assert not ctx.initialized
+
+
+def test_stripe_alignment_across_staging_and_registration(
+    monkeypatch: pytest.MonkeyPatch, backend: Mock
+) -> None:
+    # A 5+1 RAID5 stripe divides neither a 24.5 MiB object nor 16 MiB.
+    from lmcache.v1.platform.devices.cuda.cache_context import _TempGPUBuffer
+
+    _use_fake_stream(monkeypatch, 0)
+    monkeypatch.setattr(gds_context.platform_stream, "synchronize_stream", Mock())
+    backend.get_object_alignment.return_value = 20480
+    ctx = GDSContext(backend)
+    monkeypatch.setattr(gds_context, "get_gds_context", lambda: ctx)
+    groups = SimpleNamespace(
+        num_object_groups=2,
+        num_kernel_groups=2,
+        object_groups=[SimpleNamespace(kernel_group_indices=[i]) for i in range(2)],
+        kernel_groups=[
+            SimpleNamespace(
+                shape_desc=SimpleNamespace(kv_size=1),
+                num_layers=1,
+                hidden_dim_size=n,
+                dtype=torch.uint8,
+            )
+            for n in (25088, 4)
+        ],
+        get_slots_per_chunk_in_sw=lambda idx: 1024,
+    )
+    assert gds_context.get_gds_object_alignment() == 1
+    ctx.initialize(GdsL1Config("/test", 64 << 20))
+    try:
+        staging = _TempGPUBuffer(groups, 1024, torch.device("cpu"), 2)
+        assert staging.get_cache_size_per_token() == 25092
+        assert staging.buffer.numel() == 50240 * 1024
+        for slot in range(2):
+            for group, start in enumerate((0, 25100)):
+                view = staging.get_temp_object_group_buffer(slot, group)
+                assert (
+                    view.data_ptr() - staging.buffer.data_ptr()
+                    == (slot * 25120 + start) * 1024
+                )
+                assert view.numel() == (25088, 4)[group] * 1024
+                assert (
+                    staging.get_temp_kernel_group_buffer(slot, group).data_ptr()
+                    == view.data_ptr()
+                )
+        ctx.register_gpu_buffer(staging.buffer)
+        ctx.deregister_gpu_buffer(staging.buffer)
+        for method in (backend.register_buffer, backend.deregister_buffer):
+            assert [call.args[0].numel() // 1024 for call in method.call_args_list] == [
+                16380,
+                16380,
+                16380,
+                1100,
+            ]
+        backend.get_object_alignment.assert_called_once()
+    finally:
+        ctx.close()
+    assert gds_context.get_gds_object_alignment() == 1
