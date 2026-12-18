@@ -362,22 +362,24 @@ class GdsL1Config:
 
     file_location: str
     """Directory for a cuFile/hipFile/phx slab, or an ``ugds_drv``
-    character-device path for uGDS."""
+    character-device path for uGDS, or a whole Graid VD for graid."""
 
     size_in_bytes: int
-    """Slab capacity in bytes (from ``--l1-size-gb``). For uGDS, this reserves
-    the corresponding leading range of the dedicated raw character device and
-    must not exceed its reported namespace capacity."""
+    """Slab capacity in bytes, set by ``--l1-size-gb`` or tagged ``size_gb``.
+
+    For uGDS and Graid, the slab starts at offset zero on the dedicated device
+    and must fit within its capacity. Graid uses complete data stripes.
+    """
 
     use_direct_io: bool = True
-    """Use ``O_DIRECT`` for cuFile/hipFile. Ignored by uGDS."""
+    """Enable direct I/O where supported. Required by Graid; ignored by uGDS."""
 
     backend: str = "auto"
     """GPU storage backend. ``auto`` selects cuFile on CUDA and hipFile on
     ROCm; ``ugds`` can be used on either platform with a matching
     ``libugds.so`` and treats ``file_location`` as a character-device path;
     ``phx`` uses the Phoenix phxfs DMA path with a filesystem slab and a
-    matching ``libphoenix.so``."""
+    matching ``libphoenix.so``. Graid claims an entire virtual disk."""
 
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
@@ -1016,22 +1018,21 @@ def add_storage_manager_args(
         "Configuration for the GDS L1 tier. Setting --gds-l1-path makes the "
         "L1 medium an NVMe slab accessed via GPUDirect Storage DMA instead of "
         "pinned DRAM; --l1-size-gb then sizes the slab. cuFile, hipFile, and "
-        "phx use a slab file, while uGDS uses a dedicated raw device. "
+        "phx use a slab file. uGDS and Graid use dedicated raw devices. "
         "Disable byte-array L2 adapters when this is on.",
     )
     gds_group.add_argument(
         "--gds-l1-path",
         type=str,
         default=None,
-        help="NVMe directory for cuFile/hipFile/phx, or /dev/ugds_drvX for "
-        "uGDS. Setting this enables GDS L1.",
+        help="NVMe directory for cuFile/hipFile/phx, /dev/ugds_drvX for uGDS, "
+        "or a whole Graid VD for graid. Setting this enables GDS L1.",
     )
     gds_group.add_argument(
         "--gds-l1-use-direct-io",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Open the slab file with O_DIRECT (required for the GDS DMA fast "
-        "path on ext4). Default True.",
+        help="Enable direct I/O (required by Graid, ignored by uGDS). Default True.",
     )
     gds_group.add_argument(
         "--gds-l1-backend",

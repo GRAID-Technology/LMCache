@@ -12,6 +12,9 @@ Configuration
 Repeat ``--l1-manager`` in write-placement order. Each JSON object requires
 ``type``, a unique non-empty ``tag``, and ``size_gb`` (GiB). The types are
 ``DRAM``, ``DEVDAX``, ``GDS``, and ``SHADOW``, which takes no ``size_gb``.
+For a dedicated Graid VD, set ``size_gb`` to the desired slab size. For example, pass
+``--l1-manager '{"type":"GDS","tag":"gds","backend":"graid","path":"/dev/gdg0n1","size_gb":512}'``.
+Read the device safety requirements in :doc:`configuration` before use.
 The ``_default`` tag is reserved for DRAM in this interface.
 
 For example, use a dedicated Device-DAX device and a GDS-capable directory:

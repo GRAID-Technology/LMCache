@@ -411,9 +411,9 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - Default
      - Description
    * - ``--l1-size-gb``
-     - *required without* ``--l1-manager``
-     - Size of the L1 tier in GB. Sizes the pinned-DRAM L1 by default, or the
-       GDS slab file when ``--gds-l1-path`` is set (see *GDS L1 Tier* below).
+     - Required with the legacy single-L1 flags
+     - L1 capacity in GiB. For Graid, sizes the slab from the start of the VD.
+       See *GDS L1 Tier* below.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -599,7 +599,41 @@ to load. Follow the
 to build ``libphoenix.so``, load the ``phoenixfs`` kernel module, and
 verify the installation.
 
+**Graid** (experimental) requires a dedicated, unformatted Graid RAID5 or
+RAID6 virtual disk (VD), 4 KiB strips, producer parity, a matching raw-VD
+driver and an ABI 2 ``libgraid_gds.so`` that supports explicit raw slab sizing
+and per-read CUDA fences.
+Keep direct I/O enabled. The configured size must fit on the VD and hold at
+least one complete data stripe.
 
+.. warning::
+
+   The server can overwrite the entire VD. Use an empty, unmounted whole
+   device reserved for this cache. Files, directories, partitions and devices
+   with detected filesystem signatures are rejected. Signature detection
+   cannot identify all existing data. There is no automatic migration from XFS.
+
+.. code-block:: bash
+
+   lmcache server --eviction-policy LRU --gds-l1-backend graid \
+       --gds-l1-path /dev/gdg0n1 --l1-size-gb 512
+
+The server claims the entire device exclusively. The slab uses up to the
+configured capacity from offset zero, rounded down to complete data stripes.
+Restarting discards the cache index without erasing the device. Restrict
+device access.
+
+LMCache reserves whole data stripes per object, so padding
+counts against slab and GPU staging capacity. Registration boundaries fall
+on complete stripes. The producer GPU zero-pads only the object tail and
+computes parity without reading old data from storage.
+
+The native library budgets **2 GiB per slab** on the controller GPU for
+overlapping reads, in addition to LMCache staging memory. Set
+``GRAID_GDS_READ_SCRATCH_MIB`` in the MP server environment before startup
+to adjust the budget in 256 MiB steps. Use ``1024`` for 1 GiB or ``0`` to
+disable optional scratch. If no slot is available, direct reads wait for
+earlier CUDA work on the destination stream.
 
 .. note::
 
@@ -649,18 +683,18 @@ verify the installation.
    * - ``--gds-l1-path``
      - Not set
      - NVMe directory for the GDS L1 slab, or the raw device path when
-       ``--gds-l1-backend ugds`` is used. Setting this enables the GDS L1
+       using ``ugds`` or ``graid``. Setting this enables the GDS L1
        tier; with cuFile, hipFile, or phx one shared slab per process lives
        at ``<path>/lmcache_gds_slab.bin``.
    * - ``--gds-l1-backend``
      - ``auto``
      - GDS implementation: ``auto``, ``cufile``, ``hipfile``, ``mufile``,
-       ``ugds``, or ``phx``. ``auto`` selects cuFile on CUDA, hipFile on
+       ``ugds``, ``phx``, or ``graid``. ``auto`` selects cuFile on CUDA, hipFile on
        ROCm, and muFile on MUSA.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on
-       ext4). Ignored by ``ugds``, whose IO bypasses the kernel entirely.
+       ext4). Required by Graid. Ignored by ``ugds``, whose I/O bypasses the kernel.
 
 L1 Manager TTLs
 ----------------
