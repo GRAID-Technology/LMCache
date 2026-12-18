@@ -29,8 +29,9 @@ from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
 from lmcache.v1.gpu_connector import gds_context
 from lmcache.v1.gpu_connector._gds_backends import create_backend
-from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend
+from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, Submission
 from lmcache.v1.gpu_connector.gds_context import (
+    GDSCompletion,
     GDSContext,
     SlabDirection,
     get_gds_context,
@@ -665,3 +666,17 @@ def test_deregister_retries_partial_cleanup(
         call.args[0].numel() for call in backend.deregister_buffer.call_args_list
     ] == [16 << 20, 1 << 20, 1 << 20]
     assert backend.deregister_stream.call_count == 2
+
+
+@pytest.mark.parametrize("actual", [-5, 0, 4095])
+def test_completion_rejects_error_or_short_region(actual: int) -> None:
+    """Every region must report its exact requested byte count."""
+    first = Submission(4096, 0, 0)
+    second = Submission(4096, 4096, 4096)
+    first.result.value = 4096
+    second.result.value = actual
+    receipt = GDSCompletion(((first, 4096), (second, 4096)))
+    with pytest.raises(OSError, match=f"completed {actual} bytes; expected 4096"):
+        receipt.validate()
+    second.result.value = 4096
+    receipt.validate()

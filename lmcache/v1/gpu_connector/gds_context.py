@@ -150,6 +150,29 @@ class SlabDirection(enum.Enum):
     WRITE = enum.auto()  # GPU buffer -> slab storage
 
 
+@dataclass(frozen=True)
+class GDSCompletion:
+    """Own native arguments and expected byte extents until stream completion."""
+
+    submissions: tuple[tuple[Submission, int], ...]
+
+    def validate(self) -> None:
+        """Validate every completed region without synchronizing the device.
+
+        The caller must first observe terminal completion of the issuing stream.
+
+        Raises:
+            OSError: A backend reported a negative result or short transfer.
+        """
+        for submission, expected in self.submissions:
+            actual = submission.bytes_done
+            if actual != expected:
+                raise OSError(
+                    f"GDS transfer at offset {submission.file_offset.value} "
+                    f"completed {actual} bytes; expected {expected}"
+                )
+
+
 @dataclass
 class _StreamSubmissions:
     """Per-stream GDS submissions, kept alive until their DMA has run.
@@ -347,7 +370,7 @@ class GDSContext:
         memory_obj: GDSMemoryObject,
         gpu_buffer: torch.Tensor,
         direction: SlabDirection,
-    ) -> None:
+    ) -> GDSCompletion:
         """DMA a chunk between ``gpu_buffer`` and its slab region.
 
         ``READ`` pulls slab -> ``gpu_buffer``; ``WRITE`` pushes the reverse.
@@ -363,9 +386,15 @@ class GDSContext:
             gpu_buffer: A slice of a registered staging buffer; its first
                 ``get_size()`` bytes are transferred.
             direction: :attr:`SlabDirection.READ` or ``.WRITE``.
+
+        Returns:
+            A receipt retaining every native region's result. The caller must
+            validate it after stream completion before publishing stored data
+            or reporting a successful read.
         """
         if self.cleanup_pending:
             raise RuntimeError("GDS cleanup pending, retry close")
+        submissions: list[tuple[Submission, int]] = []
         stream = platform_stream.current_stream(gpu_buffer.device)
         raw_stream = platform_stream.stream_handle(gpu_buffer.device, stream)
         slab_op = (
@@ -384,6 +413,7 @@ class GDSContext:
                 base_ptr,
                 raw_stream,
             )
+            submissions.append((submission, seg_len))
             self._record_submission(
                 submission,
                 gpu_buffer.device,
@@ -391,6 +421,7 @@ class GDSContext:
                 raw_stream,
             )
             pos += seg_len
+        return GDSCompletion(tuple(submissions))
 
     def close(self) -> None:
         """Release a quiescent context, propagating failures for retry.
