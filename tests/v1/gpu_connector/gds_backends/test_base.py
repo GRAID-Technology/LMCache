@@ -243,3 +243,8 @@ def test_context_keeps_submission_until_completion_and_closes_in_order(
         "close_handle",
         "close_driver",
     ]
+
+
+def test_default_object_alignment() -> None:
+    """Existing backends leave the configured byte alignment unchanged."""
+    assert OtherBackend().get_object_alignment() == 1

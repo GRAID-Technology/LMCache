@@ -15,8 +15,12 @@ read-pinned RAM allocation
 ```
 
 The provider owns one 16 MiB byte allocation. Its registered view starts at a
-4 KiB-aligned address and has an aligned length within that allocation. If
-alignment consumes a prefix, usable capacity can be one page below 16 MiB.
+4 KiB-aligned GPU address. Once the slab is open, the provider rounds the
+remaining capacity down to a multiple of `lcm(4096, context.object_alignment)`.
+This quantum applies to slab offsets and staging lengths relative to the GPU
+base. For a 20 KiB RAID5 stripe the registered capacity is 16,380 KiB.
+Each full chunk ends on a stripe boundary. Only the final chunk may need
+backend padding within the destination's reserved extent.
 Larger objects use successive chunks without allocating a full-object GPU copy.
 Each chunk's receipt is validated before staging is reused.
 
@@ -32,7 +36,8 @@ same `GDSContext.transfer_async` and receipt contract; the provider does not ope
 files, issue backend-specific I/O, or expose native driver handles. RAM slice
 copies preserve the lazy allocator's byte and pin-region offsets.
 
-Logical lengths and destination slab offsets must be multiples of 4096 bytes.
+Logical lengths must be multiples of 4096 bytes. Destination slab offsets
+must be multiples of the full staging quantum.
 Unaligned objects are rejected before physical work. Padding only migration
 writes would be unsafe: existing demand reads still transfer the original
 logical length, which an aligned backend can reject. Rejection keeps the RAM

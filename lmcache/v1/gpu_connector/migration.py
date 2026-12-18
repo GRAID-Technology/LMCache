@@ -3,6 +3,7 @@
 
 # Standard
 from dataclasses import dataclass
+import math
 import threading
 import time
 
@@ -123,7 +124,7 @@ class GDSMigrationCopyProvider:
             destination: Pinned GDS staging allocation with matching logical size.
 
         Raises:
-            ValueError: Objects or 4-KiB logical alignment are invalid before I/O.
+            ValueError: Invalid objects, page length, or slab placement before I/O.
             OSError: Completed storage I/O failed validation or the copy exhausted
                 its deadline between safely completed chunks; RAM stays valid.
             MigrationCopyUncertainError: Completion cannot be proved; keep both
@@ -161,16 +162,28 @@ class GDSMigrationCopyProvider:
             ):
                 raise ValueError("Demotion source must expose contiguous RAM bytes")
             context = get_l1_gds_context(destination.get_l1_manager())
+            quantum = math.lcm(_ALIGNMENT, context.object_alignment)
+            if destination.slab_offset % quantum:
+                raise ValueError(f"Demotion slab offset must align to {quantum} bytes")
             staging = self._staging
             assert staging is not None
             with platform_stream.stream_context(self._device, self._stream):
                 if self._context is None:
+                    # Only the last write can use the destination's tail padding.
+                    # Keep all intermediate offsets on whole backend boundaries.
+                    capacity = staging.nbytes // quantum * quantum
+                    if not capacity:
+                        raise ValueError("No aligned migration chunk fits in staging")
+                    staging = staging[:capacity]
                     try:
                         context.register_gpu_buffer(staging)
                     except (RuntimeError, OSError, ValueError) as error:
                         raise OSError(
                             "Cannot register migration staging buffer"
                         ) from error
+                    self._staging = staging
+                    with self._state_lock:
+                        self._capacity = capacity
                     self._context = context
                 elif self._context is not context:
                     raise ValueError("A migration provider cannot mix GDS slabs")

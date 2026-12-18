@@ -138,7 +138,7 @@ def context(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Context]:
     yield context
 
 
-def _objects(size: int) -> tuple[TensorMemoryObj, GDSMemoryObject]:
+def _objects(size: int, address: int = 8192) -> tuple[TensorMemoryObj, GDSMemoryObject]:
     """Build actual byte-object metadata with aligned physical allocation sizes."""
     physical = ((size + 4095) // 4096) * 4096
     source = TensorMemoryObj(
@@ -158,7 +158,7 @@ def _objects(size: int) -> tuple[TensorMemoryObj, GDSMemoryObject]:
         MemoryObjMetadata(
             torch.Size([size]),
             torch.uint8,
-            8192,
+            address,
             physical,
             1,
             shapes=[torch.Size([size])],
@@ -193,6 +193,51 @@ def test_copy_larger_than_staging_preserves_offsets_and_validates_before_reuse(
     provider.close()
     assert len(context.deregistrations) == 1
     assert provider.report_status()["staging_allocated_bytes"] == 0
+
+
+def test_demotion_respects_graid_stripe_across_chunks(
+    context: _Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 5+1 RAID5 object can have a partial tail only in its final segment."""
+    # An unaligned CPU pointer would lose one page, hiding the 16 MiB split.
+    backing = torch.zeros((16 << 20) + 4096, dtype=torch.uint8)
+    start = -backing.data_ptr() % 4096
+    monkeypatch.setattr(
+        migration.torch, "empty", lambda size, **kw: backing[start : start + size]
+    )
+    stripe = 5 * 4096
+    context.object_alignment = stripe
+    source, destination = _objects((16 << 20) + 8192, address=stripe)
+    source.raw_data[-12288:].fill_(82)
+    provider = migration.GDSMigrationCopyProvider(torch.device("cpu"))
+    try:
+        provider.copy(source, destination)
+        capacity = 16380 * 1024
+        assert context.registrations == [capacity]
+        assert provider.report_status()["staging_capacity_bytes"] == capacity
+        assert [(offset, data.nbytes) for offset, data in context.writes] == [
+            (stripe, capacity),
+            (stripe + capacity, 12288),
+        ]
+        assert torch.equal(
+            torch.cat([data for _, data in context.writes]), source.raw_data
+        )
+    finally:
+        provider.close()
+    assert context.deregistrations == [capacity]
+
+
+def test_demotion_rejects_mid_stripe_before_registration(context: _Context) -> None:
+    """A page-aligned offset can still violate the owning slab's alignment."""
+    context.object_alignment = 20480
+    provider = migration.GDSMigrationCopyProvider(torch.device("cpu"))
+    try:
+        with pytest.raises(ValueError, match="20480"):
+            provider.copy(*_objects(4096))
+        assert not context.registrations and not context.writes
+        assert not provider.report_status()["quarantine_reason"]
+    finally:
+        provider.close()
 
 
 def test_unaligned_logical_object_is_rejected_before_dma(context: _Context) -> None:
