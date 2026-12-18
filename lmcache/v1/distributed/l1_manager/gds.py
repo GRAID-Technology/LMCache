@@ -14,6 +14,7 @@ from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
 from lmcache.v1.gpu_connector.gds_context import (
     close_l1_gds_context,
+    get_l1_gds_context,
     initialize_l1_gds_context,
 )
 
@@ -42,14 +43,17 @@ class GdsL1Manager(BaseL1Manager):
         """
         if config.gds_l1_config is None:
             raise ValueError("GdsL1Manager requires gds_l1_config")
-        super().__init__(config, GDSL1MemoryManager(config.gds_l1_config))
+        memory = GDSL1MemoryManager(config.gds_l1_config)
+        super().__init__(config, memory)
         # The context is keyed by the owner id drawn in the base constructor,
         # so it can only be created after it; undo the base registration if
         # the context fails, since the factory never sees this instance.
         try:
             initialize_l1_gds_context(self.l1_manager_id, config.gds_l1_config)
+            context = get_l1_gds_context(self.l1_manager_id)
+            memory.set_slab_alignment(context.object_alignment)
         except BaseException:
-            super().close()
+            self.close()
             raise
         if config.memory_config.use_hugepages:
             logger.warning(
