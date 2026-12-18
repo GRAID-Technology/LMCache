@@ -61,11 +61,16 @@ def initialize_l1_gds_context(owner: int, config: GdsL1Config) -> None:
     """
     with _owner_contexts_lock:
         # cuFile stream registration is process-wide, not per slab.
-        if _owner_contexts or get_gds_context().initialized:
+        default = get_gds_context()
+        if _owner_contexts or default.initialized or default.cleanup_pending:
             raise ValueError("Only one GDS L1 slab is supported per process")
         context = GDSContext()
-        context.initialize(config)
-        _owner_contexts[owner] = context
+        try:
+            context.initialize(config)
+        finally:
+            # Failed setup can itself leave a busy slab or driver to close.
+            if context.initialized or context.cleanup_pending:
+                _owner_contexts[owner] = context
 
 
 def get_l1_gds_context(owner: int | None) -> "GDSContext":
@@ -95,7 +100,8 @@ def close_l1_gds_context(owner: int) -> None:
         owner: Process-local L1 identity. Repeated closes are harmless.
 
     Raises:
-        RuntimeError: Device synchronization fails; the context remains registered.
+        RuntimeError: Device synchronization or resource teardown failed.
+        OSError: Native cleanup failed. Retry with the same owner.
     """
     with _owner_contexts_lock:
         entry = _owner_contexts.get(owner)
@@ -173,6 +179,8 @@ class GDSContext:
     def __init__(self, backend: Optional[GDSBackend] = None) -> None:
         # ``initialized`` defaults to False via the class attribute; it is
         # flipped to True by ``initialize``.
+        # A failed setup can require teardown even before initialized is set.
+        self.cleanup_pending = False
         self.object_alignment = 1
         self._region_size = _MAX_GDS_REGION
         self._slab_size = 0
@@ -189,6 +197,8 @@ class GDSContext:
         self._buffers: list[torch.Tensor] = []
         self._base_ptrs: list[int] = []
         self._nbytes: list[int] = []
+        # Resume explicit teardown after a later region or the stream fails.
+        self._deregister_offsets: dict[tuple[int, int], int] = {}
         self._registered_streams: set[int] = set()  # maintained for close()
 
     def initialize(self, config: GdsL1Config) -> None:
@@ -204,6 +214,8 @@ class GDSContext:
             RuntimeError: If this context already owns an initialized slab.
             Exception: Whatever the GDS library raises if GDS is unavailable.
         """
+        if self.cleanup_pending:
+            raise RuntimeError("GDS cleanup pending, retry close before initializing")
         if self.initialized:
             raise RuntimeError("GDS context is already initialized")
         self._slab_size = (config.size_in_bytes + _GDS_ALIGNMENT - 1) & ~(
@@ -226,16 +238,8 @@ class GDSContext:
             self.object_alignment = alignment
             self._region_size = _MAX_GDS_REGION // quantum * quantum
         except Exception:
-            if self._slab_handle is not None:
-                try:
-                    self._slab_handle.close()
-                except Exception as cleanup_error:
-                    logger.warning("GDS slab cleanup failed: %s", cleanup_error)
-                self._slab_handle = None
-            try:
-                self._backend.close_driver()
-            except Exception as cleanup_error:
-                logger.warning("GDS driver cleanup failed: %s", cleanup_error)
+            self.cleanup_pending = True
+            self.close()
             raise
         self._slab_path = self._slab_handle.path
         logger.info(
@@ -264,6 +268,8 @@ class GDSContext:
         Args:
             buffer: Contiguous GPU staging buffer, 4 KiB-aligned in size.
         """
+        if self.cleanup_pending:
+            raise RuntimeError("GDS cleanup pending, retry close")
         if not self.initialized:
             return
         stream = platform_stream.current_stream(buffer.device)
@@ -271,6 +277,8 @@ class GDSContext:
         buf = buffer.view(torch.uint8)
         nbytes = buf.numel()
         with self._registry_lock:
+            if (raw_stream, buf.data_ptr()) in self._deregister_offsets:
+                raise RuntimeError("Retry pending buffer deregistration first")
             stream_registered = False
             registered_regions: list[torch.Tensor] = []
             try:
@@ -297,7 +305,8 @@ class GDSContext:
                         logger.exception(
                             "GDSContext: failed to roll back stream registration"
                         )
-                    self._registered_streams.discard(raw_stream)
+                    else:
+                        self._registered_streams.discard(raw_stream)
                 raise
 
     def deregister_gpu_buffer(self, buffer: torch.Tensor) -> None:
@@ -305,6 +314,10 @@ class GDSContext:
 
         Args:
             buffer: The buffer passed to :meth:`register_gpu_buffer`.
+
+        Raises:
+            OSError: Backend teardown failed. Retry with the same buffer and
+                stream to resume at the first outstanding registration.
         """
         if not self.initialized:
             return
@@ -315,16 +328,16 @@ class GDSContext:
         buf = buffer.view(torch.uint8)
         nbytes = buf.numel()
         with self._registry_lock:
-            for start in range(0, nbytes, self._region_size):
+            key = (raw_stream, buf.data_ptr())
+            start = self._deregister_offsets.get(key, 0)
+            while start < nbytes:
                 self._deregister_region_locked(buf[start : start + self._region_size])
+                start += self._region_size
+                self._deregister_offsets[key] = start
             if raw_stream in self._registered_streams:
-                try:
-                    self.backend.deregister_stream(raw_stream)
-                except Exception as e:
-                    logger.warning(
-                        "GDSContext.deregister_gpu_buffer: deregister_stream: %s", e
-                    )
-                self._registered_streams.discard(raw_stream)
+                self.backend.deregister_stream(raw_stream)
+                self._registered_streams.remove(raw_stream)
+            self._deregister_offsets.pop(key, None)
         # Stream is synced above, so its submissions' DMAs are done -- drop them.
         with self._submissions_lock:
             self._submissions.pop(raw_stream, None)
@@ -351,6 +364,8 @@ class GDSContext:
                 ``get_size()`` bytes are transferred.
             direction: :attr:`SlabDirection.READ` or ``.WRITE``.
         """
+        if self.cleanup_pending:
+            raise RuntimeError("GDS cleanup pending, retry close")
         stream = platform_stream.current_stream(gpu_buffer.device)
         raw_stream = platform_stream.stream_handle(gpu_buffer.device, stream)
         slab_op = (
@@ -378,42 +393,32 @@ class GDSContext:
             pos += seg_len
 
     def close(self) -> None:
-        """Sync the stream, deregister GDS state, and close the slab handle."""
+        """Release a quiescent context, propagating failures for retry.
+
+        Callers must stop submissions before closing. If cleanup fails, the
+        context owns all remaining resources until a later close succeeds.
+        """
+        if not self.initialized and not self.cleanup_pending:
+            return
+        self.cleanup_pending = True
         devices = {str(buffer.device): buffer.device for buffer in self._buffers}
         for device in devices.values():
             platform_stream.synchronize_device(device)
         with self._submissions_lock:
             self._submissions.clear()
-        # Deregister any regions/streams still live (per-instance teardown via
-        # ``deregister_gpu_buffer`` normally clears these first; this is the
-        # shutdown sweep for anything left).
         with self._registry_lock:
-            for buf in self._buffers:
-                try:
-                    self.backend.deregister_buffer(buf)
-                except Exception as e:
-                    logger.warning("GDSContext.close: deregister_buffer: %s", e)
-            self._buffers.clear()
-            self._base_ptrs.clear()
-            self._nbytes.clear()
+            while self._buffers:
+                self._deregister_region_locked(self._buffers[-1])
             for raw_stream in list(self._registered_streams):
-                try:
-                    self.backend.deregister_stream(raw_stream)
-                except Exception as e:
-                    logger.warning("GDSContext.close: deregister_stream: %s", e)
-            self._registered_streams.clear()
+                self.backend.deregister_stream(raw_stream)
+                self._registered_streams.remove(raw_stream)
+            self._deregister_offsets.clear()
         if self._slab_handle is not None:
-            try:
-                self._slab_handle.close()
-            except Exception as e:
-                logger.warning("GDSContext.close: slab handle close failed: %s", e)
+            self._slab_handle.close()
             self._slab_handle = None
-        if self.initialized:
-            try:
-                self.backend.close_driver()
-            except Exception as e:
-                logger.warning("GDSContext.close: driver close failed: %s", e)
+        self.backend.close_driver()
         self.initialized = False
+        self.cleanup_pending = False
 
     # --- Internal -----------------------------------------------------
 
@@ -445,10 +450,7 @@ class GDSContext:
             raise ValueError(
                 f"GDS buffer at 0x{base:x} is not registered by this context"
             )
-        try:
-            self.backend.deregister_buffer(self._buffers[idx])
-        except Exception as e:
-            logger.warning("GDSContext: deregister_buffer: %s", e)
+        self.backend.deregister_buffer(self._buffers[idx])
         del self._buffers[idx]
         del self._base_ptrs[idx]
         del self._nbytes[idx]
