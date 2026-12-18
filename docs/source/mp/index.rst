@@ -379,7 +379,7 @@ tiers selected at startup (all satisfy ``L1MemoryManagerProtocol``):
   pair it with a separate DRAM manager through ``--l1-manager`` when both
   media are wanted. See :ref:`mp-devdax-l1` for the deployment guide and
   accepted knobs.
-- ``GDSL1MemoryManager`` -- an NVMe slab file when ``--gds-l1-path`` is set.
+- ``GDSL1MemoryManager`` -- an NVMe slab on a file or device when ``--gds-l1-path`` is set.
   The bytes live on disk; reads/writes DMA directly between the GPU staging
   buffer and the slab, driven by the process-global ``GDSContext``
   (``gpu_connector/gds_context.py``) and dispatched from ``gpu_ops``. The DMA

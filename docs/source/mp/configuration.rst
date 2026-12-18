@@ -558,8 +558,8 @@ GDS L1 Tier
 Source: ``lmcache/v1/distributed/config.py``
 
 Opt-in. Setting ``--gds-l1-path`` switches the L1 medium from pinned DRAM to
-an NVMe slab file accessed via GPUDirect Storage DMA. The CPU pinned-DRAM tier
-is then disabled, and ``--l1-size-gb`` sizes the slab. Disable byte-array L2
+an NVMe slab accessed via GPUDirect Storage DMA. The CPU pinned-DRAM tier
+is then disabled. Set ``--l1-size-gb`` to size the slab. Disable byte-array L2
 adapters when this is on (the GDS tier exposes no L1 memory buffer for them to
 register).
 

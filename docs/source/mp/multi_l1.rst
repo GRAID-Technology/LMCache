@@ -30,8 +30,8 @@ A Device-DAX L1 in this interface has no implicit DRAM pool. Its size applies
 to the mapped device. Use dedicated, physically disjoint regions: different
 Device-DAX paths can alias the same CXL memory. Independent managers must not
 write those aliases concurrently. GDS uses
-an ephemeral slab that is cleared at initialization; it does not restore
-cached objects after a server restart.
+an ephemeral index. Restarting loses cached objects and can leave old bytes
+on the backing device.
 
 Use these combinations of ``--l1-manager`` arguments for the six profiles:
 

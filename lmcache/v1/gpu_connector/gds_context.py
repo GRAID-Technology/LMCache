@@ -7,7 +7,7 @@ shutdown drains submissions before closing the slab. One slab per process is
 supported because native stream registration is process-wide. Unowned legacy
 objects retain the separately initialized singleton path.
 
-The backend clears the slab at startup, so GDS L1 does not survive a restart.
+GDS L1 starts with an empty index. A backend may retain old bytes on disk.
 Construction fails if the requested GDS backend is unavailable.
 """
 
@@ -192,10 +192,10 @@ class GDSContext:
         self._registered_streams: set[int] = set()  # maintained for close()
 
     def initialize(self, config: GdsL1Config) -> None:
-        """Create + clear the slab and register it with the GDS library.
+        """Open the slab and register it with the GDS library.
 
         Args:
-            config: GDS tier config. ``size_in_bytes`` sizes the preallocated
+            config: GDS tier config. ``size_in_bytes`` sizes the logical
                 slab (rounded up to 4 KiB). The backend interprets
                 ``file_location`` and prepares the corresponding file or device.
 
@@ -339,7 +339,10 @@ class GDSContext:
 
         ``READ`` pulls slab -> ``gpu_buffer``; ``WRITE`` pushes the reverse.
         Split at registered-region boundaries (each GDS DMA must stay within
-        one <=16 MiB region), so any chunk size works. Stream-ordered, no sync.
+        one <=16 MiB region). The chosen backend's alignment contract still
+        applies: uGDS requires file offsets and lengths to be multiples of the
+        namespace LBA size, and GPU buffer offsets to be controller-page
+        aligned. Stream-ordered, no sync.
 
         Args:
             memory_obj: The chunk; ``slab_offset`` / ``get_size()`` give the
